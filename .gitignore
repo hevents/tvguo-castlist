@@ -1,0 +1,45 @@
+# 本地签名密钥（绝对不要提交）
+*.jks
+*.keystore
+*.idsig
+
+# 构建中间产物
+.build/
+build/
+out/
+classes/
+dex/
+gen/
+*.flat
+res.zip
+sources.txt
+classlist.txt
+base.apk
+aligned.apk
+castlist.apk
+
+# 编译产物只通过 GitHub Releases 分发，不进仓库
+# 注意只忽略仓库根目录：apk_project/assets/mobile.apk 是 TV 版内置资源，必须提交
+/*.apk
+/apk/
+
+# 运行日志（可能含内网 IP）
+*.log
+
+# 下载视频 / 备份 / 临时文件
+*.mp4
+downloads/
+_backup_*/
+*.tmp
+
+# 凭据（保险起见）
+.gh_token
+*token*.txt
+
+# 编辑器 / 系统文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
+*.pyc

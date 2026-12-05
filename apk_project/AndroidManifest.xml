@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 电视果投屏列表 APK 清单：开机自启 + 前台服务 + 局域网 HTTP 服务 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.tvguo.castlist"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <!-- 局域网 HTTP + 访问本机 DLNA(127.0.0.1:39620) + 下载视频 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- v27: 允许安装电脑上传的 APK（电视果已用 adb appops allow 授权） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- v28: 用全屏 Intent 通知绕过后台启动限制，从网页拉起系统设置页 -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- v28: 若 adb 授权成功，可直接写 ADB_ENABLED，减少每次重启进设置的操作 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="投屏列表"
+        android:theme="@android:style/Theme.Material.Light"
+        android:usesCleartextTraffic="true">
+
+        <!-- 手动启动入口：装完点一下图标即可启动服务（自启失效时的兜底） -->
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- v28: 网页点按钮时先拉起这个瞬时可见 Activity，借它的可见窗口绕过后台启动限制，
+             由它再 startActivity 系统设置页，然后立即 finish，避免被投屏清理盯上。 -->
+        <activity
+            android:name=".SettingsLauncherActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:noHistory="true" />
+
+        <!-- 前台服务：常驻通知，承载 HTTP server + 轮询线程 -->
+        <service android:name=".MainService" android:exported="false" />
+
+        <!-- v27: APK 安装结果接收器（PackageInstaller commit 回调） -->
+        <receiver android:name=".InstallResultReceiver" android:enabled="true" android:exported="false">
+            <intent-filter>
+                <action android:name="com.tvguo.castlist.APK_INSTALLED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 开机自启广播接收器：部分国产固件会砍 BOOT_COMPLETED，加了多重 action 兜底 -->
+        <receiver android:name=".BootReceiver" android:enabled="true" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.tvguo.castlist.START" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

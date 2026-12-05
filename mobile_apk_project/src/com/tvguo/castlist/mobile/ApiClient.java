@@ -1,0 +1,102 @@
+package com.tvguo.castlist.mobile;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 电视果 18090 HTTP API 的轻量封装（零第三方依赖）。
+ * 所有操作都走电视果上的 TV 版服务，手机端不直接碰它的文件系统。
+ */
+public final class ApiClient {
+
+    /** 下载进度回调，percent 为 0~100 */
+    public interface Progress {
+        void onProgress(int percent);
+    }
+
+    private final String base;
+
+    public ApiClient(String ip) {
+        this.base = "http://" + ip + ":18090";
+    }
+
+    /** GET 原始文本 */
+    public String get(String path) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(base + path).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(20000);
+        c.setRequestMethod("GET");
+        try {
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in == null) throw new IOException("HTTP " + code);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), "UTF-8");
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** GET JSON 对象 */
+    public JSONObject json(String path) throws Exception {
+        return new JSONObject(get(path));
+    }
+
+    /** GET JSON 数组 */
+    public JSONArray array(String path) throws Exception {
+        return new JSONArray(get(path));
+    }
+
+    /**
+     * v1.4: 把电视果上的文件流写入调用方提供的 OutputStream，返回实际写入字节数。
+     * 输出流由调用方创建并关闭 —— Android 10+ 是 MediaStore 的 Uri 输出流，
+     * Android 9 及以下是公共 Movies 目录的 FileOutputStream，两者差异留在 MainActivity 处理。
+     * 本方法只负责 HTTP 读取、进度回调与计数，不关心文件最终存在哪里。
+     */
+    public long download(String fileName, OutputStream os, Progress cb) throws IOException {
+        String safe = new File(fileName).getName(); // 防路径穿越
+        HttpURLConnection c = (HttpURLConnection) new URL(base + "/file/" + enc(safe)).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(30000);
+        try {
+            int code = c.getResponseCode();
+            if (code >= 400) throw new IOException("HTTP " + code);
+            int total = c.getContentLength();
+            InputStream in = c.getInputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            long done = 0;
+            try {
+                while ((n = in.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                    done += n;
+                    if (cb != null && total > 0) cb.onProgress((int) (done * 100L / total));
+                }
+                os.flush();
+            } finally {
+                in.close();
+            }
+            return done;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** URL 编码（query 参数与路径文件名都用它） */
+    public static String enc(String s) throws UnsupportedEncodingException {
+        return URLEncoder.encode(s, "UTF-8");
+    }
+}
