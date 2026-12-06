@@ -14,11 +14,11 @@
 
 ## 发布物
 
-> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只提供 `tvguo-castlist-tv-v1.1.zip`（TV APK + README + 3 个 BAT / PS1 脚本，不含截图）与 GitHub 自动生成的源码归档；源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
+> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只提供 `tvguo-castlist-tv-v1.1.zip`（TV APK + 3 个 BAT / PS1 脚本，扁平无子目录，不含 README 与截图）与 GitHub 自动生成的源码归档；源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-v1.1.zip`** | 首次安装 / 日常使用 | [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.1.apk`、`README.md` 与 `scripts/` 下 3 个 BAT / PS1 脚本，**不含截图** |
+| **`tvguo-castlist-tv-v1.1.zip`** | 首次安装 / 日常使用 | [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.1.apk` 与 3 个 BAT / PS1 脚本，**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
 | `tvguo-castlist-tv-v1.1.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
 | `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.1` 自动生成，无需手动上传 |
 | `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
