@@ -7,7 +7,7 @@
 
 对应内部构建 `build 49` ~ `build 70`（网页徽标仍为 `build 70`）。以下为自 1.0.0 起的增量。
 
-> **发布状态**：**已发布**（2026-12-07）—— commit `6062be9` 推送到 `main`、tag `v1.1`，[Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 附 TV APK / README / CHANGELOG / 脚本 / 6 张截图。
+> **发布状态**：**已发布**（2026-12-07）—— commit `6062be9` 推送到 `main`、tag `v1.1`，[Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只附 `tvguo-castlist-tv-v1.1.zip` 与 GitHub 自动生成的源码归档。
 
 ### 界面
 - **UI-4 工程化重构**：6 个页面的 HTML / CSS / JS 从 `WebServer.java` 内联字符串抽到 `apk_project/assets/ui/` 模板 + 公共 `panel.css` / `panel.js`；Java 由 3025 行减到 2243 行；新增 `/ui/panel.css`、`/ui/panel.js` 静态路由，HTML 模板只供内部渲染、不对外暴露
@@ -23,8 +23,8 @@
 - 手机包不会自动升级，**升级 1.1 需重新扫码安装**；TV 换色后手机端需下拉刷新或重进 App 才更新
 
 ### 发布物
-- Release 形态从「仅 APK」改为 **APK + README + `scripts/` 脚本 + `screenshots/` 界面预览**
-- 新增 `screenshots/` 6 张 TV 界面截图（空数据展示态、默认墨绿青、内网 IP 已占位）
+- Release 形态最终精简为 **单个 `tvguo-castlist-tv-v1.1.zip`**（内含 TV APK、`README.md`、`scripts/` 下 3 个 BAT / PS1 脚本），另有 GitHub 自动生成的 `Source code (zip)` / `(tar.gz)`；原先 13 个散装 asset（单独的 TV APK、6 张截图、散装文档与脚本）已全部移除
+- 仓库保留 `screenshots/` 6 张 TV 界面截图（空数据展示态、默认墨绿青、内网 IP 已占位），**不随 Release 分发**；整合包内 README 的预览图改为在线链接
 - **安装说明改为 U 盘优先**：README「快速开始」第 1 节改为把 APK 拷到 U 盘、在电视上用文件管理器安装（最简单、不需要电脑与 USB 调试），装完重启一次由 `BOOT_COMPLETED` 拉起服务；原「准备 ADB + `adb install`」合并为第 2 节「用 ADB 安装（第二种方式）」；`docs/enable-adb.zh-CN.md` 首句同步修正
 - **补清 DevEnabler 定位**：ADB / DevEnabler 只服务「电脑 `adb connect`」这条路；面板「设备状态 → 📦 从电脑安装 APK」走 HTTP 上传 + `PackageInstaller`，**不需要 USB 调试**，价值是省掉以后升级 / 装其它 APK 时「拷 U 盘 → 插电视果」这步；同时明确「装完不会自己执行、必须重启一次」以及网页覆盖安装会短暂断面板、装完仍需重启
 - **安装说明补全**：新增「快速开始」第 3 节「升级 / 装其它 APK（不用 U 盘）」（原 3 打开面板 / 4 装手机版顺延为 4 / 5），「面板使用提示」节补一条 📦 入口提示；第 1 节尾注改为指向第 3 节避免重复

@@ -14,14 +14,14 @@
 
 ## 发布物
 
-> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 提供 TV APK、README、CHANGELOG、脚本与 6 张界面截图，源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
+> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只提供 `tvguo-castlist-tv-v1.1.zip`（TV APK + README + 3 个 BAT / PS1 脚本，不含截图）与 GitHub 自动生成的源码归档；源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-v1.1.apk`** | 电视果（TV 版） | 1.1 Release asset（已编译签名，本地就绪） |
-| `README.md` | 说明文档 | 本文件，随 Release 附带 |
-| `scripts/打开电视果面板.bat`、`open_panel.ps1`、`enable_webdav.bat` | 探测 IP / 打开面板 / WebDAV 配置 | 已在仓库 `scripts/`，随 Release 附带 |
-| `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/) |
+| **`tvguo-castlist-tv-v1.1.zip`** | 首次安装 / 日常使用 | [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.1.apk`、`README.md` 与 `scripts/` 下 3 个 BAT / PS1 脚本，**不含截图** |
+| `tvguo-castlist-tv-v1.1.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
+| `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.1` 自动生成，无需手动上传 |
+| `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
 | 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一为 1.1 |
 
 两者包名与签名均不同（`com.tvguo.castlist` / `com.tvguo.castlist.mobile`），互不冲突。手机端只是查看与控制，**数据全部来自电视果 TV 版**，手机端不保存播放历史，卸载重装无影响。TV 版只是局域网文件服务器，Android 不能跨设备装 App——是手机把 APK 下载下来由手机自己的安装器安装。
@@ -34,7 +34,7 @@
 
 ### 1. U 盘安装 TV 版（最简单，推荐）
 
-1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.1.apk`，拷到 U 盘（FAT32 / exFAT 均可）。
+1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.1.zip` 并解压，把里面的 `tvguo-castlist-tv-v1.1.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
 2. U 盘插到电视果 USB 口，电视果会提示浏览 U 盘；在**文件管理器 / 媒体中心 / 本地文件**里找到 U 盘里的 APK，选中安装。
 3. 首次若提示「未知来源 / 禁止安装未知应用」，在弹窗里允许该来源后重试（只需一次）。
 4. 安装完成点 **「完成」**，**不要点「打开」** —— 点图标会启动带界面的 Activity，会被电视果固件约 0.2 秒后 `forceStopPackage`（见「三条必读」第 1 条）。
@@ -59,7 +59,7 @@ adb devices
 
 #### 2.2 安装并启动
 
-下载 `tvguo-castlist-tv-v1.1.apk` 后：
+下载 `tvguo-castlist-tv-v1.1.zip` 解压，取出 `tvguo-castlist-tv-v1.1.apk` 后：
 
 ```
 adb install -r tvguo-castlist-tv-v1.1.apk
