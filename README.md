@@ -14,7 +14,7 @@
 
 ## 发布物
 
-> **当前状态（2026-12-07）**：1.1 的 APK、README、脚本与截图均已在本地就绪，但**尚未 commit / push，也未创建 Release**；线上 Releases 仍只有 1.0 的 TV APK。下表为 1.1 的发布形态（备料清单）。
+> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 提供 TV APK、README、CHANGELOG、脚本与 6 张界面截图，源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
