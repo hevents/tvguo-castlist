@@ -1,0 +1,67 @@
+<h2>📺 投屏播放列表</h2>
+{{LIST_BODY}}
+{{MOBILE_CARD}}
+<p id="foot"><small>服务运行在电视果本机 · 下载文件保存在 {{DL_DIR}} · 订阅模式：数据变化自动更新，页面不刷新</small></p>
+<script>
+var libQuery='',libPage=1,libPaging=true;
+function initLibrary(){
+var root=document.getElementById('dyn'),list=document.getElementById('clipList');if(!root||!list)return;
+var all=list.querySelectorAll('.clip'),search=document.getElementById('clipSearch');
+var toggle=document.getElementById('pageToggle'),empty=document.getElementById('clipEmpty');
+var pager=document.getElementById('clipPager'),info=document.getElementById('pageInfo');
+var prev=document.getElementById('pagePrev'),next=document.getElementById('pageNext');
+if(!search||!toggle||!empty||!pager)return;
+try{var saved=localStorage.getItem('tvguo-page-mode');if(saved!==null)libPaging=saved==='1';}catch(e){}
+toggle.checked=libPaging;search.value=libQuery;
+function apply(){
+var q=libQuery.trim().toLowerCase(),matches=[];
+for(var i=0;i<all.length;i++){if(!q||all[i].getAttribute('data-search').toLowerCase().indexOf(q)>=0)matches.push(all[i]);}
+var pages=libPaging?Math.max(1,Math.ceil(matches.length/50)):1;
+if(libPage>pages)libPage=pages;if(libPage<1)libPage=1;
+var start=libPaging?(libPage-1)*50:0,end=libPaging?Math.min(libPage*50,matches.length):matches.length;
+for(var j=0;j<all.length;j++)all[j].hidden=true;
+for(var k=start;k<end;k++)matches[k].hidden=false;
+empty.hidden=matches.length!==0;
+if(!matches.length){var h=empty.querySelector('h3'),p=empty.querySelector('p');
+if(h)h.textContent=q?'没有匹配的记录':'还没有投屏记录';
+if(p)p.textContent=q?'换个关键词，或关闭搜索后再试。':'从手机向电视果投屏后，片库会在下次轮询时更新。';}
+pager.style.display=matches.length?'flex':'none';
+if(info)info.textContent=libPaging?('共 '+matches.length+' 条 · 显示 '+(start+1)+'–'+end+' / '+matches.length+' 条 · 第 '+libPage+' / '+pages+' 页'):('共 '+matches.length+' 条 · 全部显示');
+if(prev)prev.disabled=!libPaging||libPage<=1;if(next)next.disabled=!libPaging||libPage>=pages;}
+search.oninput=function(){libQuery=search.value;libPage=1;apply();};
+toggle.onchange=function(){libPaging=toggle.checked;libPage=1;
+try{localStorage.setItem('tvguo-page-mode',libPaging?'1':'0');}catch(e){}apply();};
+if(prev)prev.onclick=function(){if(libPage>1){libPage--;apply();}};
+if(next)next.onclick=function(){var q=libQuery.trim().toLowerCase(),n=0;
+for(var i=0;i<all.length;i++)if(!q||all[i].getAttribute('data-search').toLowerCase().indexOf(q)>=0)n++;
+if(libPage<Math.ceil(n/50)){libPage++;apply();}};apply();startDownloadProgress();}
+function dlFmt(b){if(b<1048576)return b+'B';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
+return (b/1073741824).toFixed(2)+'GB';}
+function stopDownloadProgress(){if(window.__dlTimer){clearInterval(window.__dlTimer);
+if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(t){return t!==window.__dlTimer;});
+window.__dlTimer=null;}}
+function pollDownloadProgress(){if(location.pathname!=='/')return stopDownloadProgress();
+pageFetch('/api/jobs').then(function(r){return r.json();}).then(function(jobs){
+if(location.pathname!=='/')return;var bars=document.querySelectorAll('.clip-download'),active=0;
+for(var i=0;i<bars.length;i++){var el=bars[i],j=jobs[el.getAttribute('data-job')];
+if(!j||j.status!=='downloading')continue;active++;var pct=j.progress,total=j.total||0,size=j.size||0;
+var known=pct!=null&&pct>=0&&total>0,p=known?Math.max(0,Math.min(100,pct)):35;
+el.className='clip-download'+(known?'':' indeterminate');
+var fill=el.querySelector('.fill'),note=el.querySelector('.dl-detail');
+if(fill)fill.style.width=p+'%';
+if(known){el.setAttribute('aria-valuenow',p);el.setAttribute('aria-valuetext',p+'%');}
+else{el.removeAttribute('aria-valuenow');el.removeAttribute('aria-valuetext');}
+var text=(known?p+'%':'正在下载')+' · '+dlFmt(size)+(total>0?' / '+dlFmt(total):'')
++((j.speed||0)>0?' · '+dlFmt(j.speed)+'/s':'');if(note)note.textContent=text;}
+if(!active)stopDownloadProgress();
+}).catch(function(){stopDownloadProgress();});}
+function startDownloadProgress(){if(window.__dlTimer)return;
+if(!document.querySelector('.clip-download'))return;pollDownloadProgress();
+window.__dlTimer=setInterval(pollDownloadProgress,1000);
+if(window.__pageTimers)window.__pageTimers.push(window.__dlTimer);}
+var es=new EventSource('/api/events');
+es.addEventListener('update',function(e){
+var box=document.getElementById('dyn');if(box){box.innerHTML=e.data;initLibrary();}
+});
+initLibrary();
+</script>

@@ -2,50 +2,82 @@
 
 > 装在**电视果6**（Android TV 盒子）本机上的无界面 APK：抓取本机 DLNA 投屏视频直链，自动下载保存到电视果本地，并提供局域网 Web 面板查看 / 播放 / 管理。
 > 纯 Java + 原生 `ServerSocket` HTTP 服务，无 Gradle、无第三方依赖、无需 root。
-> 当前对外版本 **1.0**（`versionCode=1` / `versionName=1.0`）；网页右上角的 `build 48` 是**内部构建序号**，不是产品版本。
+> 当前对外版本 **1.1**（`versionCode=2` / `versionName=1.1`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前 `build 70`），不是产品版本。界面预览见 [screenshots/](screenshots/)。
 
 ---
 
 ## ⚠️ 三条必读
 
-1. **不要点应用图标。** 电视果固件会杀掉带可见 Activity 的第三方 App（实测启动后约 0.2 秒被 `forceStopPackage`）。本 App 靠开机广播 + 前台服务常驻，安装后用下面的**显式组件广播**启动。
+1. **不要点应用图标。** 电视果固件会杀掉带可见 Activity 的第三方 App（实测启动后约 0.2 秒被 `forceStopPackage`）。本 App 靠开机广播 + 前台服务常驻：**U 盘安装后重启一次电视果**即可，ADB 安装则用下面的**显式组件广播**启动；安装完成页也别点「打开」。
 2. **18090 端口无鉴权。** 只在可信局域网使用，**不要端口映射到公网、不要暴露到互联网**。写接口有跨站 CSRF 拦截，但没有登录鉴权。
 3. **仅自有设备 / 个人学习使用。** 本工具不提供任何视频内容、不绕过 DRM；请遵守当地法律法规及视频版权。
 
 ## 发布物
 
-| 名称 | 装到哪 | 怎么拿 |
+> **当前状态（2026-12-07）**：1.1 的 APK、README、脚本与截图均已在本地就绪，但**尚未 commit / push，也未创建 Release**；线上 Releases 仍只有 1.0 的 TV APK。下表为 1.1 的发布形态（备料清单）。
+
+| 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-v1.0.apk`** | 电视果（TV 版） | 本仓库 [Releases](https://github.com/hevents/tvguo-castlist/releases) 的**唯一** asset |
-| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一为 1.0 |
+| **`tvguo-castlist-tv-v1.1.apk`** | 电视果（TV 版） | 1.1 Release asset（已编译签名，本地就绪） |
+| `README.md` | 说明文档 | 本文件，随 Release 附带 |
+| `scripts/打开电视果面板.bat`、`open_panel.ps1`、`enable_webdav.bat` | 探测 IP / 打开面板 / WebDAV 配置 | 已在仓库 `scripts/`，随 Release 附带 |
+| `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/) |
+| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一为 1.1 |
 
 两者包名与签名均不同（`com.tvguo.castlist` / `com.tvguo.castlist.mobile`），互不冲突。手机端只是查看与控制，**数据全部来自电视果 TV 版**，手机端不保存播放历史，卸载重装无影响。TV 版只是局域网文件服务器，Android 不能跨设备装 App——是手机把 APK 下载下来由手机自己的安装器安装。
 
 ## 快速开始
 
-### 1. 准备 ADB（仅首次）
+> **首次安装**两种方式任选其一：**U 盘拷到电视上装最省事**（不用电脑、不用开 USB 调试）；ADB 适合要抓日志、用命令覆盖升级，或 U 盘装完没自动起来的情况。两种装法都**不要点应用图标**，安装完成页也别点「打开」；装完都要**重启一次电视果**，让 `BOOT_COMPLETED` 开机广播拉起服务。
+>
+> **装好之后就不用再插 U 盘了**：升级本 App 或装其它 APK，直接在面板「设备状态 → 📦 从电脑安装 APK」上传即可（第 3 节），走 HTTP + `PackageInstaller`，**不需要 adb / USB 调试 / DevEnabler**。
 
-安装 APK / 抓日志需要电视果先打开 USB / 网络调试：
+### 1. U 盘安装 TV 版（最简单，推荐）
+
+1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.1.apk`，拷到 U 盘（FAT32 / exFAT 均可）。
+2. U 盘插到电视果 USB 口，电视果会提示浏览 U 盘；在**文件管理器 / 媒体中心 / 本地文件**里找到 U 盘里的 APK，选中安装。
+3. 首次若提示「未知来源 / 禁止安装未知应用」，在弹窗里允许该来源后重试（只需一次）。
+4. 安装完成点 **「完成」**，**不要点「打开」** —— 点图标会启动带界面的 Activity，会被电视果固件约 0.2 秒后 `forceStopPackage`（见「三条必读」第 1 条）。
+5. **重启一次电视果**：本 App 靠 `BOOT_COMPLETED` 开机广播拉起前台服务，**装完不会自己执行**，重启后面板即可访问，全程不需要电脑、不需要 adb。
+
+> 纯 U 盘方式没有 adb，无法执行 `pm grant`，因此状态页「⚡ 一键开 USB 调试」在纯 U 盘安装下不可用；需要它时按方式二做一次授权即可，不影响面板 / 投屏 / 下载 / 开机自启等日常功能。若重启后 `http://<电视果IP>:18090/` 打不开，改用方式二补一次显式组件广播即可。
+>
+> **以后升级不用再插 U 盘**：面板起来后可在网页上传新版，具体操作见「快速开始」第 3 节；已有投屏记录 / 收藏 / 已下载文件都不会丢。
+
+### 2. 用 ADB 安装 TV 版（第二种方式）
+
+#### 2.1 准备 ADB（仅首次）
+
+**电脑用 `adb` 装 APK / 抓日志 / 补显式广播**才需要电视果先打开 USB / 网络调试；**网页上传装 APK 走 HTTP，不需要 ADB**（见第 3 节）：
 
 ```
 adb connect <电视果IP>:5555
 adb devices
 ```
 
-**电视果6 特别注意**：原生设置里**没有可连点 7 次的「版本号」入口**，不能靠翻菜单进开发者选项。首次需借助开源工具 [android-tv-developer-enabler](https://github.com/BuddhaYi/android-tv-developer-enabler)（MIT）的**按钮 5「打开关于手机/设备」**直达隐藏的关于页，再连点版本号 7 次；详见 [docs/enable-adb.zh-CN.md](docs/enable-adb.zh-CN.md)。连点 7 次只需一次，重启失效的是 ADB 开关和 5555 端口。本 App 状态页提供「一键开 USB 调试」（需先 `pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS`），之后重启无需再进 DevEnabler。日常投屏 / 下载 / 自启不依赖 adb。
+**电视果6 特别注意**：原生设置里**没有可连点 7 次的「版本号」入口**，不能靠翻菜单进开发者选项。首次需借助开源工具 [android-tv-developer-enabler](https://github.com/BuddhaYi/android-tv-developer-enabler)（MIT）的**按钮 5「打开关于手机/设备」**直达隐藏的关于页，再连点版本号 7 次；详见 [docs/enable-adb.zh-CN.md](docs/enable-adb.zh-CN.md)。连点 7 次只需一次，重启失效的是 ADB 开关和 5555 端口。本 App 状态页提供「一键开 USB 调试」（需先 `pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS`，**每次覆盖安装 APK 后都要重新授权**），之后重启无需再进 DevEnabler。日常投屏 / 下载 / 自启不依赖 adb。**DevEnabler 只服务于「电脑 `adb connect`」这一条路**：不开 USB 调试、不装 DevEnabler，U 盘安装和面板「从电脑安装 APK」上传安装都照常可用，只是少了命令行升级 / 抓日志这条通道。
 
-### 2. 安装 TV 版
+#### 2.2 安装并启动
 
-从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.0.apk`：
+下载 `tvguo-castlist-tv-v1.1.apk` 后：
 
 ```
-adb install -r tvguo-castlist-tv-v1.0.apk
+adb install -r tvguo-castlist-tv-v1.1.apk
+adb shell pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS
 adb shell am broadcast -a com.tvguo.castlist.START -n com.tvguo.castlist/.BootReceiver
 ```
 
-> **广播必须带 `-n` 显式指定组件**：隐式广播会被系统拦截；`am start .MainActivity` 反而会触发固件清理。覆盖安装会杀掉正在跑的服务，装完补一次广播即可。
+> **广播必须带 `-n` 显式指定组件**：隐式广播会被系统拦截；`am start .MainActivity` 反而会触发固件清理。覆盖安装会杀掉正在跑的服务，装完补一次广播即可。覆盖安装属于升级，**不会删除已有投屏记录 / 收藏 / 已下载文件**，但会重置 `WRITE_SECURE_SETTINGS` 授权，**每次覆盖安装后都要重新 `pm grant`**（命令里已包含）。
 
-### 3. 打开面板
+### 3. 升级 / 装其它 APK（不用 U 盘）
+
+只要面板能打开，**以后就不用再插 U 盘**：进「设备状态 → 📦 从电脑安装 APK」，选电脑上的 `.apk` 上传，电视果会自己装。
+
+- 这条路走 **HTTP 上传 + `PackageInstaller`**，**不需要 adb / USB 调试 / DevEnabler**；同包名同签名覆盖免确认，装其它包名会弹系统确认框，用遥控器点「安装」。
+- **覆盖安装本 App 会杀掉正在跑的服务、面板短暂断开，装完仍需重启一次电视果**（或按第 2 节补一次显式广播）；装完不会自己执行，原因见「三条必读」第 1 条。
+- 升级属于覆盖安装，**已有投屏记录 / 收藏 / 已下载文件都不会丢**；但会重置 `WRITE_SECURE_SETTINGS` 授权，需要「一键开 USB 调试」时按第 2 节重新 `pm grant`。
+
+### 4. 打开面板
 
 **Windows（推荐，不用记 IP）**：双击 `scripts/打开电视果面板.bat` —— SSDP 广播 + `/24` 扫描自动探测电视果并打开本页，不需要管理员权限、不改 hosts、不依赖 Python。也可手动指定：
 
@@ -57,11 +89,36 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 
 > **IP 由路由器 DHCP 分配、经常变化**，不用手动记地址；页面内所有链接都用相对路径，自动跟随当前 host。`adb` 5555 重启后常关，可 `curl 'http://<ip>:18090/api/setadb?on=1'` 恢复。
 
-### 4. 装手机版（可选）
+### 5. 装手机版（可选）
 
 面板主页页尾二维码 / 下载链接 → `tvguo-castlist-mobile.apk`。微信 / 支付宝内置浏览器会拦截 APK，请用系统浏览器或「在浏览器中打开」。
 
-> v35 起网页不再提供「上传覆盖包」入口（后端 `/api/uploadmobile`、`/api/resetmobile` 仍保留）。**升级手机版只有一条路**：改手机版源码 → 跑 `mobile_apk_project/build.sh` → 再跑 `apk_project/build.sh`（TV 版会自动把新包同步进 `assets/mobile.apk`）→ 覆盖安装 TV 版 → 重新扫码。
+> v35 起网页不再提供「上传覆盖包」入口（后端 `/api/uploadmobile`、`/api/resetmobile` 仍保留）。**升级手机版只有一条路**：改手机版源码 → 跑 `mobile_apk_project/build.sh` → 再跑 `apk_project/build.sh`（TV 版会自动把新包同步进 `assets/mobile.apk`）→ 覆盖安装 TV 版 → 重新扫码。**手机包不会自动升级，1.1 的手机端需重新扫码安装**。
+
+## 面板使用提示
+
+> 前三条原先显示在主页顶部三行（build 70 起从页面移除，集中放在本文档），页面内已改为一个简洁的「📺 投屏播放列表」标题；末尾补充了安装 / 升级的常用入口。
+
+- **📱 需要手机版 App？** 打开面板主页，拉到**页尾二维码**，用手机扫码下载安装。手机与电视果连同一 WiFi，打开后会自动探测播放历史。
+- **📁 电脑上打开面板（不用记 IP）** 在电脑上运行 `scripts/打开电视果面板.bat`（或 `scripts/open_panel.ps1`），脚本通过 SSDP 广播 + `/24` 网段扫描自动探测电视果 IP 并打开本页。IP 由路由器 DHCP 分配、经常变化，不用手动记地址；页面内所有链接均为相对路径，会自动跟随当前 host。
+- **📁 在电脑上浏览下载目录** 面板里打开「WebDAV 使用说明（只读）」页（`/webdav`），含资源管理器地址、首次配置和 50MB 大文件复制说明；也可运行 `scripts/enable_webdav.bat`（管理员，仅需一次）。访问路径为 `\\<电视果IP>@18090\DavWWWRoot`。
+- **📦 升级 / 装其它 APK（不用 U 盘）** 面板「设备状态 → 📦 从电脑安装 APK」选电脑上的 apk 上传即可安装，走 HTTP，不用 adb、不用再插 U 盘；同包名同签名覆盖免确认，装完重启一次电视果（详见「快速开始」第 3 节）。
+
+## 界面预览
+
+> 以下 6 张为 TV 版面板 1.1 的界面截图，统一使用**默认墨绿青**配色与**空数据展示态**（不含真实投屏记录、收藏或文件名，内网 IP 已替换为占位符）。实际使用时指标与列表会随设备数据变化；右上「🎨 外观」可切换配色，手机端会跟随。
+
+| 播放列表 | 收藏列表 |
+|---|---|
+| <img src="screenshots/01-playlist.png" width="420" alt="播放列表"> | <img src="screenshots/02-favorites.png" width="420" alt="收藏列表"> |
+
+| 管理 / 已下载 | 设备状态 |
+|---|---|
+| <img src="screenshots/03-manage.png" width="420" alt="管理 / 已下载"> | <img src="screenshots/04-status.png" width="420" alt="设备状态"> |
+
+| WebDAV 说明 | 外观设置 |
+|---|---|
+| <img src="screenshots/05-webdav.png" width="420" alt="WebDAV 说明"> | <img src="screenshots/06-appearance.png" width="420" alt="外观设置"> |
 
 ## 功能
 
@@ -77,6 +134,9 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 | 播放 | 浏览器流式播放（`/file/?inline=1`，支持 `Range`）；或投回电视果系统播放器 |
 | 收藏 / 排序 / 批量删 | 收藏页与管理页支持日期 / 名称 / 大小排序及正倒序切换 |
 | WebDAV | 只读访问下载目录（配置说明见 `/webdav`） |
+| **网页上传安装 APK** | 设备状态页「📦 从电脑安装 APK」选电脑上的 apk 上传，`PackageInstaller` 安装，省掉「拷 U 盘 → 插电视果」；同包名同签名覆盖免确认，装其它包名弹系统确认框。走 HTTP，不依赖 adb |
+| **外观配色（1.1 新增）** | 面板右上「🎨 外观」：6 套预设 + 自定义主色（自动派生其余配色），保存在电视果本机、所有页面共用，可恢复默认 |
+| **手机端配色跟随（1.1 新增）** | 手机版启动 / 下拉刷新时读取 TV 端主题并应用；TV 是唯一权威，手机端无设置界面、不写主题 |
 
 ## Web 接口
 
@@ -87,7 +147,7 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 | 路径 | 作用 |
 |---|---|
 | `GET /` | 播放列表主页（页尾二维码卡片） |
-| `GET /status` | 设备状态：CPU / 内存 / 存储 / 调试与 APK 安装 / 当前下载任务 |
+| `GET /status` | 设备状态：CPU / 内存 / 存储 / 调试状态 / **网页上传安装 APK** |
 | `GET /manage` | 文件管理：存储条、排序、批量删除 |
 | `GET /favorites` | 收藏页（排序方向切换） |
 | `GET /webdav` | WebDAV 使用说明（资源管理器地址 / 首次配置 / 大文件复制） |
@@ -97,6 +157,7 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 | `GET /dav/<name>` | WebDAV 只读 |
 | `GET /mobile.apk` | 手机版 APK 下载（优先外置覆盖包，否则内置 `assets/mobile.apk`） |
 | `GET /qr.js` | 二维码生成库 |
+| `GET /ui/panel.css`、`/ui/panel.js` | 面板公共样式与脚本（UI-4 起外置；HTML 模板只供内部渲染，不对外路由） |
 
 ### 读接口
 
@@ -109,6 +170,7 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 | `GET /api/export` | 导出原始投屏记录 JSON |
 | `GET /api/sysinfo` | 系统信息（CPU / 内存 / 存储） |
 | `GET /api/installstatus` | APK 安装状态 |
+| `GET /api/theme` | 当前外观配色（14 个 CSS 变量名 → 6 位 hex；未自定义时返回空对象，由 CSS 默认值兜底） |
 
 ### 写接口（受 CSRF 保护）
 
@@ -123,8 +185,9 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 | `GET /api/playontv?name=FILE` | 让电视果播放器播放本地文件 |
 | `GET /api/setadb?on=1` | 开启 USB 调试 |
 | `GET /api/opensettings` | 打开系统设置 |
-| `GET /api/installapk` | 网页安装 APK（PackageInstaller） |
+| `GET /api/installapk` | 网页上传安装 APK（上传裸 APK 字节 → `PackageInstaller`；走 HTTP，不需要 ADB） |
 | `GET /api/uploadmobile`、`/api/resetmobile` | 覆盖 / 重置手机版包（v35 起无 UI，后端保留） |
+| `GET /api/settheme?vars=` | 保存外观配色（变量名白名单 + 6 位 hex 校验，防 CSS 注入） |
 
 > **CSRF 规则**：写接口校验 `Origin` / `Sec-Fetch-Site`，跨站请求返回 403；**不带 `Origin` 的请求（手机 App / DLNA / curl）一律放行**，否则手机端无法工作。JSON 上下文用 `JSONObject.quote()` 转义（不用 HTML 转义），`/play/<name>` 的 title 则做 HTML 转义。
 
@@ -140,7 +203,7 @@ bash mobile_apk_project/build.sh     # -> tvguo-castlist-mobile.apk
 bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 
-若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（1.0 / 图标 B），二维码开箱可用。
+若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（1.1 内置包），二维码开箱可用。
 
 **两个已知坑**：
 - `aapt2` 是两阶段工具，`link` **没有 `-S` 选项**（那是旧 aapt1 的）。必须先 `aapt2 compile --dir res -o res.zip`，再把 `res.zip` 作为**位置参数**传给 `link`。
@@ -152,27 +215,30 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 
 - **无鉴权**：`0.0.0.0:18090` 仅适用于可信局域网。仓库刻意不加 token（会破坏手机 App / DLNA 免 Origin 调用）。
 - **`BootReceiver` 为 `exported=true`**：为保证 adb 无界面启动而保留（uid 校验会破坏静态广播），属已知残留风险。
-- **电视果6 原生设置无版本号入口**，首次开 ADB 必须借助 DevEnabler 按钮 5。
+- **电视果6 原生设置无版本号入口**：只有走 ADB 方式（快速开始第 2 节，电脑 `adb connect`）首次开 USB 调试才必须借助 DevEnabler 按钮 5；**U 盘安装与面板「从电脑安装 APK」网页上传都不需要 ADB / DevEnabler**。
 - **WebDAV 复制大文件**报「需管理员权限」是 Windows WebClient 默认 `FileSizeLimitInBytes=50000000`（50MB）所致，需改注册表为 `4294967295` 并重启 WebClient；`scripts/enable_webdav.bat` 已含该步。
 - 只抓 DLNA 直链；镜像投屏没有可下载 URL。加密 HLS（`EXT-X-KEY`）不支持。
 - 自动重播是**从头播放**，不是卡点续播；重启后播放会话丢失。
 - `adb shell` 非 root（`ro.secure=1` / `ro.debuggable=0`）；`persist.adb.tcp.port` 为空，重启后 adb 可能需重新开启，但本 App 服务不依赖 adb。
+- 手机端不会自动升级，改动手机包后需重新扫码安装；TV 换色后手机端需下拉刷新或重进 App 才更新。
+- 主题保存在 TV 端本机 `SharedPreferences`，卸载 TV 版会丢失；手机端不保存任何配色。
 
 ## 目录结构
 
 ```
 .
 ├── apk_project/                       # TV 版工程
-│   ├── AndroidManifest.xml
+│   ├── AndroidManifest.xml            # versionCode=2 / versionName=1.1
 │   ├── build.sh
 │   ├── assets/
+│   │   ├── ui/                        # 面板 HTML 模板 + 公共 CSS/JS（UI-4 起）
 │   │   ├── mobile.apk                 # 内置手机版（随源码分发，网页扫码即装）
 │   │   └── qr.js                      # 二维码生成库
 │   ├── res/mipmap-xxxhdpi/
 │   │   └── ic_launcher.png            # launcher 图标
 │   └── src/com/tvguo/castlist/        # Java 源码
 ├── mobile_apk_project/                # 手机版工程（随仓库开源，不单独发版）
-│   ├── AndroidManifest.xml
+│   ├── AndroidManifest.xml            # versionCode=2 / versionName=1.1
 │   ├── build.sh
 │   ├── res/mipmap-xxxhdpi/ic_launcher.png
 │   └── src/com/tvguo/castlist/mobile/
@@ -181,6 +247,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 │   ├── 打开电视果面板.bat             # Windows 双击：自动探测 IP 并打开面板
 │   ├── open_panel.ps1                 # SSDP 发现 + 端口探测
 │   └── enable_webdav.bat              # WebDAV 客户端配置（含 50MB 限制修复）
+├── screenshots/                       # 6 张 TV 界面预览（空数据、默认配色）
 ├── CHANGELOG.md
 ├── LICENSE
 └── README.md

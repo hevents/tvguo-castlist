@@ -1,6 +1,6 @@
 # 在 Android TV / 电视果上开启 USB 调试（ADB）
 
-本 App 本身不依赖 adb，但安装 APK、查看日志需要 adb。本文给出两条路径。
+本 App 本身不依赖 adb：最简单的安装方式是把 APK 拷到 U 盘、在电视上直接装（见 README「快速开始」第 1 节）；装好后面板「设备状态 → 📦 从电脑安装 APK」也能直接上传安装，**同样不走 adb**（走 HTTP + `PackageInstaller`），以后升级或装其它 APK 都不用再插 U 盘。adb 只服务于「电脑 `adb connect`」这一条路：抓日志、命令行覆盖升级、`pm grant` 授权与显式广播启动。本文给出打开 USB 调试的两条路径。
 
 ## 路径一：常规设置（通用 Android TV；电视果6 不适用）
 

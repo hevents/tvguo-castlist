@@ -1,0 +1,40 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{TITLE}}</title>
+<link rel="stylesheet" href="/ui/panel.css">
+<style id="themeVars">{{THEME_VARS}}</style>
+<script>window.__themeVars={{THEME_JSON}};</script>
+<script src="/qr.js"></script>
+<script src="/ui/panel.js"></script>
+</head><body>
+<header class="mast"><strong class="brand">电视果片库</strong><small>局域网面板</small>
+<button type="button" class="theme-btn" data-theme-open>🎨 外观</button></header>
+<div class="nav" id="nav">
+<a href="/" data-p="/">📺 播放列表</a>
+<a href="/favorites" data-p="/favorites">⭐ 收藏列表</a>
+<a href="/status" data-p="/status">📊 设备状态</a>
+<a href="/manage" data-p="/manage">🔧 管理 / 已下载</a>
+<a href="/webdav" target="_blank" data-p="/webdav" title="用 WebDAV 在电脑上打开下载目录（只读）">📂 打开下载目录</a>
+<span class="ver" title="内部构建号（非对外版本号），对外版本见安装包 Manifest">{{BUILD}}</span>
+</div>
+<div class="confirm-mask" id="confirmMask" hidden>
+<section class="confirm-box" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+<h3 id="confirmTitle">确认删除</h3><p id="confirmText"></p>
+<div class="confirm-actions"><button type="button" class="btn" id="confirmCancel">取消</button>
+<button type="button" class="btn del" id="confirmOk">确认删除</button></div></section></div>
+<div id="toastWrap" aria-live="polite"></div>
+<div class="theme-mask" id="themeMask" hidden>
+<section class="theme-box" role="dialog" aria-modal="true" aria-labelledby="themeTitle">
+<h3 id="themeTitle">🎨 外观设置</h3>
+<p class="theme-sub">选一套预设配色，或自定义主色。设置保存在电视果本机，所有页面共用；点「保存」后无需刷新。</p>
+<div class="theme-presets" id="themePresets"></div>
+<div class="theme-custom"><label for="themeColor"><b>自定义主色</b></label>
+<input type="color" id="themeColor" value="#075f5e" aria-label="自定义主色">
+<span class="st">选色后即时预览，其余配色自动派生</span></div>
+<div class="theme-actions">
+<button type="button" class="btn" id="themeReset">恢复默认</button>
+<button type="button" class="btn" id="themeCancel">取消</button>
+<button type="button" class="btn tv" id="themeSave">保存</button>
+</div></section></div>
+{{BODY}}
+</body></html>

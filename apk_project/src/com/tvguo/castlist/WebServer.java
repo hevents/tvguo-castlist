@@ -23,7 +23,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.regex.Pattern;
+import java.util.regex.*;
 
 /**
  * 局域网 HTTP 服务（纯 ServerSocket 实现，零第三方依赖）。
@@ -34,7 +34,7 @@ import java.util.regex.Pattern;
  *   GET /api/list         → 记录 + 下载任务状态（JSON）
  *   GET /api/download?id=N → 触发后台下载
  *   GET /api/delete?name=X → 删除已下载文件（管理页用，不动历史记录）
- *   GET /api/deletefull?id=N → v30: 删文件 + 删播放历史（主页列表与手机版共用）
+ *   GET /api/deletefull?id=N&uuid=X → v30: 删文件 + 删播放历史；build 50: 校验 uuid 防误删
  *   GET /api/export       → 导出 JSON 原始数据
  *   GET /manage           → 文件管理（v24 起合并原 /downloads：大文件名/下载/收藏/排序/批量删除）
  *   GET /downloads        → 302 重定向到 /manage（兼容旧书签与旧链接）
@@ -55,6 +55,24 @@ public class WebServer implements Runnable {
     static { HTTP_DATE_FMT.setTimeZone(java.util.TimeZone.getTimeZone("GMT")); }
 
     private static final int PORT = 18090;
+    /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
+    private static final String BUILD_TAG = "build 70";
+    /** UI-4: 模板缓存——assets/ui/ 下文件只读一次；Java8 非静态内部类不能放 static，故放外层类 */
+    private static final Map<String, String> UI_CACHE = new ConcurrentHashMap<>();
+    /** UI-4: 模板占位符 {{KEY}}，一次性替换，注入内容不再二次解析 */
+    private static final Pattern UI_TOKEN = Pattern.compile("\\{\\{([A-Z_]+)\\}\\}");
+    /** 外观设置允许覆盖的 CSS 变量白名单（防止 CSS 注入） */
+    private static final Set<String> THEME_KEYS = new HashSet<>(Arrays.asList(
+            "--accent", "--accent-2", "--accent-ink", "--brand-deep", "--brand-mid",
+            "--brand-edge", "--brand-light", "--toast-edge", "--ink", "--tint",
+            "--line", "--warn", "--danger", "--muted"));
+    /** build 51 (R5): 单条请求行/请求头 16KB 上限，超限回 431，避免无界读行吃内存/被中间设备截断 */
+    private static final int MAX_LINE_BYTES = 16 * 1024;
+    /** build 51 (R5): 请求行超限专用异常（放外层，Java8 非静态内部类不能放 static） */
+    private static class LineTooLongException extends java.io.IOException {
+        private static final long serialVersionUID = 1L;
+        LineTooLongException(String msg) { super(msg); }
+    }
     /** 下载后给系统预留的最小可用空间（2GB），低于此值就淘汰旧文件 */
     private static final long RESERVE_BYTES = 2L * 1024 * 1024 * 1024;
     private final Context ctx;
@@ -455,6 +473,21 @@ public class WebServer implements Runnable {
             if (code == 416) return -1; // 交给调用方删残片重下
             if (code >= 400) throw new IOException("HTTP " + code);
 
+            // build 49 (R2): 失效直链常返回 200 + text/html 错误页，长度也"正确"。
+            // 开写前拒绝明确非媒体的 Content-Type，避免错误页被当成视频发布、覆盖旧副本。
+            // 缺失/未知类型一律放行，避免误伤合法源；HLS 仍走 downloadHls。
+            String ctype = conn.getHeaderField("Content-Type");
+            if (ctype != null) {
+                String ct = ctype.toLowerCase(Locale.US);
+                int semi = ct.indexOf(';');
+                if (semi >= 0) ct = ct.substring(0, semi).trim();
+                if (ct.startsWith("text/") || ct.equals("application/json")
+                        || ct.equals("application/xml") || ct.endsWith("+xml")
+                        || ct.contains("mpegurl")) {
+                    throw new IOException("响应非媒体内容: " + ctype);
+                }
+            }
+
             long need = -1;
             try { need = Long.parseLong(conn.getHeaderField("Content-Length")); }
             catch (Exception ignored) {}
@@ -627,7 +660,8 @@ public class WebServer implements Runnable {
 
     /**
      * 空间预检：若可用空间 - 本次需要 < 预留阈值，淘汰已下载文件直到空间足够。
-     * v18 两级删除：先删「未收藏」的（最旧优先），全删完还不够才删「收藏」的（最旧优先）。
+     * build 49 (R4): 收藏文件一律不清理（兑现 UI「收藏可防止自动清理」承诺）；
+     * 删除前一刻重新复核收藏状态，堵住「生成名单→删除」之间的竞态窗口。
      * exclude 是当前正在写的文件，跳过。
      */
     private synchronized void ensureSpace(long required, File exclude) {
@@ -641,12 +675,13 @@ public class WebServer implements Runnable {
 
             File[] fs = dlDir.listFiles();
             if (fs == null) return;
-            List<File> plain = new ArrayList<File>();   // 未收藏：优先删
-            List<File> fav = new ArrayList<File>();     // 收藏：最后才删
+            List<File> plain = new ArrayList<File>();   // 未收藏：唯一可清理对象
             String excludePath = exclude == null ? "" : exclude.getAbsolutePath();
+            Set<String> favAtList = favoriteFileNames(); // 名单生成时的收藏快照
             for (File f : fs) {
                 if (!f.isFile() || f.getAbsolutePath().equals(excludePath)) continue;
-                if (isFavoriteFile(f)) fav.add(f); else plain.add(f);
+                if (favAtList.contains(f.getName())) continue; // 收藏一律不进清理名单
+                plain.add(f);
             }
             Comparator<File> oldestFirst = new Comparator<File>() {
                 public int compare(File a, File b) {
@@ -654,28 +689,24 @@ public class WebServer implements Runnable {
                 }
             };
             Collections.sort(plain, oldestFirst);
-            Collections.sort(fav, oldestFirst);
 
-            // 第一轮：未收藏文件（最旧先删）
+            // 删除前一刻重新取一次收藏快照：堵住「生成名单 → 实际删除」之间用户刚点收藏的竞态窗口。
+            // 取整份快照一次（O(记录数)）而非逐文件 isFavoriteFile()（避免 N×M 性能退化）。
+            Set<String> favBeforeDelete = favoriteFileNames();
             for (File f : plain) {
                 if (avail - required >= RESERVE_BYTES) break;
+                if (favBeforeDelete.contains(f.getName())) {
+                    Log.i("CastList", "space cleanup skip (favorited meanwhile): " + f.getName());
+                    continue;
+                }
                 long sz = f.length();
                 if (f.delete()) {
                     avail += sz;
-                    Log.i("CastList", "space cleanup [plain] deleted: " + f.getName() + " " + sz + "B");
+                    Log.i("CastList", "space cleanup deleted [non-favorite]: " + f.getName() + " " + sz + "B");
                 }
             }
-            // 第二轮：仍不够才动收藏文件（最旧先删）
-            if (avail - required < RESERVE_BYTES && !fav.isEmpty()) {
-                Log.w("CastList", "still low space after plain cleanup -> deleting FAVORITE files");
-                for (File f : fav) {
-                    if (avail - required >= RESERVE_BYTES) break;
-                    long sz = f.length();
-                    if (f.delete()) {
-                        avail += sz;
-                        Log.i("CastList", "space cleanup [favorite] deleted: " + f.getName() + " " + sz + "B");
-                    }
-                }
+            if (avail - required < RESERVE_BYTES) {
+                Log.w("CastList", "still low space: no more reclaimable files (favorites kept)");
             }
         } catch (Exception e) {
             Log.w("CastList", "ensureSpace: " + e.getMessage());
@@ -698,6 +729,11 @@ public class WebServer implements Runnable {
             while ((c = in.read()) != -1) {
                 if (c == '\n') break;
                 if (c != '\r') buf.write(c);
+                // build 51 (R5): 有界读行，超限抛专用异常 → run() 回 431
+                if (buf.size() > MAX_LINE_BYTES) {
+                    throw new LineTooLongException("request line/header exceeds "
+                            + MAX_LINE_BYTES + " bytes");
+                }
             }
             if (buf.size() == 0 && c == -1) return null;
             return new String(buf.toByteArray(), "UTF-8");
@@ -748,6 +784,13 @@ public class WebServer implements Runnable {
                 } else {
                     send("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS, PROPFIND, POST\r\nContent-Length: 0\r\n\r\n");
                 }
+            } catch (LineTooLongException e) {
+                // build 51 (R5): 请求行/头过长 → 431（与审查对象一致的错误语义，但不改 GET 协议）
+                Log.w("CastList", "handler 431: " + e.getMessage());
+                try {
+                    send("HTTP/1.1 431 Request Header Fields Too Large\r\n"
+                            + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                } catch (Exception ignored) {}
             } catch (Exception e) {
                 Log.w("CastList", "handler: " + e.getMessage());
             } finally {
@@ -756,7 +799,17 @@ public class WebServer implements Runnable {
         }
 
         private void routeGet(String path, String query) throws IOException {
-            if (path.equals("/api/list")) {
+            if (path.equals("/api/jobs")) {
+                // build 61: 主页下载进度专用轻量接口，避免每秒拉取完整记录列表。
+                // build 65: 必须构造 JSONObject；jobs 是 Map，直接 toString() 会得到 {41={...}} 非法 JSON，前端 r.json() 必然失败。
+                JSONObject out = new JSONObject();
+                try {
+                    for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
+                        out.put(e.getKey(), e.getValue());
+                    }
+                } catch (Exception ignored) {}
+                sendJson(out.toString());
+            } else if (path.equals("/api/list")) {
                 JSONObject js = new JSONObject();
                 try {
                     js.put("records", store.all());
@@ -808,6 +861,17 @@ public class WebServer implements Runnable {
                     sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
                     return;
                 }
+                // build 50 (R1): 删除请求必须带目标记录的 uuid。
+                // 旧列表缓存的 id 在「删最大 id → 重启 → 新记录复用该 id」后会指向新片，
+                // 此时 rec.uuid 与请求 uuid 必然不符 → 拒绝且要求刷新，杜绝误删新视频。
+                // 409 语义放在 JSON body 的 code 字段（API 统一 HTTP 200 + JSON 约定），双端读 body 判断。
+                String reqUuid = param(query, "uuid");
+                String recUuid = rec.optString("uuid", "");
+                if (recUuid.isEmpty() || !recUuid.equals(reqUuid)) {
+                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                            + "\"msg\":\"列表已更新，请刷新后重试（避免误删新视频）\"}");
+                    return;
+                }
                 String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
                 File f = new File(dlDir, new File(fn).getName()); // getName 防路径穿越
 
@@ -821,14 +885,24 @@ public class WebServer implements Runnable {
                         ids.add(String.valueOf(r.optInt("id")));
                     }
                 }
-                // 先删文件，再批量删记录（记录是文件的索引，文件没了这些记录就是孤儿）
-                boolean fileDeleted = !f.exists() || (f.isFile() && f.delete());
-                for (String rid : ids) jobs.remove(rid); // 清内存态任务
+                // build 49 (R3): 先落盘记录、确认 revision 自增后才删文件。
+                // 记录落盘失败时文件保留（避免重启后「记录复活但文件已没」）。
+                long revBefore = store.revision();
                 int deleted = store.deleteIds(ids);
-                sendJson("{\"ok\":" + (fileDeleted && deleted > 0)
+                boolean recordCommitted = deleted > 0 && store.revision() > revBefore;
+                boolean fileDeleted = false;
+                if (recordCommitted) {
+                    for (String rid : ids) jobs.remove(rid); // 清内存态任务
+                    fileDeleted = !f.exists() || (f.isFile() && f.delete());
+                }
+                // 部分成功明确告知，前端据此提示（msg 是硬编码常量，JSON 安全）
+                String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
+                        : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
+                sendJson("{\"ok\":" + (recordCommitted && fileDeleted)
                         + ",\"fileDeleted\":" + fileDeleted
                         + ",\"deletedCount\":" + deleted
-                        + ",\"recordDeleted\":" + (deleted > 0) + "}");
+                        + ",\"recordDeleted\":" + recordCommitted
+                        + ",\"msg\":" + JSONObject.quote(msg) + "}");
 
             } else if (path.equals("/api/setresume")) {
                 // v16: 开机自动重播开关。on=1 开 / on=0 关；空参数返回当前状态
@@ -895,7 +969,7 @@ public class WebServer implements Runnable {
 
             } else if (path.equals("/api/events")) {
                 // SSE 订阅：长连接，数据变化才推送；浏览器局部更新，不整页刷新
-                serveEvents();
+                serveEvents("1".equals(param(query, "light")));
 
             } else if (path.equals("/api/export")) {
                 sendJson(store.all().toString());
@@ -984,6 +1058,42 @@ public class WebServer implements Runnable {
                 // v33: 手机版 APK 下载 —— 优先用网页上传的覆盖包，否则用 assets 内置包
                 serveMobileApk();
 
+            } else if (path.equals("/ui/panel.css")) {
+                // UI-4: 公共样式表
+                serveAsset("ui/panel.css", "text/css; charset=utf-8");
+            } else if (path.equals("/ui/panel.js")) {
+                // UI-4: 公共 JS（GET 协议函数体）
+                serveAsset("ui/panel.js", "application/javascript; charset=utf-8");
+            } else if (path.equals("/api/theme")) {
+                sendJson("{\"ok\":true,\"vars\":" + themeVarsJson() + "}");
+            } else if (path.equals("/api/settheme")) {
+                // 外观设置：白名单变量 + 6 位 hex 校验，避免 CSS 注入
+                if ("1".equals(param(query, "reset"))) {
+                    themePrefs().edit().remove("vars").apply();
+                    sendJson("{\"ok\":true,\"msg\":\"已恢复默认配色\"}");
+                } else {
+                    String raw = param(query, "vars");
+                    JSONObject out = new JSONObject();
+                    try {
+                        if (raw.length() > 2000) throw new IllegalArgumentException("too long");
+                        JSONObject in = new JSONObject(raw);
+                        Iterator<String> it = in.keys();
+                        int n = 0;
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            String v = in.optString(k, "");
+                            if (!THEME_KEYS.contains(k) || !v.matches("#[0-9a-fA-F]{6}"))
+                                throw new IllegalArgumentException("bad value");
+                            if (++n > 20) throw new IllegalArgumentException("too many");
+                            out.put(k, v);
+                        }
+                    } catch (Exception e) {
+                        sendJson("{\"ok\":false,\"msg\":\"主题参数不合法\"}");
+                        return;
+                    }
+                    themePrefs().edit().putString("vars", out.toString()).apply();
+                    sendJson("{\"ok\":true}");
+                }
             } else if (path.equals("/qr.js")) {
                 // v33: 二维码生成库（MIT，随 APK assets 分发），浏览器端按当前 host 动态生成
                 serveAsset("qr.js", "application/javascript; charset=utf-8");
@@ -1174,7 +1284,7 @@ public class WebServer implements Runnable {
          * 浏览器用 EventSource 接收，仅替换列表容器，不再每 5 秒整页 reload。
          * 每 15 秒发一次心跳注释，防止中间设备断开空闲连接。
          */
-        private void serveEvents() throws IOException {
+        private void serveEvents(boolean light) throws IOException {
             OutputStream os = socket.getOutputStream();
             os.write(("HTTP/1.1 200 OK\r\n"
                     + "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -1189,9 +1299,9 @@ public class WebServer implements Runnable {
                 String fp = dataFingerprint();
                 if (!fp.equals(lastFp)) {
                     lastFp = fp;
-                    String html = listBodyHtml(); // 只发可变内容（空间条+状态栏+表格），不含 <!DOCTYPE>
-                    html = html.replace("\n", ""); // SSE data 必须是单行
-                    os.write(("event: update\ndata: " + html + "\n\n").getBytes("UTF-8"));
+                    // 收藏/管理页只需要“数据变了”的信号，不传输主页卡片 HTML，避免每次更新都白跑 20KB+ 渲染。
+                    String data = light ? "1" : listBodyHtml().replace("\n", "");
+                    os.write(("event: update\ndata: " + data + "\n\n").getBytes("UTF-8"));
                     os.flush();
                 }
                 beat++;
@@ -1212,10 +1322,10 @@ public class WebServer implements Runnable {
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
                 sb.append(",j").append(e.getKey()).append("=").append(e.getValue().optString("status", ""));
             }
-            sb.append(",f=").append(fileCount()).append(",free=").append(freeBytes());
+            // build 57: freeBytes() 会随系统日志/缓存每秒波动，若放进指纹会让三页无数据变化也反复重绘；
+            // 收藏变化已包含在 Store.revision() 中，无需再 O(N) 统计 favoriteCount()。
+            sb.append(",f=").append(fileCount());
             sb.append(",resume=").append(store.isResumeOnBoot()); // v16: 开关变化也触发 SSE 同步多标签页
-            // v18: 收藏数量/标记变化也推一次，保证收藏按钮在各标签同步
-            sb.append(",fav=").append(store.favoriteCount());
             // v18: 只把"重试中"这种低频状态变化纳入指纹（避免每秒网速变化都重绘主页 DOM）。
             //      实时进度/网速由设备状态页自己每 2 秒轮询 /api/list 获取，不依赖 SSE。
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
@@ -1225,17 +1335,18 @@ public class WebServer implements Runnable {
             return sb.toString();
         }
 
-        /** 边下边放播放页：HTML5 video 走 /file/xxx?inline=1，支持拖动进度条（Range） */
+        /** 边下边放播放页：HTML5 video 走 /file/xxx?inline=1，支持拖动进度条（Range）
+         *  UI-3 build 55: 仿 1.1 play.html 增强——返回链接 / eyebrow / 大标题 / playsinline+preload /
+         *  状态提示（播放失败 notice）/ 下载+复制播放地址按钮组 / readonly 直链输入框（focus 全选、复制降级）。
+         *  红线：我们全是 mp4，TYPE 恒 MP4；esc(name) / urlEncode(name) 保留；接口/协议/DOM 结构不动。 */
+        /** UI-4: 播放页在 assets/ui/play.html；title 仍必须 esc（name 来自 URL 路径）。 */
         private void servePlayPage(String name) throws IOException {
             String enc = urlEncode(name);
-            String body = "<h2>▶ " + esc(name) + "</h2>"
-                    + "<video src=\"/file/" + enc + "?inline=1\" controls autoplay "
-                    + "style=\"width:100%;max-width:860px;background:#000\"></video>"
-                    + "<p style='margin-top:14px'><a href=\"/file/" + enc + "\">⬇ 下载到本地</a> · "
-                    + "<a href=\"/manage\">← 管理 / 已下载</a></p>"
-                    + "<p><small>浏览器边下边放；若无法播放（编码不兼容），请用 VLC/PotPlayer 打开 "
-                    + "http://" + localIp() + ":" + PORT + "/file/" + enc + "</small></p>";
-            // v41 安全：title 直接拼进 <title>，必须转义（name 来自 URL 路径，用户可控）
+            String streamUrl = "http://" + localIp() + ":" + PORT + "/file/" + enc;
+            String body = render("ui/play.html", uiMap(
+                    "NAME", esc(name),
+                    "ENC", enc,
+                    "STREAM_URL_JS", JSONObject.quote(streamUrl)));
             send(page("播放 - " + esc(name), body), "text/html; charset=utf-8");
         }
 
@@ -1299,7 +1410,8 @@ public class WebServer implements Runnable {
                     || path.equals("/api/setresume") || path.equals("/api/favorite")
                     || path.equals("/api/favfile") || path.equals("/api/playontv")
                     || path.equals("/api/setadb") || path.equals("/api/installapk")
-                    || path.equals("/api/uploadmobile") || path.equals("/api/resetmobile");
+                    || path.equals("/api/uploadmobile") || path.equals("/api/resetmobile")
+                    || path.equals("/api/settheme");
         }
 
         /**
@@ -1524,348 +1636,206 @@ public class WebServer implements Runnable {
         }
 
         // ===== 页面生成 =====
+        /** UI-4 build 69: 公共布局改由 assets/ui/layout.html 渲染；CSS/JS 外链，head 只加载一次。 */
         private String page(String title, String body) {
-            return "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-                    + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                    + "<title>" + title + "</title><style>"
-                    + "body{font-family:-apple-system,'Microsoft YaHei',sans-serif;max-width:900px;"
-                    + "margin:24px auto;padding:0 16px;color:#222}"
-                    + "h1{font-size:22px}table{width:100%;border-collapse:collapse;font-size:14px}"
-                    + "th,td{padding:9px 8px;border-bottom:1px solid #e5e5e5;text-align:left;vertical-align:top}"
-                    + "th{background:#fafafa}.btn{background:#1677ff;color:#fff;border:0;padding:5px 12px;"
-                    + "border-radius:5px;cursor:pointer;font-size:13px;text-decoration:none;display:inline-block}"
-                    + ".btn.tv{background:#722ed1}.btn.del{background:#ff4d4f}.st{font-size:12px;color:#666}.ok{color:#0a0}a{color:#1677ff}"
-                    + ".bar{background:#f0f7ff;padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}"
-                    + ".hero{background:linear-gradient(135deg,#1677ff,#4096ff);color:#fff;padding:16px 18px;"
-                    + "border-radius:10px;margin-bottom:16px}"
-                    + ".hero .host{font-size:24px;font-weight:700;letter-spacing:.5px;word-break:break-all}"
-                    + ".hero .host a{color:#fff;text-decoration:none;border-bottom:1px dashed rgba(255,255,255,.7)}"
-                    + ".hero .real{margin-top:6px;font-size:12px;opacity:.92;word-break:break-all}"
-                    + ".bar2{background:#fff;border:1px solid #e5e5e5;border-radius:8px;padding:12px 14px;"
-                    + "margin-bottom:16px;font-size:13px}"
-                    + ".track{height:8px;background:#eef2f7;border-radius:4px;margin:8px 0 4px;overflow:hidden}"
-                    + ".fill{height:100%;background:#1677ff;border-radius:4px}"
-                    // v18: 顶部导航条 + 收藏星标 + 状态页样式
-                    + ".nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;"
-                    + "border-bottom:1px solid #e5e5e5;padding-bottom:10px}"
-                    + ".nav a{padding:6px 14px;border-radius:6px;text-decoration:none;"
-                    + "background:#f5f5f5;color:#444;font-size:14px}"
-                    + ".nav a.on{background:#1677ff;color:#fff;font-weight:600}"
-                    // v42: 版本徽标（醒目紫底白字，贴在导航条右侧，一眼确认当前运行版本）
-                    + ".ver{margin-left:auto;background:#722ed1;color:#fff;padding:6px 12px;"
-                    + "border-radius:6px;font-size:13px;font-weight:700;white-space:nowrap}"
-                    + ".btn.fav{background:#faad14}.btn.fav.on{background:#fa8c16}"
-                    + ".pill{display:inline-block;padding:2px 8px;border-radius:10px;"
-                    + "font-size:12px;background:#f0f0f0;color:#666}"
-                    + ".pill.dl{background:#e6f4ff;color:#1677ff}.pill.err{background:#fff1f0;color:#ff4d4f}"
-                    + ".pill.fav{background:#fff7e6;color:#d46b08}"
-                    + ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));"
-                    + "gap:12px;margin-bottom:16px}"
-                    + ".card{background:#fafafa;border:1px solid #e5e5e5;border-radius:8px;padding:12px 14px}"
-                    + ".card .k{font-size:12px;color:#888}.card .v{font-size:20px;font-weight:700;margin-top:4px}"
-                    + ".toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}"
-                    + ".toolbar a{padding:5px 12px;background:#f5f5f5;border-radius:5px;text-decoration:none;font-size:13px}"
-                    + ".toolbar a.on{background:#1677ff;color:#fff}"
-                    + "input[type=checkbox]{cursor:pointer;width:15px;height:15px}"
-                    + "</style></head><body>"
-                    + "<div class=\"nav\" id=\"nav\">"
-                    + "<a href=\"/\" data-p=\"/\">📺 播放列表</a>"
-                    + "<a href=\"/favorites\" data-p=\"/favorites\">⭐ 收藏列表</a>"
-                    + "<a href=\"/status\" data-p=\"/status\">📊 设备状态</a>"
-                    // v24: 合并「管理 + 已下载」为一页，导航去掉重复的 📁 已下载
-                    + "<a href=\"/manage\" data-p=\"/manage\">🔧 管理 / 已下载</a>"
-                    + "<a href=\"/webdav\" target=\"_blank\" data-p=\"/webdav\" title=\"用 WebDAV 在电脑上打开下载目录（只读）\">📂 打开下载目录</a>"
-                    + "<span class=\"ver\" title=\"内部构建号（非对外版本号），对外版本见安装包 Manifest\">build 48</span>"
-                    + "</div>"
-                    + "<script>(function(){var p=location.pathname;"
-                    + "var as=document.getElementById('nav').getElementsByTagName('a');"
-                    + "for(var i=0;i<as.length;i++){if(as[i].getAttribute('data-p')===p)as[i].className='on';}"
-                    + "})();</script>"
-                    + body
-                    // v10: 电视播放按钮通用脚本（列表页 + 下载页共用）
-                    + "<script>"
-                    + "function tvPlay(a){"
-                    + "var old=a.innerHTML;a.innerHTML='⏳ 发送中…';"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "a.innerHTML=j.ok?'✓ 已发送到电视':'✗ '+j.msg;"
-                    + "setTimeout(function(){a.innerHTML=old},3000);"
-                    + "}).catch(function(){a.innerHTML='✗ 请求失败';"
-                    + "setTimeout(function(){a.innerHTML=old},3000)});"
-                    + "return false;};"
-                    // v15: 删除已下载文件（异步 fetch，弹确认，不跳 JSON 页）
-                    // 主页 '/'：靠 SSE 指纹变化自动刷新按钮为“下载”，无需整页刷新
-                    // v24: /manage 页用自己的 mgrDel() 局部刷新（保留排序/勾选状态）；
-                    //      这里保留通用兜底，旧 /downloads 书签已 302 到 /manage
-                    + "function delFile(a){"
-                    + "if(!confirm('删除此文件?'))return false;"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "a.innerHTML=j.ok?'✓ 已删除':'✗ 失败';"
-                    + "if(j.ok&&location.pathname==='/manage'){setTimeout(function(){location.reload()},600);}"
-                    + "else{setTimeout(function(){a.innerHTML='✕ 删除'},3000);}"
-                    + "}).catch(function(){a.innerHTML='✗ 请求失败';"
-                    + "setTimeout(function(){a.innerHTML='✕ 删除'},3000)});"
-                    + "return false;};"
-                    // v30: 完整删除（主页列表）—— 同时删文件 + 播放历史记录，成功后整页刷新
-                    + "function delFull(a){"
-                    + "if(!confirm('删除此视频? 下载文件和播放历史都会删除，不可恢复'))return false;"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "a.innerHTML=j.ok?'✓ 已删除':'✗ 失败';"
-                    + "if(j.ok){setTimeout(function(){location.reload()},600);}"
-                    + "else{setTimeout(function(){a.innerHTML='✕ 删除'},3000);}"
-                    + "}).catch(function(){a.innerHTML='✗ 请求失败';"
-                    + "setTimeout(function(){a.innerHTML='✕ 删除'},3000)});"
-                    + "return false;};"
-                    // v16: 开机自动重播开关——异步写设置，失败回滚复选框；SSE 会用服务端值覆盖以同步多标签页
-                    + "function setResume(cb){"
-                    + "var was=cb.checked;"
-                    + "fetch('/api/setresume?on='+(was?1:0)).then(function(r){return r.json()}).then(function(j){"
-                    + "if(!j.ok){cb.checked=!was;}"
-                    + "}).catch(function(){cb.checked=!was;});"
-                    + "};"
-                    // v18: 收藏切换——成功后靠 SSE 指纹变化刷新按钮，不整页刷新
-                    + "function favToggle(a){"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "if(!j.ok){a.innerHTML='✗ 失败';setTimeout(function(){location.reload()},800);}"
-                    // v25: 收藏页切换成功后立即刷新列表与计数，不必等 SSE；主页无 loadFav 则跳过
-                    + "else if(typeof loadFav==='function'){loadFav();}"
-                    + "}).catch(function(){location.reload();});"
-                    + "return false;};"
-                    + "</script>"
-                    + "</body></html>";
+            return render("ui/layout.html", uiMap(
+                    "TITLE", title,
+                    "THEME_VARS", themeVarsCss(),
+                    "THEME_JSON", themeVarsJson(),
+                    "BUILD", BUILD_TAG,
+                    "BODY", body));
+        }
+
+        /** UI-4: 读取并缓存 assets/ui/ 模板（只读取打包进 APK 的固定模板，不开放任意文件） */
+        private String template(String name) {
+            String s = UI_CACHE.get(name);
+            if (s == null) {
+                byte[] b = readAsset(name);
+                if (b == null) return "";
+                try { s = new String(b, "UTF-8"); } catch (Exception e) { return ""; }
+                UI_CACHE.put(name, s);
+            }
+            return s;
+        }
+
+        /** UI-4: 一次性替换 {{KEY}}；注入内容不会被二次解析 */
+        private String render(String name, Map<String, String> vals) {
+            String t = template(name);
+            Matcher m = UI_TOKEN.matcher(t);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
+                String v = vals == null ? null : vals.get(m.group(1));
+                m.appendReplacement(sb, Matcher.quoteReplacement(v == null ? "" : v));
+            }
+            m.appendTail(sb);
+            return sb.toString();
+        }
+
+        private Map<String, String> uiMap(String... kv) {
+            Map<String, String> m = new HashMap<>();
+            for (int i = 0; i + 1 < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+            return m;
+        }
+
+        /** 外观设置：SharedPreferences 持久化；值经白名单 + 6 位 hex 校验，避免 CSS 注入 */
+        private android.content.SharedPreferences themePrefs() {
+            return ctx.getSharedPreferences("ui_theme", Context.MODE_PRIVATE);
+        }
+        private JSONObject themeVars() {
+            String sp = themePrefs().getString("vars", "");
+            try { return new JSONObject(sp); } catch (Exception e) { return new JSONObject(); }
+        }
+        private String themeVarsCss() {
+            JSONObject o = themeVars();
+            StringBuilder sb = new StringBuilder(":root{");
+            Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (!THEME_KEYS.contains(k)) continue;
+                String v = o.optString(k, "");
+                if (!v.matches("#[0-9a-fA-F]{6}")) continue;
+                sb.append(k).append(':').append(v).append(';');
+            }
+            return sb.append('}').toString();
+        }
+        private String themeVarsJson() {
+            JSONObject o = themeVars();
+            return o.length() == 0 ? "{}" : o.toString();
         }
 
         /** 首屏 HTML：顶部一个合并提示块 + 可变内容 + 尾部二维码卡片 + 页脚 + EventSource 客户端脚本 */
+        /** UI-4: 主页提示 bar / 二维码卡片 / 页脚 / 专用脚本在 assets/ui/index.html、mobile.html。 */
         private String listHtml() {
-            // v48: 三条提示（手机版 / 打开面板bat / WebDAV）合并成一个 bar 块，放在导航栏下方。
-            //      提示与二维码卡片都在 #dyn 之外，不会被 SSE 重绘覆盖；锚点可跳到尾部二维码。
-            return mobileHintHtml()
-                    + listBodyHtml()
-                    + mobileCardHtml()
-                    + "<p id=\"foot\"><small>服务运行在电视果本机 · 下载文件保存在 " + esc(dlDir.getAbsolutePath())
-                    + " · 订阅模式：数据变化自动更新，页面不刷新</small></p>"
-                    + "<script>"
-                    + "var es=new EventSource('/api/events');"
-                    + "es.addEventListener('update',function(e){"
-                    + "var box=document.getElementById('dyn');if(box)box.innerHTML=e.data;"
-                    + "});"
-                    + "</script>";
+            String mobileCard = render("ui/mobile.html", uiMap(
+                    "MOBILE_URL", esc("http://" + localIp() + ":" + PORT + "/mobile.apk")));
+            return render("ui/index.html", uiMap(
+                    "LIST_BODY", listBodyHtml(),
+                    "MOBILE_CARD", mobileCard,
+                    "DL_DIR", esc(dlDir.getAbsolutePath())));
         }
 
-        /**
-         * v48: 顶部合并提示块——手机版 / 打开面板bat / WebDAV 三条提示收进同一个 bar。
-         * 在 #dyn 之外，不会被 SSE 重绘覆盖；锚点可跳到页面尾部二维码卡片。
-         */
-        private String mobileHintHtml() {
-            return "<div class=\"bar\" style=\"margin-bottom:16px;line-height:1.9\">"
-                    + "📱 需要手机版 App？<a href=\"#mobileQrCard\">扫描本页尾部二维码下载手机端 ↓</a>"
-                    + "　<span class=\"st\">（与电视果连同一 WiFi，打开自动探测播放历史）</span><br>"
-                    + "📁 在电脑上运行项目根目录的「打开电视果面板.bat」，自动探测电视果 IP 并打开本页。"
-                    + "IP 由路由器分配经常变化，不用手动记地址。<br>"
-                    + "📁 需要在电脑上浏览下载目录？<a href=\"/webdav\" target=\"_blank\">打开 WebDAV 使用说明（只读）→</a>"
-                    + "　<span class=\"st\">（资源管理器地址 / 首次配置 / 大文件复制说明都在该页）</span></div>";
+        /** build 61: 主页行内下载进度；首屏直接输出当前值，随后由轻量 /api/jobs 更新。 */
+        private String downloadProgressHtml(String id, JSONObject job) {
+            if (job == null) return "";
+            int pct = job.optInt("progress", -1);
+            long size = job.optLong("size", 0), total = job.optLong("total", 0);
+            long speed = job.optLong("speed", 0);
+            boolean known = pct >= 0 && total > 0;
+            String value = known ? pct + "%" : "正在下载";
+            String detail = fmtSize(size) + (total > 0 ? " / " + fmtSize(total) : "")
+                    + (speed > 0 ? " · " + fmtSize(speed) + "/s" : "");
+            return "<div class=\"clip-download" + (known ? "" : " indeterminate") + "\" data-job=\""
+                    + esc(id) + "\" role=\"progressbar\" aria-label=\"下载进度\""
+                    + (known ? " aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"" + pct + "\""
+                            + " aria-valuetext=\"" + value + "\"" : "")
+                    + "><div class=\"track\"><div class=\"fill\" style=\"width:"
+                    + (known ? Math.max(0, Math.min(100, pct)) : 35) + "%\"></div></div>"
+                    + "<span class=\"dl-detail\">" + esc(value + " · " + detail) + "</span></div>";
         }
 
-        /**
-         * v33: 主页「手机版 App」二维码卡片；v35 移到页面尾部（播放列表表格之后、页脚之前）。
-         * 关键：必须放在 #dyn 之外 —— dyn 会被 SSE 每次数据变化时整体重绘，
-         * 放里面二维码 div 会被覆盖、script 会反复执行。
-         * 二维码内容用 location.origin 动态拼，电视果 IP（DHCP）变了会自动跟随。
-         */
-        private String mobileCardHtml() {
-            return "<div id=\"mobileQrCard\" class=\"bar2\" style=\"background:#f6ffed;border-color:#b7eb8f;"
-                    + "display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap\">"
-                    + "<div id=\"mobileQr\" style=\"flex:0 0 148px;width:148px;height:148px;"
-                    + "background:#fff;padding:6px;border:1px solid #e5e5e5;border-radius:6px\"></div>"
-                    + "<div style=\"flex:1 1 280px;min-width:240px\">"
-                    + "<b>📱 手机版 App（与电视果同一 WiFi 即可用）</b>"
-                    + "<div style=\"margin-top:6px;line-height:1.9\">"
-                    + "用手机<b>相机 / 浏览器</b>扫左侧二维码下载安装；或在手机浏览器打开 "
-                    + "<a href=\"/mobile.apk\">⬇ 直接下载手机版 APK</a>。<br>"
-                    + "微信 / 支付宝内置浏览器会拦截 APK 下载，请用系统相机或 Chrome 扫码；"
-                    + "安装时需允许「未知来源应用」。<br>"
-                    + "装好后打开 App，会自动探测同网段电视果并显示播放历史。"
-                    + "</div>"
-                    + "<div class=\"st\" style=\"margin-top:8px;word-break:break-all\">"
-                    + "二维码内容：<code id=\"mobileQrUrl\" style=\"user-select:all;background:#fff;"
-                    + "padding:2px 6px;border-radius:3px\">"
-                    + esc("http://" + localIp() + ":" + PORT + "/mobile.apk") + "</code></div>"
-                    + "</div></div>"
-                    + "<script src=\"/qr.js\"></script>"
-                    + "<script>"
-                    + "(function(){"
-                    + "var url=location.origin+'/mobile.apk';"
-                    + "var u=document.getElementById('mobileQrUrl');if(u)u.textContent=url;"
-                    + "var box=document.getElementById('mobileQr');"
-                    + "try{"
-                    + "var qr=qrcode(0,'M');qr.addData(url);qr.make();"
-                    + "var n=qr.getModuleCount(),pad=4,total=n+pad*2;"
-                    + "var s='<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100%\" height=\"100%\""
-                    + " viewBox=\"0 0 '+total+' '+total+'\" shape-rendering=\"crispEdges\">';"
-                    + "s+='<rect width=\"'+total+'\" height=\"'+total+'\" fill=\"#fff\"/>';"
-                    + "for(var r=0;r<n;r++){for(var c=0;c<n;c++){if(qr.isDark(r,c)){"
-                    + "s+='<rect x=\"'+(c+pad)+'\" y=\"'+(r+pad)+'\" width=\"1\" height=\"1\" fill=\"#000\"/>';"
-                    + "}}}"
-                    + "s+='</svg>';box.innerHTML=s;"
-                    + "}catch(e){box.textContent='二维码生成失败：'+e.message;}"
-                    + "})();"
-                    + "</script>";
-        }
-
-        /** 可变内容（空间条 + 状态栏 + 表格）——首屏与 SSE 推送共用，ID 用 dyn 包住；v48 起不含静态提示 */
+        /** UI-2 build 56：主页卡片流 + 搜索 + 可分页开关；首屏与 SSE 推送共用，静态提示/二维码仍在 dyn 外。build 65 删 eyebrow/大标题，build 67 删 intro，build 68 删「全部投屏」标题行并把导出 JSON 移到工具行。 */
         private String listBodyHtml() {
             JSONArray arr = store.all();
-            StringBuilder rows = new StringBuilder();
+            StringBuilder cards = new StringBuilder();
             for (int i = arr.length() - 1; i >= 0; i--) {
                 JSONObject r = arr.optJSONObject(i);
                 if (r == null) continue;
                 String id = String.valueOf(r.optInt("id"));
-                // 保留原始标题：按钮状态要靠它反查磁盘文件（jobs 是内存态，服务重启后清空）
                 String rawTitle = r.optString("title", "video");
                 String title = esc(rawTitle);
                 if (title.isEmpty()) title = "(无标题)";
                 String site = esc(r.optString("site_id", ""));
                 String date = esc(r.optString("record_date", ""));
-                String dur = esc(r.optString("duration", ""));
+                String dur = r.optString("duration", "");
                 JSONObject job = jobs.get(id);
-                String btn = "下载按钮占位";
                 String st = job == null ? "" : job.optString("status", "");
-                // 服务重启后 jobs 清空，但文件仍在磁盘：按下载时的同名规则反查
                 File saved = new File(dlDir, safeFilename(rawTitle) + ".mp4");
                 boolean hasFile = saved.isFile() && saved.length() > 0;
+                String actions;
+                String state;
                 if ("downloading".equals(st)) {
-                    btn = "<span class=\"st\">⏬ 自动下载中…</span>";
+                    actions = downloadProgressHtml(id, job);
+                    state = "下载中";
                 } else if ("done".equals(st) || hasFile) {
-                    // 优先用 job 里的文件名，重启后用磁盘反查的文件名
                     String fn = "done".equals(st) ? job.optString("file", "") : saved.getName();
                     long size = "done".equals(st) ? job.optLong("size") : saved.length();
-                    btn = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
+                    actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
                             + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
                             + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "
                             + "<a class=\"btn\" href=\"/file/" + urlEncode(fn) + "\">⬇ 下载</a> "
-                            // v30: 主页删除 = 下载文件 + 播放历史一起删（与手机版行为一致）
                             + "<a class=\"btn del\" href=\"/api/deletefull?id=" + id
-                            + "\" onclick=\"return delFull(this)\">✕ 删除</a> "
-                            + "<span class=\"st ok\">✓ " + fmtSize(size) + "</span>";
+                            + "&uuid=" + urlEncode(r.optString("uuid", ""))
+                            + "\" onclick=\"return delFull(this)\">✕ 删除</a>";
+                    state = "已保存 · " + fmtSize(size);
                 } else if ("error".equals(st)) {
-                    btn = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">重试</a>"
-                            + "<div class=\"st\">" + esc(job.optString("msg", "")) + "</div>";
+                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">重试</a>"
+                            + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
+                    state = "下载失败";
                 } else {
-                    btn = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">下载</a>";
+                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">下载</a>";
+                    state = "未下载";
                 }
-                // v18: 收藏按钮（已收藏=实心星+高亮），点击异步切换，SSE 自动刷新
+                if (!dur.isEmpty()) state += " · " + dur;
                 boolean faved = r.optBoolean("favorite", false);
                 String favBtn = "<a class=\"btn fav" + (faved ? " on" : "") + "\" "
                         + "href=\"/api/favorite?id=" + id + "&on=" + (faved ? 0 : 1)
-                        + "\" onclick=\"return favToggle(this)\" title=\"收藏后空间不足时最后删除\">"
-                        + (faved ? "★ 已收藏" : "☆ 收藏") + "</a> ";
-                rows.append("<tr><td>").append(id).append("</td><td>").append(title)
-                        .append("</td><td>").append(site).append("</td><td>").append(date)
-                        .append("</td><td>").append(dur).append("</td><td>").append(favBtn).append(btn)
-                        .append("</td></tr>");
+                        + "\" onclick=\"return favToggle(this)\" title=\"收藏的视频不会被自动清理\">"
+                        + (faved ? "★ 已收藏" : "☆ 收藏") + "</a>";
+                String searchText = esc(rawTitle + " " + r.optString("site_id", "") + " "
+                        + r.optString("record_date", "") + " " + id);
+                cards.append("<article class=\"clip\" data-search=\"").append(searchText).append("\">")
+                        .append("<div class=\"clip-info\"><p class=\"clip-meta\">").append(date)
+                        .append(" · #").append(id);
+                if (!site.isEmpty()) cards.append(" · ").append(site);
+                cards.append("</p><h3>").append(title).append("</h3><p class=\"clip-state\">")
+                        .append(esc(state)).append("</p></div><div class=\"clip-actions\">")
+                        .append(actions).append(favBtn).append("</div></article>");
             }
-            String table = rows.length() > 0
-                    ? "<table><tr><th>#</th><th>标题</th><th>站点</th><th>投屏时间</th><th>时长</th><th>操作</th></tr>"
-                    + rows + "</table>"
-                    : "<p>(列表为空 — 用手机向电视果投屏后，10 秒内自动出现并自动下载)</p>";
-            // v48: 三条静态提示已上移到 listHtml() 的合并提示块（#dyn 之外），此处不再重复渲染。
-            // 存储空间条：总容量 / 已用 / 剩余 / 已下载占用 + 进度条
+            String clips = cards.length() > 0
+                    ? "<section id=\"clipList\" class=\"clips\" aria-label=\"投屏记录\">" + cards + "</section>"
+                    : "<section id=\"clipList\" class=\"clips\" aria-label=\"投屏记录\"></section>";
+            clips += "<section id=\"clipEmpty\" class=\"empty" + (cards.length() > 0 ? " hidden" : "")
+                    + "\"><h3>还没有投屏记录</h3><p>从手机向电视果投屏后，片库会在下次轮询时更新。</p></section>";
+
             long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = downloadBytes();
             int pct = (total > 0 && used >= 0) ? (int) (used * 100 / total) : 0;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
-            String space = "<div class=\"bar2\"><b>存储空间</b>　总容量 " + fmtSize(total)
-                    + " · 已用 " + fmtSize(used) + " · 剩余 " + fmtSize(free)
-                    + " · 已下载占用 " + fmtSize(dl) + "（" + fileCount() + " 个文件）"
-                    + "<div class=\"track\"><div class=\"fill\" style=\"width:" + pct + "%\"></div></div>"
-                    + "<div class=\"st\">已用 " + pct + "% · 总容量为电视果整机存储，下载与系统共用"
-                    + " · 空间不足时自动删除最旧文件</div></div>";
-
-            // v16: 开机重播开关（默认开）。关闭后电视果重启只启动服务，不会自动把上次视频投回电视
+            String metrics = "<section class=\"library-metrics\" aria-label=\"片库概览\">"
+                    + "<div><small>投屏历史</small><strong>" + store.size() + " <em>条</em></strong></div>"
+                    + "<div><small>已收藏</small><strong>" + store.favoriteCount() + " <em>条</em></strong></div>"
+                    + "<div title=\"整机已用 " + pct + "% · 已下载 " + fmtSize(dl) + "（" + fileCount() + " 个文件）\">"
+                    + "<small>设备可用空间</small><strong>" + fmtSize(free) + "</strong>"
+                    + "<div class=\"track\"><div class=\"fill\" style=\"width:" + pct + "%\"></div></div></div></section>";
             boolean resumeOn = store.isResumeOnBoot();
-            String switchHtml = "<label title=\"关闭后：重启电视果只启动服务，不自动播放上次视频\" "
-                    + "style=\"cursor:pointer;user-select:none;white-space:nowrap\">"
-                    + "<input type=\"checkbox\" id=\"resumeOnBoot\" onchange=\"setResume(this)\""
-                    + (resumeOn ? " checked" : "") + "> 重启后自动播放上次视频</label>";
-            // v48: WebDAV 提示已并入顶部合并提示块；详情仍在 /webdav 页，用相对路径自动跟随当前 host。
-            String bar = "<div class=\"bar\">共 " + store.size() + " 条 · 已收藏 <b>" + store.favoriteCount()
-                    + "</b> 条 · 订阅模式（数据变化自动更新，页面不刷新）· 投屏即自动下载 · "
-                    + "<a href=\"/favorites\">收藏列表</a> · "
-                    + "<a href=\"/status\">设备状态</a> · "
-                    + "<a href=\"/manage\">管理</a> · "
-                    + "<a href=\"/api/export\">导出JSON</a> · "
-                    + "直链有时效，太旧需重新投屏<br>" + switchHtml + "</div>";
-            // v48: 只发可变内容（空间条 + 状态栏 + 表格）；三条静态提示在 #dyn 之外的合并提示块里
-            return "<div id=\"dyn\">" + space + bar + table + "</div>";
+            // build 65 删 eyebrow/大标题，build 67 删副标题与「⭐ 查看收藏」，build 68 删「全部投屏」标题行；导出 JSON 移到工具行（导航里没有的入口）
+            String tools = "<div class=\"library-tools\">"
+                    + "<input id=\"clipSearch\" class=\"clip-search\" type=\"search\" placeholder=\"搜索标题、站点、日期或 #编号\" aria-label=\"搜索投屏记录\">"
+                    + "<label class=\"resume\" title=\"关闭后一次显示全部搜索结果\"><input type=\"checkbox\" id=\"pageToggle\" checked> 分页显示（每页 50 条）</label>"
+                    + "<a class=\"btn\" href=\"/api/export\" title=\"导出全部投屏记录为 JSON 原始数据\">⬇ 导出 JSON</a>"
+                    + "</div>";
+            String bar = "<div class=\"bar\" style=\"margin-bottom:12px\">投屏即自动下载 · 数据变化自动更新，页面不刷新 · 直链有时效，太旧需重新投屏<br>"
+                    + "<label title=\"关闭后：重启电视果只启动服务，不自动播放上次视频\" style=\"cursor:pointer;user-select:none\">"
+                    + "<input type=\"checkbox\" id=\"resumeOnBoot\" onchange=\"setResume(this)\"" + (resumeOn ? " checked" : "")
+                    + "> 重启后自动播放上次视频</label></div>"
+                    + "<div id=\"clipPager\" class=\"pager\"><span class=\"page-info\" id=\"pageInfo\"></span>"
+                    + "<button type=\"button\" class=\"btn\" id=\"pagePrev\">← 上一页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页 →</button></div>";
+            return "<div id=\"dyn\">" + metrics + tools + bar + clips + "</div>";
         }
 
         /** v23: WebDAV 说明页——在电脑上打开下载目录，明确「只读模式」和两种打开方式的区别 */
+        /** UI-4: WebDAV 说明页在 assets/ui/webdav.html；UNC 仍用我们的 \DavWWWRoot，不加 \dav 后缀。 */
         private String webdavPageHtml() {
             String ip = localIp();
             String unc = "\\\\" + ip + "@18090\\DavWWWRoot";
             String url = "http://" + ip + ":" + PORT + "/dav/";
-            String codeStyle = "user-select:all;display:inline-block;padding:8px 12px;background:#fff;"
-                    + "border:1px solid #d9d9d9;border-radius:4px;font-size:16px";
-            String btnStyle = "padding:6px 14px;border:1px solid #1677ff;background:#1677ff;color:#fff;"
-                    + "border-radius:4px;cursor:pointer;font-size:13px";
-
-            StringBuilder sb = new StringBuilder();
-            // v26: 两条提示统一放到页面最上方（原来「首次使用」压在页面底部，容易漏看）
-            // 醒目只读提示
-            sb.append("<div class=\"bar2\" style=\"background:#fff1f0;border-color:#ffa39e\">")
-              .append("<b style=\"color:#cf1322\">🔒 只读模式</b>：WebDAV 只能浏览文件、把文件拖到电脑，")
-              .append("不能改名、删除或覆盖电视果上的文件。")
-              .append("需要删除请到「<a href=\"/manage\">管理 / 已下载</a>」页。</div>");
-            // 首次配置提示（与只读提示并列置顶）
-            sb.append("<div class=\"bar2\" style=\"background:#fffbe6;border-color:#ffe58f\">")
-              .append("<b>首次使用</b>：以管理员身份运行一次 <b>开启WebDAV.bat</b>")
-              .append("（启动 WebClient 服务 + 允许 HTTP 基本认证 + 解除大文件复制限制），之后直接打开即可。")
-              .append("WebDAV 服务端已在本 APK 内启用，端口 ").append(PORT).append("。</div>");
-            // v32: Windows 自带 WebDAV 客户端(WebClient)默认有 50MB 上限，复制大文件会误报
-            //      「文件访问被拒绝 / 需要管理员权限」。这里说明真实原因 + 彻底解决 + 绕行办法。
-            sb.append("<div class=\"bar2\" style=\"background:#e6f4ff;border-color:#91caff\">")
-              .append("<b style=\"color:#0958d9\">💾 复制大文件提示</b>：Windows 自带 WebDAV 挂载默认只能复制 ")
-              .append("<b>小于 50 MB</b> 的文件；更大的文件会弹「文件访问被拒绝 / 需要管理员权限」。")
-              .append("这是 <b>WebClient 的 50MB 上限</b>造成的误导文案，与只读模式、管理员权限都无关。<br>")
-              .append("· <b>彻底解决</b>：以管理员身份运行一次 <b>开启WebDAV.bat</b>（已含解除 50MB 限制），")
-              .append("重开资源管理器窗口即可，之后最大约 4GB 的文件都能拖出来。<br>")
-              .append("· <b>不想改系统</b>：用「<a href=\"/manage\">管理 / 已下载</a>」页的下载按钮，")
-              .append("或在浏览器打开 <code style=\"user-select:all\">http://")
-              .append(esc(ip)).append(":").append(PORT).append("/file/</code> 后接视频文件名，")
-              .append("也可用第三方 WebDAV 客户端（RaiDrive / Cyberduck），都不受此限制。</div>");
-            sb.append("<h2>📂 在电脑上打开下载目录（WebDAV）</h2>");
-            sb.append("<div class=\"bar2\">电视果上的实际目录：<code style=\"user-select:all\">")
-              .append(esc(dlDir.getAbsolutePath())).append("</code></div>");
-
-            // 方式一：地址栏临时打开
-            sb.append("<h3>方式一 · 地址栏直接打开（临时浏览，推荐）</h3>")
-              .append("<div class=\"bar2\">资源管理器地址栏粘贴下面地址，回车：<br>")
-              .append("<code id=\"davUnc\" style=\"").append(codeStyle).append("\">")
-              .append(esc(unc)).append("</code> ")
-              .append("<button style=\"").append(btnStyle)
-              .append("\" onclick=\"cpDav('davUnc')\">复制地址</button><br>")
-              .append("<span class=\"st\">不占盘符，关掉窗口就断开，适合偶尔看看。</span></div>");
-
-            // 方式二：映射网络驱动器
-            sb.append("<h3>方式二 · 映射网络驱动器（长期当本地盘用）</h3>")
-              .append("<div class=\"bar2\">资源管理器 → 此电脑 → 映射网络驱动器 → 文件夹填：<br>")
-              .append("<code id=\"davUrl\" style=\"").append(codeStyle).append("\">")
-              .append(esc(url)).append("</code> ")
-              .append("<button style=\"").append(btnStyle)
-              .append("\" onclick=\"cpDav('davUrl')\">复制地址</button><br>")
-              .append("<span class=\"st\">分配一个盘符（如 Z:），可勾选「登录时重新连接」，开机自动连上。"
-                    + "两种方式底层都是 WebDAV，只读规则相同。</span></div>");
-
-            // 一键复制（http 页面下 navigator.clipboard 不可用，用 execCommand 兼容）
-            sb.append("<script>function cpDav(id){"
-                    + "var t=document.getElementById(id).textContent;"
-                    + "var ta=document.createElement('textarea');ta.value=t;"
-                    + "ta.style.position='fixed';ta.style.opacity='0';"
-                    + "document.body.appendChild(ta);ta.select();"
-                    + "var ok=false;try{ok=document.execCommand('copy')}catch(e){}"
-                    + "document.body.removeChild(ta);"
-                    + "alert(ok?('已复制: '+t):'自动复制失败, 请手动选中地址按 Ctrl+C');"
-                    + "}</script>");
-            return sb.toString();
+            return render("ui/webdav.html", uiMap(
+                    "IP", esc(ip),
+                    "PORT", String.valueOf(PORT),
+                    "UNC", esc(unc),
+                    "DAV_URL", esc(url),
+                    "DL_DIR", esc(dlDir.getAbsolutePath())));
         }
 
         // v24: 原 downloadsHtml() 已删除——「已下载」页整体合并进 manageHtml()：
@@ -1874,230 +1844,20 @@ public class WebServer implements Runnable {
 
         /**
          * v18: 收藏列表页。数据来自 /api/favorites，支持按收藏时间 / 文件名排序。
-         * 收藏文件在空间不足时"最后删除"（ensureSpace 两级策略）。
+         * UI-3 build 55: R4 后收藏永不自动清理（ensureSpace 只清未收藏旧文件）。
          */
+        /** UI-4: 收藏页静态外壳与脚本在 assets/ui/favorites.html。 */
         private String favoritesHtml() {
-            StringBuilder sb = new StringBuilder();
-            // v25: 计数 span 加 id，由 loadFav() 按接口返回的实时条数刷新。
-            //      原先只在服务端渲染一次，取消收藏后条目会消失但这里数字不变。
-            sb.append("<h2>⭐ 收藏列表 <span class=\"pill fav\" id=\"favCount\">")
-              .append(store.favoriteCount()).append(" 条</span></h2>");
-            sb.append("<div class=\"bar2\">收藏的视频在空间不足时<b>最后才删</b>：系统先清理未收藏的旧文件，"
-                    + "全删完仍不够才会动收藏。收藏状态断电/重装都保留。</div>");
-            // v45: 与管理页一致的方向切换——默认 收藏时间倒序↓ / 文件名正序↑，再点当前项反转
-            sb.append("<div class=\"toolbar\">排序："
-                    + "<a href=\"#\" class=\"on\" onclick=\"return favSort(this)\" data-s=\"favdate\" "
-                    + "title=\"再点一次切换正序/倒序\">按收藏时间 <span class=\"sdir\">↓</span></a>"
-                    + "<a href=\"#\" onclick=\"return favSort(this)\" data-s=\"name\" "
-                    + "title=\"再点一次切换正序/倒序\">按文件名 <span class=\"sdir\">↑</span></a>"
-                    + "</div><div id=\"favList\">加载中…</div>");
-            sb.append("<script>"
-                    + "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')"
-                    + ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
-                    + "function fmt(b){if(b<1048576)return b+'B';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';"
-                    + "return (b/1073741824).toFixed(2)+'GB';}"
-                    // v25: 未下载的收藏条目点「⬇ 下载」触发后台下载任务；异步 fetch，不跳 JSON 页
-                    + "function dlFav(a){"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "a.innerHTML=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');"
-                    + "setTimeout(loadFav,1200);"
-                    + "}).catch(function(){a.innerHTML='✗ 失败';});return false;}"
-                    // v45: 与管理页一致——默认 收藏时间倒序↓ / 文件名正序↑，再点当前项切换方向
-                    + "var favSortBy='favdate',favDesc={favdate:true,name:false};"
-                    + "function favSort(a){var s=a.getAttribute('data-s');"
-                    + "if(s===favSortBy)favDesc[s]=!favDesc[s];else favSortBy=s;"
-                    + "loadFav();"
-                    + "var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i++){"
-                    + "var k=ls[i].getAttribute('data-s');ls[i].className=(k===favSortBy)?'on':'';"
-                    + "var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=favDesc[k]?'↓':'↑';}"
-                    + "return false;}"
-                    + "function loadFav(){"
-                    + "fetch('/api/favorites?sort='+favSortBy).then(function(r){return r.json()}).then(function(d){"
-                    // v45: 服务端 favdate 本就倒序、name 正序；需要反方向时前端反转数组（不改后端接口）
-                    + "var srvDesc=(favSortBy==='favdate');if(favDesc[favSortBy]!==srvDesc)d.reverse();"
-                    // v25: 标题计数按接口实时条数刷新，取消收藏后同步变化
-                    + "var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';"
-                    + "var h='';if(!d.length){h='<p>(还没有收藏 — 在播放列表点 ☆ 收藏)</p>';}"
-                    + "else{h='<table><tr><th>#</th><th>标题</th><th>收藏时间</th><th>状态</th><th>操作</th></tr>';"
-                    + "for(var i=0;i<d.length;i++){var x=d[i];var st=x.downloaded?"
-                    + "'<span class=\"pill dl\">✓ '+fmt(x.size)+'</span>':'<span class=\"pill\">未下载</span>';"
-                    + "h+='<tr><td>'+esc(x.id)+'</td><td>'+esc(x.title)+'</td><td>'+esc(x.fav_date)+'</td><td>'+st+'</td><td>';"
-                    + "if(x.downloaded){var e=encodeURIComponent(x.file);"
-                    + "h+='<a class=\"btn\" href=\"/play/'+e+'\">▶ 播放</a> '"
-                    + "+'<a class=\"btn tv\" href=\"/api/playontv?name='+e+'\" onclick=\"return tvPlay(this)\">📺 电视</a> '"
-                    // v25: 已下载的收藏条目加「⬇ 下载」到电脑（/file/）
-                    + "+'<a class=\"btn\" href=\"/file/'+e+'\">⬇ 下载</a> ';}"
-                    // v25: 未下载的收藏条目也给「⬇ 下载」，触发后台下载任务（异步，不跳 JSON）
-                    + "else{h+='<a class=\"btn\" href=\"/api/download?id='+x.id+'\" "
-                    + "onclick=\"return dlFav(this)\">⬇ 下载</a> ';}"
-                    + "h+='<a class=\"btn fav on\" href=\"/api/favorite?id='+x.id+'&on=0\" "
-                    + "onclick=\"return favToggle(this)\">★ 取消收藏</a></td></tr>';}"
-                    + "h+='</table>';}"
-                    + "document.getElementById('favList').innerHTML=h;}"
-                    + ").catch(function(){document.getElementById('favList').innerHTML='<p>加载失败</p>';});}"
-                    + "loadFav();"
-                    // 收藏变化后自动刷新本页列表（SSE 推来的 dyn 不含本页，这里自己订阅）
-                    + "var es=new EventSource('/api/events');"
-                    + "es.addEventListener('update',function(){loadFav();});"
-                    + "</script>");
-            return sb.toString();
+            return render("ui/favorites.html", uiMap("FAV_COUNT", String.valueOf(store.favoriteCount())));
         }
 
         /**
-         * v18: 设备状态页。磁盘使用 + 当前下载任务（进度/网速/重试）。
-         * 每 2 秒轮询 /api/list（下载进度是内存态，SSE 指纹也能触发但轮询更稳）。
+         * v18: 设备状态页。CPU / 内存 + 存储空间 + 调试与 APK 安装。
+         * 每 2 秒轮询 /api/list 与 /api/sysinfo；build 63 移除当前下载任务区域。
          */
+        /** UI-4: 设备状态页静态外壳与脚本在 assets/ui/status.html。 */
         private String statusHtml() {
-            StringBuilder sb = new StringBuilder();
-            sb.append("<h2>📊 设备状态</h2>");
-            // v29b: 调试与 APK 安装 —— 去掉操作锁；「关于系统设置页」说明并入调试区
-            // v46: 调试区暂存，下面挪到「CPU 与内存」之后
-            String debugSection = "<h3>🔧 调试与 APK 安装</h3>"
-                    + "<div class=\"bar2\">当前调试状态：<b id=\"adbState\">检测中…</b>"
-                    + "<span class=\"st\">（仅电脑 adb 连接需要；网页装 APK 走 HTTP，不受影响）</span></div>"
-                    + "<div class=\"bar2\" style=\"background:#fffbe6;border-color:#ffe58f\">"
-                    + "<b>⚡ 一键开 USB 调试</b>（重启后调试会断开，点这个即可恢复，无需进设置）<br>"
-                    + "<a class=\"btn\" href=\"#\" onclick=\"return setAdb(1)\">开启调试模式（5555）</a> "
-                    + "<span class=\"st\" id=\"adbMsg\">需要已授权 WRITE_SECURE_SETTINGS（装机后 adb 执行一次 grant）</span>"
-                    + "<div class=\"st\" style=\"margin-top:6px\">"
-                    + "关于系统设置页：电视果没有通知栏，网页也无法直接拉起「开发者选项 / 关于设备」。"
-                    + "首次开启调试模式：在电视桌面打开 DevEnabler 点按钮 5 → 连点版本号 7 次（只需一次）"
-                    + "→ 开发者选项里打开「USB 调试」；重启后点上方「⚡ 一键开 USB 调试」即可。"
-                    + "</div></div>"
-                    + "<div class=\"bar2\" style=\"background:#f6ffed;border-color:#b7eb8f\">"
-                    + "<b>📦 从电脑安装 APK</b>（选电脑上的 apk，上传到电视果安装）<br>"
-                    + "<input type=\"file\" id=\"apkFile\" accept=\".apk\" onchange=\"uploadApk()\"> "
-                    + "<span class=\"st\" id=\"apkMsg\">未选择文件</span>"
-                    + "<div class=\"st\" id=\"apkProgress\" style=\"margin-top:6px\"></div>"
-                    + "</div>";
-            // v19: CPU / 内存实时区
-            sb.append("<h3>CPU 与内存</h3><div class=\"grid\" id=\"sysGrid\"></div>"
-                    + "<div class=\"bar2\"><b>内存占用</b><div class=\"track\"><div class=\"fill\" id=\"memFill\" "
-                    + "style=\"width:0%\"></div></div><span class=\"st\" id=\"memNote\"></span></div>"
-                    + "<div class=\"bar2\"><b>CPU 使用率</b><div class=\"track\"><div class=\"fill\" id=\"cpuFill\" "
-                    + "style=\"width:0%\"></div></div><span class=\"st\" id=\"cpuNote\"></span></div>");
-            sb.append("<h3>存储空间</h3><div class=\"grid\" id=\"diskGrid\"></div>");
-            sb.append("<div class=\"bar2\"><div class=\"track\"><div class=\"fill\" id=\"diskFill\" "
-                    + "style=\"width:0%\"></div></div><span class=\"st\" id=\"diskNote\"></span></div>");
-            // v47: 调试与 APK 安装移到「当前下载任务」前面
-            sb.append(debugSection);
-            sb.append("<h3>当前下载任务</h3><div id=\"jobList\">加载中…</div>");
-            sb.append("<p class=\"st\">下载进度 / 网速 / 重试次数为实时内存数据，服务重启后清空；"
-                    + "已下载文件与收藏状态保存在磁盘，不受影响。</p>");
-            sb.append("<script>"
-                    // v29b: 调试状态仅展示，不再禁用 APK 安装（网页装 APK 走 HTTP，不依赖 ADB）
-                    + "function applyAdbState(on){"
-                    + "var st=document.getElementById('adbState');"
-                    + "st.textContent=on?'✓ 已开启（USB 调试 / ADB 5555）':'✗ 未开启';"
-                    + "st.style.color=on?'#389e0d':'#cf1322';"
-                    + "}"
-                    + "function setAdb(on){"
-                    + "var m=document.getElementById('adbMsg');m.textContent='正在设置...';"
-                    + "fetch('/api/setadb?on='+on).then(function(r){return r.json()}).then(function(j){"
-                    + "m.textContent=j.ok?('✓ 调试模式已开启（端口 '+(j.tcp_port||'5555')+'）；电脑上执行 adb connect 电视果IP:5555'):('失败: '+(j.msg||''));"
-                    + "if(j.ok)applyAdbState(true);"
-                    + "}).catch(function(){m.textContent='请求失败';});return false;}"
-                    // v27: 上传 APK 到电视果并安装。XMLHttpRequest 拿上传进度，完成后轮询安装结果
-                    + "function uploadApk(){"
-                    + "var f=document.getElementById('apkFile').files[0];if(!f)return;"
-                    + "var msg=document.getElementById('apkMsg'),pg=document.getElementById('apkProgress');"
-                    + "if(!/\\.apk$/i.test(f.name)){msg.textContent='✗ 请选择 .apk 文件';return;}"
-                    + "msg.textContent='上传中 '+f.name+' ('+fmt(f.size)+')';pg.textContent='';"
-                    + "var xhr=new XMLHttpRequest();xhr.open('POST','/api/installapk?name='+encodeURIComponent(f.name));"
-                    + "xhr.upload.onprogress=function(e){if(e.lengthComputable)pg.textContent='已上传 '+Math.round(e.loaded*100/e.total)+'%';};"
-                    + "xhr.onload=function(){var j={};try{j=JSON.parse(xhr.responseText)}catch(err){};"
-                    + "if(!j.ok){msg.textContent='✗ '+(j.msg||'上传失败');pg.textContent='';return;}"
-                    + "msg.textContent='✓ 已上传 '+f.name+'，等待电视果安装…';pg.textContent='';pollInstall();};"
-                    + "xhr.onerror=function(){msg.textContent='✗ 上传失败';pg.textContent='';};"
-                    + "xhr.send(f);}"
-                    + "function pollInstall(){var n=0;var t=setInterval(function(){"
-                    + "fetch('/api/installstatus').then(function(r){return r.json()}).then(function(j){"
-                    + "var pg=document.getElementById('apkProgress');"
-                    + "if(j.status==='installing'){pg.textContent='上传完成，等待电视果响应…';}"
-                    + "else if(j.status==='confirm'){pg.textContent='⏳ 电视果已弹出安装确认框，请用遥控器点「安装」';}"
-                    + "else if(j.status==='success'){clearInterval(t);pg.textContent='✓ 安装成功';}"
-                    + "else if(j.status&&j.status.indexOf('fail')===0){clearInterval(t);"
-                    + "pg.textContent='✗ 安装失败：'+j.status.substring(5);}"
-                    + "if(++n>60)clearInterval(t);}).catch(function(){});},2000);}"
-                    + "function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return b+'B';"
-                    + "if(b<1048576)return (b/1024).toFixed(1)+'KB';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';"
-                    + "return (b/1073741824).toFixed(2)+'GB';}"
-                    + "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')"
-                    + ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
-                    + "function loadStatus(){"
-                    + "fetch('/api/list').then(function(r){return r.json()}).then(function(d){"
-                    + "var used=d.usedBytes,free=d.freeBytes,total=d.totalBytes,dl=d.downloadBytes;"
-                    + "var pct=(total>0&&used>=0)?Math.max(0,Math.min(100,Math.round(used*100/total))):0;"
-                    + "document.getElementById('diskGrid').innerHTML="
-                    + "'<div class=\"card\"><div class=\"k\">总容量</div><div class=\"v\">'+fmt(total)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">已用（整机）</div><div class=\"v\">'+fmt(used)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">剩余可用</div><div class=\"v\">'+fmt(free)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">已下载占用</div><div class=\"v\">'+fmt(dl)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">下载文件数</div><div class=\"v\">'+(d.fileCount||0)+'</div></div>';"
-                    + "document.getElementById('diskFill').style.width=pct+'%';"
-                    + "document.getElementById('diskNote').textContent='已用 '+pct+'% · 预留 2GB · 文件数 '+(d.fileCount||0);"
-                    + "var recs={};for(var i=0;i<(d.records||[]).length;i++)recs[d.records[i].id]=d.records[i];"
-                    // v45: jobs 的 key 是自增数字 id，Object.keys 默认数字升序（旧在前）；倒序让最新任务排最上
-                    + "var jobs=d.jobs||{};var ids=Object.keys(jobs).reverse();var h='';"
-                    + "if(!ids.length){h='<p>(当前无下载任务)</p>';}else{"
-                    + "h='<table><tr><th>#</th><th>标题</th><th>状态</th><th>进度</th><th>已下/总大小</th><th>网速</th><th>重试</th></tr>';"
-                    + "for(var i=0;i<ids.length;i++){var k=ids[i],j=jobs[k];"
-                    + "var title=recs[k]?esc(recs[k].title):'-';"
-                    + "var st=j.status||'';var pill=st==='done'?'<span class=\"pill dl\">✓ 完成</span>':"
-                    + "st==='error'?'<span class=\"pill err\">✗ 失败</span>':"
-                    + "st==='downloading'?'<span class=\"pill dl\">⏬ 下载中</span>':'<span class=\"pill\">'+esc(st)+'</span>';"
-                    + "var pct2=(j.progress!=null&&j.progress>=0)?j.progress:0;"
-                    + "var bar='<div class=\"track\" style=\"margin:0\"><div class=\"fill\" style=\"width:'+pct2+'%\"></div></div>'"
-                    + "+(pct2>0?'<span class=\"st\">'+pct2+'%</span>':'');"
-                    + "var sz=(j.size!=null&&j.size>0)?fmt(j.size):'-';"
-                    + "var tot=(j.total!=null&&j.total>0)?fmt(j.total):'-';"
-                    + "var spd=(j.speed!=null&&j.speed>0)?fmt(j.speed)+'/s':'-';"
-                    + "var retry=j.retry?('<span class=\"pill err\">'+(j.retrying?'重试中 ':'')+j.retry+' 次</span>'):'-';"
-                    + "h+='<tr><td>'+esc(k)+'</td><td>'+title+'</td><td>'+pill+'</td><td>'+bar+'</td>'"
-                    + "+'<td>'+sz+' / '+tot+'</td><td>'+spd+'</td><td>'+retry+'</td></tr>';}"
-                    + "h+='</table>';}"
-                    + "document.getElementById('jobList').innerHTML=h;"
-                    + "}).catch(function(){});}"
-                    // v19: 系统信息（CPU / 内存 / 温度 / 负载）
-                    + "function uptimeStr(s){if(s==null||s<0)return '未知';var d=Math.floor(s/86400);"
-                    + "var h=Math.floor((s%86400)/3600);var m=Math.floor((s%3600)/60);"
-                    + "return (d?d+'天 ':'')+h+'小时 '+m+'分';}"
-                    + "function loadSys(){"
-                    + "fetch('/api/sysinfo').then(function(r){return r.json()}).then(function(s){"
-                    + "applyAdbState(s.adb_enabled===1);"
-                    + "function n2(v){return (v!=null&&v>=0)?v.toFixed(1):'--';}"
-                    + "var memPct=(s.memTotal>0&&s.memUsed>=0)?Math.max(0,Math.min(100,"
-                    + "Math.round(s.memUsed*100/s.memTotal))):0;"
-                    + "document.getElementById('sysGrid').innerHTML="
-                    + "'<div class=\"card\"><div class=\"k\">CPU 使用率</div><div class=\"v\">'+n2(s.cpuUsage)+'%</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">CPU 温度</div><div class=\"v\">'+n2(s.tempC)+'°C</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">CPU 型号 / 核心</div><div class=\"v\" style=\"font-size:14px\">'"
-                    + "+(s.cpuModel||'未知')+' / '+(s.cpuCores||'--')+' 核</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">内存总量</div><div class=\"v\">'+fmt(s.memTotal)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">内存已用</div><div class=\"v\">'+fmt(s.memUsed)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">内存可用</div><div class=\"v\">'+fmt(s.memAvail)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">系统负载 1/5/15</div><div class=\"v\" style=\"font-size:15px\">'"
-                    + "+n2(s.load1)+' / '+n2(s.load5)+' / '+n2(s.load15)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">已运行</div><div class=\"v\" style=\"font-size:15px\">'"
-                    + "+uptimeStr(s.uptimeSec)+'</div></div>'"
-                    + "+'<div class=\"card\"><div class=\"k\">本APP堆内存</div><div class=\"v\">'+fmt(s.appHeap)+'</div></div>';"
-                    + "document.getElementById('memFill').style.width=memPct+'%';"
-                    + "document.getElementById('memNote').textContent='已用 '+memPct+'% · 可用 '+fmt(s.memAvail)"
-                    + "+(s.sysLowMemory?' · 系统内存紧张':'');"
-                    + "var usePct=(s.cpuUsage!=null&&s.cpuUsage>=0)?Math.max(0,Math.min(100,Math.round(s.cpuUsage))):0;"
-                    + "document.getElementById('cpuFill').style.width=usePct+'%';"
-                    + "document.getElementById('cpuNote').textContent='用户 '+n2(s.cpuUser)+'% · 系统 '+n2(s.cpuSystem)"
-                    + "+'% · 空闲 '+n2(s.cpuIdle)+'%';"
-                    + "}).catch(function(){});}"
-                    // v43: 页面切到后台时暂停两个 2 秒轮询，避免电视果被无谓唤醒
-                    + "loadStatus();loadSys();"
-                    + "var pollT1=setInterval(loadStatus,2000),pollT2=setInterval(loadSys,2000);"
-                    + "document.addEventListener('visibilitychange',function(){"
-                    + "if(document.hidden){clearInterval(pollT1);clearInterval(pollT2);}"
-                    + "else{loadStatus();loadSys();pollT1=setInterval(loadStatus,2000);"
-                    + "pollT2=setInterval(loadSys,2000);}});"
-                    + "</script>");
-            return sb.toString();
+            return render("ui/status.html", null);
         }
 
         /**
@@ -2109,129 +1869,12 @@ public class WebServer implements Runnable {
          * - 保留管理页的：按名称/大小/日期排序、勾选全选、批量删除、磁盘占用
          * - 从已下载页迁入：大文件名（可选中复制）、⬇ 下载到电脑、完整下载目录路径
          * - 新增：按文件名切换收藏（/api/favfile）、SSE 订阅自动刷新
+         * - build 64: 文件清单由分隔列表改为与主页一致的 .clips/.clip 卡片流
          * /downloads 路由改为 302 重定向到本页，旧书签不会 404。
          */
+        /** UI-4: 管理页静态外壳与脚本在 assets/ui/manage.html。 */
         private String manageHtml() {
-            StringBuilder sb = new StringBuilder();
-            sb.append("<h2>🔧 管理 / 已下载文件</h2>");
-            // v24: 下载目录完整路径（纯文本，鼠标选中即可复制粘贴到电脑）
-            sb.append("<div class=\"bar2\"><b>下载目录（选中复制）</b><br>"
-                    + "<code style=\"user-select:all;word-break:break-all;background:#f5f5f5;padding:4px 8px;"
-                    + "border-radius:4px;display:inline-block\">" + esc(dlDir.getAbsolutePath()) + "</code>"
-                    + "<br><span class=\"st\">电视果上的实际路径，文件名也可直接选中复制。"
-                    + "点「⬇ 下载」把文件存到电脑。需要在资源管理器里浏览可到主页打开 WebDAV 说明（只读）。</span></div>");
-            sb.append("<div class=\"bar2\" id=\"manageDisk\">存储空间加载中…</div>");
-            // v39: 排序「日期 → 名称 → 大小」，每列带正/倒序箭头；默认 日期倒序、名称正序、大小倒序
-            //      再点当前列切换方向。WebDAV 入口只在主页/说明页保留
-            sb.append("<div class=\"toolbar\">排序："
-                    + "<a href=\"#\" class=\"on\" onclick=\"return mgrSort(this)\" data-s=\"date\" "
-                    + "title=\"再点一次切换正序/倒序\">按日期 <span class=\"sdir\">↓</span></a>"
-                    + "<a href=\"#\" onclick=\"return mgrSort(this)\" data-s=\"name\" "
-                    + "title=\"再点一次切换正序/倒序\">按名称 <span class=\"sdir\">↑</span></a>"
-                    + "<a href=\"#\" onclick=\"return mgrSort(this)\" data-s=\"size\" "
-                    + "title=\"再点一次切换正序/倒序\">按大小 <span class=\"sdir\">↓</span></a>"
-                    + "<span style=\"flex:1\"></span>"
-                    + "<label><input type=\"checkbox\" id=\"selAll\" onchange=\"mgrSelAll(this.checked)\"> 全选</label>"
-                    + "<a href=\"#\" id=\"delSel\" onclick=\"return mgrDelSel()\" "
-                    + "style=\"background:#ff4d4f;color:#fff\">✕ 删除选中</a>"
-                    + "</div><div id=\"mgrList\">加载中…</div>");
-            sb.append("<p class=\"st\">共 <b id=\"mgrCount\">…</b> 个文件，占用 <b id=\"mgrSum\">…</b>。"
-                    + "点当前排序项可切换正序 ↑ / 倒序 ↓；删除不可恢复；收藏文件也可在此手动删除，"
-                    + "空间不足时系统仍按「先未收藏、后收藏」顺序自动清理。"
-                    + "本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>");
-            sb.append("<script>"
-                    + "function fmt(b){if(b==null||b<0)return '未知';if(b<1048576)return b+'B';"
-                    + "if(b<1073741824)return (b/1048576).toFixed(1)+'MB';return (b/1073741824).toFixed(2)+'GB';}"
-                    + "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')"
-                    + ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
-                    + "function dt(ms){if(!ms)return '-';var d=new Date(ms);"
-                    + "return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)+' '"
-                    + "+('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}"
-                    // v37: SSE 刷新时保留勾选状态；数据没变则干脆不重建 DOM
-                    // v39: 默认 日期倒序 / 名称正序 / 大小倒序；再点当前列切换方向
-                    + "var mgrSortBy='date',mgrDesc={date:true,name:false,size:true},mgrTimer=null,mgrSig='';"
-                    + "function mgrSort(a){var s=a.getAttribute('data-s');"
-                    + "if(s===mgrSortBy)mgrDesc[s]=!mgrDesc[s];else mgrSortBy=s;"
-                    + "mgrSig='';loadMgr();"
-                    + "var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i++){"
-                    + "var k=ls[i].getAttribute('data-s');ls[i].className=(k===mgrSortBy)?'on':'';"
-                    + "var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=mgrDesc[k]?'↓':'↑';}"
-                    + "return false;}"
-                    + "function loadMgr(){"
-                    + "fetch('/api/list').then(function(r){return r.json()}).then(function(d){"
-                    // v38: 与主页「存储空间」一致：bar2 + 进度条 + 说明行（数据由 /api/list 提供）
-                    + "var tb=d.totalBytes||0,ub=d.usedBytes||0;"
-                    + "var pct=tb>0&&ub>=0?Math.min(100,Math.max(0,Math.floor(ub*100/tb))):0;"
-                    + "document.getElementById('manageDisk').innerHTML='<b>存储空间</b>　总容量 '+fmt(d.totalBytes)"
-                    + "+' · 已用 '+fmt(d.usedBytes)+' · 剩余 '+fmt(d.freeBytes)"
-                    + "+' · 已下载占用 '+fmt(d.downloadBytes)+'（'+(d.fileCount||0)+' 个文件）'"
-                    + "+'<div class=\"track\"><div class=\"fill\" style=\"width:'+pct+'%\"></div></div>'"
-                    + "+'<div class=\"st\">已用 '+pct+'% · 总容量为电视果整机存储，下载与系统共用"
-                    + " · 空间不足时自动删除最旧文件</div>';}).catch(function(){});"
-                    + "fetch('/api/files?sort='+mgrSortBy).then(function(r){return r.json()}).then(function(d){"
-                    // v39: 服务端 date 本来倒序、name/size 正序；需要反方向时前端反转数组（不改后端接口）
-                    + "var srvDesc=(mgrSortBy==='date');if(mgrDesc[mgrSortBy]!==srvDesc)d.reverse();"
-                    // v37: 文件清单没变就不重绘（SSE 指纹含剩余空间/投屏时间，会频繁误触发）
-                    + "var sig=d.length+':';for(var i=0;i<d.length;i++){var y=d[i];"
-                    + "sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'|';}"
-                    + "if(sig===mgrSig)return;mgrSig=sig;"
-                    // v37: 重绘前记下已勾选的文件名，重绘后按文件名恢复（按文件名而非下标，排序/删除后仍准确）
-                    + "var picked={},old=document.querySelectorAll('#mgrList .mchk'),sy=window.pageYOffset||0;"
-                    + "for(var i=0;i<old.length;i++)if(old[i].checked)picked[old[i].value]=1;"
-                    + "var h='',sum=0;if(!d.length){h='<p>(还没有下载文件)</p>';}else{"
-                    // v24: 沿用已下载页的列表式排版——第一行大文件名，第二行大小/日期/收藏，第三行操作按钮
-                    + "h='<ul style=\"list-style:none;padding:0;margin:0\">';"
-                    + "for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.name);sum+=x.size;"
-                    + "h+='<li style=\"padding:12px 0;border-bottom:1px solid #e5e5e5\">'"
-                    + "+'<div style=\"display:flex;align-items:flex-start;gap:10px\">'"
-                    + "+'<input type=\"checkbox\" class=\"mchk\" value=\"'+e+'\" style=\"margin-top:6px\">'"
-                    + "+'<div style=\"flex:1;min-width:0\">'"
-                    + "+'<div style=\"font-size:16px;font-weight:600;line-height:1.4;word-break:break-all;user-select:all;cursor:text\">'+esc(x.name)+'</div>'"
-                    + "+'<div class=\"st\" style=\"margin:3px 0 6px;user-select:all;cursor:text\">'+fmt(x.size)+' · '+dt(x.date)"
-                    + "+(x.favorite?' · <span class=\"pill fav\">★ 收藏</span>':'')+'</div>'"
-                    + "+'<div style=\"line-height:2\">'"
-                    + "+'<a href=\"/play/'+e+'\">▶ 电脑播放</a> · '"
-                    + "+'<a href=\"/api/playontv?name='+e+'\" onclick=\"return tvPlay(this)\">📺 电视播放</a> · '"
-                    + "+'<a href=\"/file/'+e+'\">⬇ 下载</a> · '"
-                    + "+'<a href=\"#\" data-n=\"'+e+'\" data-on=\"'+(x.favorite?1:0)+'\" onclick=\"return mgrFav(this)\">'+(x.favorite?'★ 取消收藏':'☆ 收藏')+'</a> · '"
-                    + "+'<a href=\"/api/delete?name='+e+'\" class=\"btn del\" onclick=\"return mgrDel(this)\">✕ 删除</a>'"
-                    + "+'</div></div></div></li>';}"
-                    + "h+='</ul>';}"
-                    + "document.getElementById('mgrList').innerHTML=h;"
-                    // v37: 恢复勾选/全选状态与滚动位置，避免 SSE 自动刷新打断批量删除操作
-                    + "var cs=document.querySelectorAll('#mgrList .mchk'),kept=0;"
-                    + "for(var i=0;i<cs.length;i++)if(picked[cs[i].value]){cs[i].checked=true;kept++;}"
-                    + "var sa=document.getElementById('selAll');if(sa)sa.checked=(cs.length>0&&kept===cs.length);"
-                    + "window.scrollTo(0,sy);"
-                    + "document.getElementById('mgrCount').textContent=d.length;"
-                    + "document.getElementById('mgrSum').textContent=fmt(sum);"
-                    + "}).catch(function(){document.getElementById('mgrList').innerHTML='<p>加载失败</p>';});}"
-                    + "function mgrSelAll(on){var cs=document.querySelectorAll('.mchk');"
-                    + "for(var i=0;i<cs.length;i++)cs[i].checked=on;}"
-                    + "function mgrDelSel(){var cs=document.querySelectorAll('.mchk'),ns=[];"
-                    + "for(var i=0;i<cs.length;i++)if(cs[i].checked)ns.push(cs[i].value);"
-                    + "if(!ns.length){alert('请先勾选要删除的文件');return false;}"
-                    + "if(!confirm('确定删除选中的 '+ns.length+' 个文件? 不可恢复'))return false;"
-                    + "fetch('/api/deletebatch?names='+ns.join('|')).then(function(r){return r.json()}).then(function(j){"
-                    + "alert('已删除 '+j.deleted+' 个'+(j.failed?'，失败 '+j.failed+' 个':''));loadMgr();}"
-                    + ").catch(function(){alert('删除请求失败');});return false;}"
-                    // v24: 单行删除用自己的局部刷新，不整页 reload，保留排序与勾选状态
-                    + "function mgrDel(a){if(!confirm('删除此文件? 不可恢复'))return false;"
-                    + "fetch(a.href).then(function(r){return r.json()}).then(function(j){"
-                    + "if(!j.ok)alert('删除失败');loadMgr();}).catch(function(){alert('删除请求失败');});return false;}"
-                    // v24: 按文件名切换收藏（同标题多条记录由服务端统一切换）
-                    + "function mgrFav(a){var n=a.getAttribute('data-n'),on=a.getAttribute('data-on')==='1';"
-                    + "a.textContent='⏳ …';fetch('/api/favfile?name='+n+'&on='+(on?0:1))"
-                    + ".then(function(r){return r.json()}).then(function(j){"
-                    + "if(!j.ok)alert('该文件没有对应的投屏记录，无法标记收藏');loadMgr();}"
-                    + ").catch(function(){alert('收藏请求失败');loadMgr();});return false;}"
-                    // v24: SSE 只当"数据变了"的信号（载荷是主页 HTML 片段，管理页忽略内容）；600ms 防抖
-                    + "function mgrSchedule(){if(mgrTimer)clearTimeout(mgrTimer);"
-                    + "mgrTimer=setTimeout(function(){mgrTimer=null;loadMgr();},600);}"
-                    + "var mgrEs=new EventSource('/api/events');mgrEs.addEventListener('update',mgrSchedule);"
-                    + "loadMgr();"
-                    + "</script>");
-            return sb.toString();
+            return render("ui/manage.html", uiMap("DL_DIR", esc(dlDir.getAbsolutePath())));
         }
     }
 
@@ -2260,7 +1903,8 @@ public class WebServer implements Runnable {
         });
         for (JSONObject r : favs) {
             JSONObject o = new JSONObject();
-            String[] keys = {"id", "title", "site_id", "record_date", "duration", "fav_date", "video_url"};
+            // build 50 (R1): 带 uuid —— 手机收藏页的删除也走 /api/deletefull，缺 uuid 会被 409 拒绝
+            String[] keys = {"id", "uuid", "title", "site_id", "record_date", "duration", "fav_date", "video_url"};
             for (String k : keys) {
                 try { o.put(k, r.opt(k)); } catch (Exception ignored) {}
             }

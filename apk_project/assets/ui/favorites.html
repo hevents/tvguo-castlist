@@ -1,0 +1,58 @@
+<h2>⭐ 收藏列表 <span class="pill fav" id="favCount">{{FAV_COUNT}} 条</span></h2>
+<div class="bar2">收藏的视频<b>不会被自动清理</b>。如有需要可在管理页手动删除。收藏状态重启后保留，卸载 TV 版将删除应用数据。</div>
+<div class="toolbar">排序：
+<a href="#" class="on" onclick="return favSort(this)" data-s="favdate" title="再点一次切换正序/倒序">按收藏时间 <span class="sdir">↓</span></a>
+<a href="#" onclick="return favSort(this)" data-s="name" title="再点一次切换正序/倒序">按文件名 <span class="sdir">↑</span></a>
+</div><div id="favList" class="loading">加载中…</div>
+<script>
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+.replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function fmt(b){if(b<1048576)return b+'B';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
+return (b/1073741824).toFixed(2)+'GB';}
+function dlFav(a){
+fetch(a.href).then(function(r){return r.json()}).then(function(j){
+a.innerHTML=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');
+setTimeout(loadFav,1200);
+}).catch(function(){a.innerHTML='✗ 失败';});return false;}
+var favSortBy='favdate',favDesc={favdate:true,name:false};
+function favSort(a){var s=a.getAttribute('data-s');
+if(s===favSortBy)favDesc[s]=!favDesc[s];else favSortBy=s;
+loadFav();
+var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i++){
+var k=ls[i].getAttribute('data-s');ls[i].className=(k===favSortBy)?'on':'';
+var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=favDesc[k]?'↓':'↑';}
+return false;}
+var favReady=false,favTimer=null,favSig='',favFirst=true,favPending=false;
+function favSchedule(){if(favFirst){favFirst=false;return;}
+if(!favReady){favPending=true;return;}
+if(favTimer)clearTimeout(favTimer);
+favTimer=setTimeout(function(){favTimer=null;loadFav();},600);}
+function loadFav(){
+fetch('/api/favorites?sort='+favSortBy).then(function(r){return r.json()}).then(function(d){
+if(location.pathname!=='/favorites')return;
+favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
+var srvDesc=(favSortBy==='favdate');if(favDesc[favSortBy]!==srvDesc)d.reverse();
+var sig=favSortBy+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
+sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.downloaded?1:0)+'|';}
+if(sig===favSig)return;favSig=sig;
+var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';
+var h='';if(!d.length){h='<p>(还没有收藏 — 在播放列表点 ☆ 收藏)</p>';}
+else{h='<table><tr><th>#</th><th>标题</th><th>收藏时间</th><th>状态</th><th>操作</th></tr>';
+for(var i=0;i<d.length;i++){var x=d[i];var st=x.downloaded?
+'<span class="pill dl">✓ '+fmt(x.size)+'</span>':'<span class="pill">未下载</span>';
+h+='<tr><td>'+esc(x.id)+'</td><td>'+esc(x.title)+'</td><td>'+esc(x.fav_date)+'</td><td>'+st+'</td><td>';
+if(x.downloaded){var e=encodeURIComponent(x.file);
+h+='<a class="btn" href="/play/'+e+'">▶ 播放</a> '
++'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视</a> '
++'<a class="btn" href="/file/'+e+'">⬇ 下载</a> ';}
+else{h+='<a class="btn" href="/api/download?id='+x.id+'" '
++'onclick="return dlFav(this)">⬇ 下载</a> ';}
+h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&on=0" '
++'onclick="return favToggle(this)">★ 取消收藏</a></td></tr>';}
+h+='</table>';}
+var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='';}
+).catch(function(){var fe=document.getElementById('favList');if(fe)fe.innerHTML='<p>加载失败</p>';});}
+loadFav();
+var es=new EventSource('/api/events?light=1');
+es.addEventListener('update',favSchedule);
+</script>

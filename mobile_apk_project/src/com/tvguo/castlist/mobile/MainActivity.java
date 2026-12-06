@@ -83,16 +83,43 @@ public class MainActivity extends Activity {
     private Button manualBtn, retryBtn;       // 输入IP / 重新探测（未连接时显示）
     private RecordAdapter adapter;            // 历史列表适配器
     private RecordAdapter favAdapter;         // 收藏列表适配器
+    private TextView aboutText;               // 关于页正文（换主题时一并换色）
+    private Theme theme = new Theme();        // 方案 A：TV 主题只读镜像，启动/刷新时查询
+    private boolean landscape;               // 旋转重建时按当前方向决定顶部 / 条目布局
 
     private ApiClient api;
     private String tvIp;
-    private final ExecutorService pool = Executors.newFixedThreadPool(6);
+
+    // build 51 (R8): 后台任务线程池提到应用级单例，屏幕旋转重建 Activity 时不再新建池，
+    // 在途保存任务不会因旧 Activity 销毁而中断；真正退出时才 shutdown，下次进入由 pool() 重建。
+    private static ExecutorService sPool = Executors.newFixedThreadPool(6);
+    private static synchronized ExecutorService pool() {
+        if (sPool == null || sPool.isShutdown()) sPool = Executors.newFixedThreadPool(6);
+        return sPool;
+    }
+    // build 51 (R8): 在途「保存到手机」的文件名（静态，跨旋转保留）；null = 无在途保存
+    private static volatile String sSavingFile = null;
 
     private List<JSONObject> records = new ArrayList<JSONObject>();
     private List<JSONObject> favRecords = new ArrayList<JSONObject>();
     // v1.3: 已下载文件 文件名→字节数（既用于判断"已下载"，也用于列表项显示文件体积）
     private Map<String, Long> files = new HashMap<String, Long>();
     private int currentTab = TAB_LIST;
+
+    // 横竖屏旋转会销毁重建 Activity：这里只保存「看到哪儿了」，数据不缓存、
+    // 网络请求照旧。id 优先于 position —— 重建期间电视果若新增/删除记录，
+    // 仍能停在原来那条而不是整体偏移一条。
+    private static final String K_TAB      = "rot.tab";
+    private static final String K_LIST_POS = "rot.list.pos";
+    private static final String K_LIST_TOP = "rot.list.top";
+    private static final String K_LIST_ID  = "rot.list.id";
+    private static final String K_FAV_POS  = "rot.fav.pos";
+    private static final String K_FAV_TOP  = "rot.fav.top";
+    private static final String K_FAV_ID   = "rot.fav.id";
+
+    private int pendingTab = -1;   // -1 = 首次启动，无需恢复
+    private int pendingListPos = -1, pendingListTop = 0, pendingListId = -1;
+    private int pendingFavPos  = -1, pendingFavTop  = 0, pendingFavId  = -1;
 
     // 下拉刷新手势状态
     private float touchStartY = 0f;
@@ -101,29 +128,66 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 旋转重建：先读出页签与两个列表的第一条可见位置，等数据回来后再滚回去
+        if (savedInstanceState != null) {
+            pendingTab      = savedInstanceState.getInt(K_TAB, -1);
+            pendingListPos  = savedInstanceState.getInt(K_LIST_POS, -1);
+            pendingListTop  = savedInstanceState.getInt(K_LIST_TOP, 0);
+            pendingListId   = savedInstanceState.getInt(K_LIST_ID, -1);
+            pendingFavPos   = savedInstanceState.getInt(K_FAV_POS, -1);
+            pendingFavTop   = savedInstanceState.getInt(K_FAV_TOP, 0);
+            pendingFavId    = savedInstanceState.getInt(K_FAV_ID, -1);
+        }
         // v1.4: 窗口标题带版本号，方便一眼确认手机装的是哪一版
         setTitle("电视果投屏列表（手机） v" + ver());
+        // 旋转会重建 Activity，方向在 onCreate 里确定一次即可（不声明 configChanges）
+        landscape = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
-        // ① 状态文字独占一整行
+        // ① 状态文字：竖屏独占一整行（两行文字避免窄屏截断）；
+        //    横屏与「剩余空间」并成同一行（各占一半、单行省略），把高度让给列表
         status = new TextView(this);
         status.setTextSize(14);
-        status.setTextColor(0xff444444);
-        status.setPadding(12, 10, 12, 6);
-        root.addView(status, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+        status.setTextColor(theme.ink);
+        status.setPadding(12, landscape ? 6 : 10, landscape ? 6 : 12, 6);
+        if (landscape) {
+            status.setSingleLine(true);
+            status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        }
 
-        // ①b v1.4: 手机剩余空间独占一行（放在状态两行下面，字号略小、颜色略浅）
+        // ①b 手机剩余空间：竖屏独占一行，横屏右对齐挤进同一行
         storage = new TextView(this);
         storage.setTextSize(12);
-        storage.setTextColor(0xff888888);
-        storage.setPadding(12, 0, 12, 6);
-        root.addView(storage, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+        storage.setTextColor(theme.muted);
+        storage.setPadding(landscape ? 6 : 12, landscape ? 6 : 0, 12, 6);
+        if (landscape) {
+            storage.setSingleLine(true);
+            storage.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            storage.setGravity(android.view.Gravity.RIGHT | android.view.Gravity.END);
+        }
+
+        if (landscape) {
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            topRow.addView(status, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            topRow.addView(storage, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            root.addView(topRow, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+        } else {
+            root.addView(status, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+            root.addView(storage, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
 
         // ② 导航行：三个页签（连接后显示）+ 输入IP / 重新探测（未连接时显示）
         nav = new LinearLayout(this);
@@ -156,7 +220,7 @@ public class MainActivity extends Activity {
         // ③ 下拉刷新提示条（默认隐藏）
         pullHint = new TextView(this);
         pullHint.setTextSize(13);
-        pullHint.setTextColor(0xff388e3c);
+        pullHint.setTextColor(theme.accent);
         pullHint.setGravity(android.view.Gravity.CENTER);
         pullHint.setPadding(0, 4, 0, 4);
         pullHint.setVisibility(View.GONE);
@@ -188,6 +252,63 @@ public class MainActivity extends Activity {
         updateStorage();       // v1.4: 首屏就显示剩余空间
         setConnectedUI(false); // 初始未连接：隐藏页签与内容
         startDiscover();
+        // build 51 (R8): 若旋转前有在途保存任务，新 Activity 立即把进度提示恢复出来
+        if (sSavingFile != null) updateStatus();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        // build 51 (R8): 旋转重建时 isFinishing()==false，池与在途任务原样保留；
+        // 只有用户真正退出才 shutdown()（shutdown 不中断已提交任务，保存不会半途而废）；
+        // 下次进入由 pool() 懒重建，避免往已关闭的池提交任务被拒。
+        if (isFinishing()) {
+            ExecutorService p = sPool;
+            if (p != null) p.shutdown();
+        }
+    }
+
+    /**
+     * 配置变更（横竖屏）销毁 Activity 前，只把「看到哪儿了」写进 Bundle。
+     * 数据不缓存、不声明 configChanges，探测与四个接口请求照旧重跑；
+     * 新 Activity 数据回来后会滚回原位，避免从 #44 跳回最新的 #71。
+     */
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt(K_TAB, currentTab);
+        saveScroll(out, listView, adapter, K_LIST_POS, K_LIST_TOP, K_LIST_ID);
+        saveScroll(out, favListView, favAdapter, K_FAV_POS, K_FAV_TOP, K_FAV_ID);
+    }
+
+    private void saveScroll(Bundle out, ListView lv, RecordAdapter ad,
+                            String kPos, String kTop, String kId) {
+        int pos = lv.getFirstVisiblePosition();
+        View first = lv.getChildAt(0);
+        out.putInt(kPos, pos);
+        out.putInt(kTop, first == null ? 0 : first.getTop());
+        int id = -1;
+        if (pos >= 0 && pos < ad.getCount()) {
+            try { id = ((JSONObject) ad.getItem(pos)).optInt("id", -1); }
+            catch (Exception ignored) { }
+        }
+        out.putInt(kId, id);
+    }
+
+    /** notifyDataSetChanged() 之后调用；post 一帧确保 ListView 已完成重新测量 */
+    private void restoreListPos(final ListView lv, List<JSONObject> data,
+                                int pos, final int top, int id) {
+        int p = pos;
+        if (id >= 0) {
+            for (int i = 0; i < data.size(); i++) {
+                if (data.get(i).optInt("id", -1) == id) { p = i; break; }
+            }
+        }
+        if (p < 0) return;
+        final int target = p;
+        lv.post(new Runnable() {
+            @Override public void run() { lv.setSelectionFromTop(target, top); }
+        });
     }
 
     /** 导航按钮的等分宽度参数 */
@@ -239,11 +360,40 @@ public class MainActivity extends Activity {
         listView.setVisibility(tab == TAB_LIST ? View.VISIBLE : View.GONE);
         favListView.setVisibility(tab == TAB_FAV ? View.VISIBLE : View.GONE);
         aboutView.setVisibility(tab == TAB_ABOUT ? View.VISIBLE : View.GONE);
-        tabList.setBackgroundColor(tab == TAB_LIST ? 0xff91c8f0 : 0xffe0e0e0);
-        tabFav.setBackgroundColor(tab == TAB_FAV ? 0xff91c8f0 : 0xffe0e0e0);
-        tabAbout.setBackgroundColor(tab == TAB_ABOUT ? 0xff91c8f0 : 0xffe0e0e0);
+        paintTabs();
         if (tab == TAB_FAV && api != null && favRecords.isEmpty()) loadFavs();
         updateStatus();
+    }
+
+    /** 按当前页签与主题重绘三个 tab 的背景 / 文字色（方案 A） */
+    private void paintTabs() {
+        tabList.setBackgroundColor(currentTab == TAB_LIST  ? theme.accent : theme.brandLight);
+        tabFav.setBackgroundColor(currentTab == TAB_FAV   ? theme.accent : theme.brandLight);
+        tabAbout.setBackgroundColor(currentTab == TAB_ABOUT ? theme.accent : theme.brandLight);
+        tabList.setTextColor(currentTab == TAB_LIST  ? theme.accentInk : theme.ink);
+        tabFav.setTextColor(currentTab == TAB_FAV   ? theme.accentInk : theme.ink);
+        tabAbout.setTextColor(currentTab == TAB_ABOUT ? theme.accentInk : theme.ink);
+    }
+
+    /** 应用 TV 端主题：只换强调色与文字色，不做全套换肤，保证对比度 */
+    private void applyTheme(Theme t) {
+        theme = t;
+        status.setTextColor(t.ink);
+        storage.setTextColor(t.muted);
+        pullHint.setTextColor(t.accent);
+        if (aboutText != null) aboutText.setTextColor(t.ink);
+        paintTabs();
+        adapter.notifyDataSetChanged();   // getView 不复用 convertView，重绘即自动读新色
+        favAdapter.notifyDataSetChanged();
+    }
+
+    /** 启动 / 下拉刷新时查询一次 TV 主题；旧版 TV 或网络异常回退默认色，不阻塞列表 */
+    private Theme fetchTheme() {
+        try {
+            return Theme.from(api.json("/api/theme").optJSONObject("vars"));
+        } catch (Exception e) {
+            return new Theme();
+        }
     }
 
     /** 关于页：说明本 App 与 TV 版的配合关系 */
@@ -251,7 +401,8 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         TextView tv = new TextView(this);
         tv.setTextSize(15);
-        tv.setTextColor(0xff333333);
+        tv.setTextColor(theme.ink);
+        aboutText = tv;
         tv.setLineSpacing(4, 1.15f);
         tv.setPadding(16, 14, 16, 24);
         tv.setText("电视果投屏列表 · 手机版\n\n"
@@ -280,16 +431,23 @@ public class MainActivity extends Activity {
         return sv;
     }
 
-    /** 统一刷新顶部状态文字（两行显示，避免窄屏截断） */
+    /** 统一刷新顶部状态文字（竖屏两行显示避免窄屏截断；横屏单行与剩余空间并排） */
     private void updateStatus() {
         updateStorage(); // v1.4: 状态刷新时顺带刷新剩余空间（切页签、下拉刷新都会走到）
+        // build 51 (R8): 在途保存优先显示，旋转后用户仍能看到「正在保存」而不是误以为任务丢了
+        if (sSavingFile != null) {
+            status.setText("正在保存到手机：" + sSavingFile
+                    + (landscape ? "（旋转不会中断）" : "\n（旋转屏幕不会中断）"));
+            return;
+        }
         if (tvIp == null) {
             status.setText("未连接电视果：请确认同一 WiFi，或点「输入IP」手动指定");
             return;
         }
         String page = currentTab == TAB_FAV ? "收藏 " + favRecords.size() + " 条"
                 : (currentTab == TAB_ABOUT ? "关于" : "历史 " + records.size() + " 条");
-        status.setText("已连接电视果 " + tvIp + "\n"
+        // 横屏去掉换行，与右侧「手机剩余空间」保持在同一行
+        status.setText("已连接电视果 " + tvIp + (landscape ? " · " : "\n")
                 + page + " · " + files.size() + " 个已下载文件");
     }
 
@@ -362,7 +520,7 @@ public class MainActivity extends Activity {
     private void startDiscover() {
         status.setText("正在探测同网段的电视果…");
         setConnectedUI(false);
-        pool.execute(new Runnable() {
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 final String ip = TvGuoDiscovery.discover(MainActivity.this,
@@ -381,6 +539,10 @@ public class MainActivity extends Activity {
                         if (ip == null) {
                             tvIp = null;
                             api = null;
+                            // 探测失败时清掉待恢复状态，避免下次连上后跳到旧位置
+                            pendingTab = -1;
+                            pendingListPos = -1;
+                            pendingFavPos = -1;
                             records.clear();
                             favRecords.clear();
                             files.clear();
@@ -393,7 +555,10 @@ public class MainActivity extends Activity {
                             api = new ApiClient(ip);
                             setConnectedUI(true);
                             status.setText("已连接电视果 " + ip + " — 加载中…");
-                            switchTab(TAB_LIST);
+                            // 旋转重建后回到原来的页签，而不是强制回列表页
+                            int tab = pendingTab >= 0 ? pendingTab : TAB_LIST;
+                            pendingTab = -1;
+                            switchTab(tab);
                             loadData();
                         }
                     }
@@ -414,7 +579,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
                         final String ip = et.getText().toString().trim();
-                        pool.execute(new Runnable() {
+                        pool().execute(new Runnable() {
                             @Override
                             public void run() {
                                 final boolean ok = probe(ip);
@@ -453,10 +618,12 @@ public class MainActivity extends Activity {
 
     /** 拉取播放历史 + 已下载文件名 + 收藏 */
     private void loadData() {
-        pool.execute(new Runnable() {
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
+                    // 方案 A：TV 是唯一权威，启动 / 下拉刷新时查询一次主题（失败回退默认色）
+                    final Theme t = fetchTheme();
                     final JSONArray recs = api.json("/api/list").getJSONArray("records");
                     JSONArray fs = api.array("/api/files");
                     // v1.3: 同时记录文件体积（字节），供列表项「已下载 xx MB」显示
@@ -473,12 +640,19 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            applyTheme(t);
                             // clear+addAll 保持同一 List 对象，否则适配器仍持旧引用导致列表空白
                             records.clear();
                             records.addAll(tmp);
                             files.clear();
                             files.putAll(fileMap); // 保持同一 Map 对象，适配器 getView 每次读字段
                             adapter.notifyDataSetChanged();
+                            // 旋转重建后滚回原来那条（只恢复一次，下拉刷新不会跳回旧位置）
+                            if (pendingListPos >= 0) {
+                                restoreListPos(listView, records,
+                                        pendingListPos, pendingListTop, pendingListId);
+                                pendingListPos = -1;
+                            }
                             pullHint.setVisibility(View.GONE);
                             updateStatus();
                         }
@@ -499,7 +673,7 @@ public class MainActivity extends Activity {
 
     /** 拉取收藏列表：接口返回按收藏时间倒序，无 favorite 字段，这里补 true */
     private void loadFavs() {
-        pool.execute(new Runnable() {
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -518,6 +692,11 @@ public class MainActivity extends Activity {
                             favRecords.clear();
                             favRecords.addAll(tmp);
                             favAdapter.notifyDataSetChanged();
+                            if (pendingFavPos >= 0) {
+                                restoreListPos(favListView, favRecords,
+                                        pendingFavPos, pendingFavTop, pendingFavId);
+                                pendingFavPos = -1;
+                            }
                             updateStatus();
                         }
                     });
@@ -534,10 +713,13 @@ public class MainActivity extends Activity {
     private void toast(final String msg) {
         // v1.4: 统一留日志，便于在没有通知栏 / Toast 不显示的 ROM 上也能验证提示确实触发
         Log.i("CastMobile", "TOAST: " + msg);
-        runOnUiThread(new Runnable() {
+        // build 51 (R8): 用主线程 Handler + Application context 出提示——
+        // 后台任务在屏幕旋转/Activity 重建后仍能提示，且不持有即将销毁的旧 Activity
+        final android.content.Context app = getApplicationContext();
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
             @Override
             public void run() {
-                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                Toast.makeText(app, msg, Toast.LENGTH_SHORT).show();
             }
         });
     }
@@ -568,7 +750,7 @@ public class MainActivity extends Activity {
             toast("该视频还没下载到电视果，请先在网页投屏或点「下载」");
             return;
         }
-        pool.execute(new Runnable() {
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -585,7 +767,7 @@ public class MainActivity extends Activity {
     /** 收藏 / 取消收藏；收藏页取消后会立即从收藏列表移除 */
     private void toggleFav(final JSONObject rec) {
         final boolean on = !rec.optBoolean("favorite", false);
-        pool.execute(new Runnable() {
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -639,7 +821,10 @@ public class MainActivity extends Activity {
             return;
         }
         toast("开始下载到手机：" + fn);
-        pool.execute(new Runnable() {
+        // build 51 (R8): 记录跨旋转的在途保存状态；完成/失败后清除并刷新状态栏
+        sSavingFile = fn;
+        updateStatus();
+        pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -647,6 +832,11 @@ public class MainActivity extends Activity {
                     else downloadLegacy(fn);
                 } catch (Exception e) {
                     toast("下载失败：" + e.getMessage());
+                } finally {
+                    sSavingFile = null;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { updateStatus(); }
+                    });
                 }
             }
         });
@@ -750,15 +940,24 @@ public class MainActivity extends Activity {
                 .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
-                        pool.execute(new Runnable() {
+                        pool().execute(new Runnable() {
                             @Override
                             public void run() {
                                 try {
-                                    String s = api.get("/api/deletefull?id=" + rec.optInt("id"));
+                                    // build 50 (R1): 带 uuid，服务端校验防止旧缓存 id 误删新片
+                                    String s = api.get("/api/deletefull?id=" + rec.optInt("id")
+                                            + "&uuid=" + ApiClient.enc(rec.optString("uuid", "")));
                                     JSONObject j = new JSONObject(s);
+                                    if (j.optInt("code") == 409) { // 列表已变更，先刷新再让用户重试
+                                        toast(j.optString("msg", "列表已更新，请下拉刷新后重试"));
+                                        loadData();
+                                        return;
+                                    }
                                     int n = j.optInt("deletedCount", j.optBoolean("recordDeleted") ? 1 : 0);
+                                    String msg = j.optString("msg", "");
                                     toast(j.optBoolean("ok")
-                                            ? "已删除文件和 " + n + " 条历史" : "删除失败");
+                                            ? "已删除文件和 " + n + " 条历史"
+                                            : (msg.isEmpty() ? "删除失败" : msg));
                                     loadData();
                                 } catch (Exception e) {
                                     toast("请求失败：" + e.getMessage());
@@ -801,7 +1000,7 @@ public class MainActivity extends Activity {
             TextView tvTitle = new TextView(MainActivity.this);
             tvTitle.setText("#" + rec.optInt("id") + "  " + rec.optString("title", "(无标题)"));
             tvTitle.setTextSize(15);
-            tvTitle.setTextColor(0xff000000);
+            tvTitle.setTextColor(theme.ink);
             item.addView(tvTitle);
 
             String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
@@ -817,8 +1016,7 @@ public class MainActivity extends Activity {
             meta.setText(rec.optString("site_id", "") + " · " + rec.optString("record_date", "")
                     + " · " + rec.optString("duration", "") + dl + extra);
             meta.setTextSize(12);
-            meta.setTextColor(0xff666666);
-            item.addView(meta);
+            meta.setTextColor(theme.muted);
 
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -839,13 +1037,35 @@ public class MainActivity extends Activity {
                 @Override
                 public void onClick(View v) { deleteFull(rec); }
             }));
-            item.addView(btns);
+
+            // 横屏：把标题下方的「元信息」和「四个按钮」并成一行（左信息、右按钮），
+            // 减少每条占用的高度；竖屏仍保持原来的上下两行，避免窄屏挤压按钮。
+            // 方向已在 onCreate 确定（旋转重建后自动生效），与顶部区域共用同一判断。
+            if (landscape) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                meta.setSingleLine(true);
+                meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                row.addView(meta, new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(btns, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+                item.addView(row, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
+            } else {
+                item.addView(meta);
+                item.addView(btns);
+            }
             return item;
         }
 
         private Button mkBtn(String text, View.OnClickListener l) {
             Button b = new Button(MainActivity.this);
             b.setText(text);
+            b.setTextColor(theme.accent);
             b.setTextSize(11);
             b.setPadding(6, 2, 6, 2);
             b.setOnClickListener(l);

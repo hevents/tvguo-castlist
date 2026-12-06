@@ -1,0 +1,24 @@
+<section class="play-view">
+<a class="back" href="/">← 播放列表</a>
+<p class="eyebrow">本机媒体 / MP4</p>
+<h1>{{NAME}}</h1>
+<video id="viewer" src="/file/{{ENC}}?inline=1" controls autoplay playsinline preload="metadata"></video>
+<p id="playerNote" role="status">浏览器能否播放取决于封装和编码；若无法播放，可下载到本地或用 VLC / PotPlayer 打开下面的局域网地址。</p>
+<div class="player-actions">
+<a class="btn" href="/file/{{ENC}}" download>⬇ 下载到本地</a>
+<button class="btn" id="copyStream" type="button">复制播放地址</button>
+<a class="btn" href="/manage">管理 / 已下载</a></div>
+<p class="st">也可在 VLC 或 PotPlayer 中「打开网络串流 / 打开链接」，粘贴下面的局域网地址。</p>
+<input class="stream-url" id="streamUrl" aria-label="可供播放器打开的直链" readonly>
+</section>
+<script>(function(){
+var v=document.getElementById('viewer'),u=document.getElementById('streamUrl'),
+n=document.getElementById('playerNote'),b=document.getElementById('copyStream');
+u.value={{STREAM_URL_JS}};
+function failed(){n.textContent='浏览器未能播放此文件。可下载到本地，或复制地址交给 VLC、PotPlayer 等播放器。';n.className='notice';}
+v.addEventListener('error',failed);if(v.error)failed();
+u.addEventListener('focus',function(){u.select()});
+b.onclick=function(){u.focus();u.select();
+try{if(document.execCommand('copy')){b.textContent='✓ 地址已复制';return;}}catch(e){}
+n.textContent='地址已选中，请在输入框中手动复制。';
+};})();</script>
