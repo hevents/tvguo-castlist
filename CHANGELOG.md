@@ -7,7 +7,9 @@
 
 对应内部构建 `build 49` ~ `build 70`（网页徽标仍为 `build 70`）。以下为自 1.0.0 起的增量。
 
-> **发布状态**：**已发布**（2026-12-07）—— commit `6062be9` 推送到 `main`、tag `v1.1`，[Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只附 `tvguo-castlist-tv-v1.1.zip` 与 GitHub 自动生成的源码归档。
+> **发布状态**：**已发布**（2026-12-07）—— tag `v1.1`，[Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只附 `tvguo-castlist-tv-v1.1.zip` 与 GitHub 自动生成的源码归档。
+>
+> **源码一致性修复（`b0ecee0`）**：1.1 发布时漏同步 `Store.java` / `Poller.java` / `MainService.java`，导致从仓库源码编译的包缺少记录 `uuid`（`/api/deletefull` 必然返回 409、无法删除）及 build 49/50/57 的若干修复。已补齐并验证：用本仓库 `build.sh` 编译出的 `classes.dex` 与 v1.1 发布包**逐字节一致**（81964B）。**发布包本身无需重发。**
 
 ### 界面
 - **UI-4 工程化重构**：6 个页面的 HTML / CSS / JS 从 `WebServer.java` 内联字符串抽到 `apk_project/assets/ui/` 模板 + 公共 `panel.css` / `panel.js`；Java 由 3025 行减到 2243 行；新增 `/ui/panel.css`、`/ui/panel.js` 静态路由，HTML 模板只供内部渲染、不对外暴露
