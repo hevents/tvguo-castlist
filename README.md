@@ -221,6 +221,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 - 自动重播是**从头播放**，不是卡点续播；重启后播放会话丢失。
 - `adb shell` 非 root（`ro.secure=1` / `ro.debuggable=0`）；`persist.adb.tcp.port` 为空，重启后 adb 可能需重新开启，但本 App 服务不依赖 adb。
 - 手机端不会自动升级，改动手机包后需重新扫码安装；TV 换色后手机端需下拉刷新或重进 App 才更新。
+- **标题同名但内容不同的两部片不会互相覆盖**：新片会另存为 `标题 (2).mp4`（再撞则 `(3)`…），记录上带 `⚠️ 同名另存` 标记。文件名保持可读是为了 WebDAV 拷贝；**没有「改回覆盖」按钮**，想用新片顶掉旧片需手动删除旧文件后重新投屏。
 - 主题保存在 TV 端本机 `SharedPreferences`，卸载 TV 版会丢失；手机端不保存任何配色。
 
 ## 目录结构
