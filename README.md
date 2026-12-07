@@ -15,15 +15,15 @@
 
 ## 发布物
 
-> **当前状态（2026-12-08）**：**线上仍是 [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1)**（只提供 `tvguo-castlist-tv-v1.1.zip` 与 GitHub 自动生成的源码归档）。`main` 已推进到 **1.2 / build 71**（第三份独立 Code Review 的 13 项修复，见 [CHANGELOG](CHANGELOG.md#120--2026-12-08)），**Release v1.2 尚未创建**——想用 1.2 请按「从源码编译」自行构建。下表为现有发布物清单。
+> **当前状态（2026-12-08）**：**线上 = [Release v1.2](https://github.com/hevents/tvguo-castlist/releases/tag/v1.2)**（源码 1.2 / build 71，第三份独立 Code Review 的 13 项修复，见 [CHANGELOG](CHANGELOG.md#120--2026-12-08)）。Release 只提供 `tvguo-castlist-tv-v1.2.zip` 与 GitHub 自动生成的源码归档；`main` 另有一个仅更新发布说明的后续 commit `f32c69d`。下表为当前发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-v1.1.zip`** | 首次安装 / 日常使用 | [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.1.apk` 与 3 个 BAT / PS1 脚本，**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
-| `tvguo-castlist-tv-v1.1.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
-| `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.1` 自动生成，无需手动上传 |
+| **`tvguo-castlist-tv-v1.2.zip`** | 首次安装 / 日常使用 | [Release v1.2](https://github.com/hevents/tvguo-castlist/releases/tag/v1.2) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.2.apk` 与 3 个 BAT / PS1 脚本，**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
+| `tvguo-castlist-tv-v1.2.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
+| `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.2` 自动生成，无需手动上传 |
 | `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
-| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 1.1，`main` 为 1.2） |
+| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 1.2）；**需重新扫码安装**（不自动升级，第 5 次） |
 
 两者包名与签名均不同（`com.tvguo.castlist` / `com.tvguo.castlist.mobile`），互不冲突。手机端只是查看与控制，**数据全部来自电视果 TV 版**，手机端不保存播放历史，卸载重装无影响。TV 版只是局域网文件服务器，Android 不能跨设备装 App——是手机把 APK 下载下来由手机自己的安装器安装。
 
