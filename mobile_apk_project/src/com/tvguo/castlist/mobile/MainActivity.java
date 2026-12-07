@@ -85,6 +85,9 @@ public class MainActivity extends Activity {
     private RecordAdapter favAdapter;         // 收藏列表适配器
     private TextView aboutText;               // 关于页正文（换主题时一并换色）
     private Theme theme = new Theme();        // 方案 A：TV 主题只读镜像，启动/刷新时查询
+    /** A09: 请求代次——每次刷新自增，只有最新代次允许更新界面（防旧请求晚到覆盖新结果） */
+    private volatile int dataGen = 0;
+    private volatile int favGen = 0;
     private boolean landscape;               // 旋转重建时按当前方向决定顶部 / 条目布局
 
     private ApiClient api;
@@ -389,8 +392,14 @@ public class MainActivity extends Activity {
 
     /** 启动 / 下拉刷新时查询一次 TV 主题；旧版 TV 或网络异常回退默认色，不阻塞列表 */
     private Theme fetchTheme() {
+        return fetchTheme(api);
+    }
+
+    /** A09: 传入发起请求时的 ApiClient 快照，避免刷新期间 api 字段被换成新设备 */
+    private Theme fetchTheme(ApiClient c) {
         try {
-            return Theme.from(api.json("/api/theme").optJSONObject("vars"));
+            if (c == null) return new Theme();
+            return Theme.from(c.json("/api/theme").optJSONObject("vars"));
         } catch (Exception e) {
             return new Theme();
         }
@@ -618,14 +627,19 @@ public class MainActivity extends Activity {
 
     /** 拉取播放历史 + 已下载文件名 + 收藏 */
     private void loadData() {
+        // A09: 每次刷新固定「设备 + 请求代次」。连续刷新或切换 IP 时，
+        // 旧请求可能晚到并覆盖新结果——只有最新代次允许更新界面。
+        final int gen = ++dataGen;
+        final ApiClient c = api;
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
+                    if (c == null) return;
                     // 方案 A：TV 是唯一权威，启动 / 下拉刷新时查询一次主题（失败回退默认色）
-                    final Theme t = fetchTheme();
-                    final JSONArray recs = api.json("/api/list").getJSONArray("records");
-                    JSONArray fs = api.array("/api/files");
+                    final Theme t = fetchTheme(c);
+                    final JSONArray recs = c.json("/api/list").getJSONArray("records");
+                    JSONArray fs = c.array("/api/files");
                     // v1.3: 同时记录文件体积（字节），供列表项「已下载 xx MB」显示
                     final Map<String, Long> fileMap = new HashMap<String, Long>();
                     for (int i = 0; i < fs.length(); i++) {
@@ -640,6 +654,11 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (gen != dataGen) {
+                                Log.i("CastMobile", "stale list result ignored (gen " + gen
+                                        + " < " + dataGen + ")");
+                                return;
+                            }
                             applyTheme(t);
                             // clear+addAll 保持同一 List 对象，否则适配器仍持旧引用导致列表空白
                             records.clear();
@@ -657,11 +676,13 @@ public class MainActivity extends Activity {
                             updateStatus();
                         }
                     });
+                    if (gen != dataGen) return; // 已过期就不再顺带刷收藏
                     loadFavs(); // 顺带刷新收藏数据
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (gen != dataGen) return;
                             pullHint.setVisibility(View.GONE);
                             toast("加载失败：" + e.getMessage());
                         }
@@ -673,11 +694,15 @@ public class MainActivity extends Activity {
 
     /** 拉取收藏列表：接口返回按收藏时间倒序，无 favorite 字段，这里补 true */
     private void loadFavs() {
+        // A09: 同样固定代次与设备，旧请求结果不得覆盖新结果
+        final int gen = ++favGen;
+        final ApiClient c = api;
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final JSONArray arr = api.array("/api/favorites");
+                    if (c == null) return;
+                    final JSONArray arr = c.array("/api/favorites");
                     final List<JSONObject> tmp = new ArrayList<JSONObject>();
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject o = arr.optJSONObject(i);
@@ -689,6 +714,11 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (gen != favGen) {
+                                Log.i("CastMobile", "stale fav result ignored (gen " + gen
+                                        + " < " + favGen + ")");
+                                return;
+                            }
                             favRecords.clear();
                             favRecords.addAll(tmp);
                             favAdapter.notifyDataSetChanged();
@@ -703,7 +733,10 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() {
                         @Override
-                        public void run() { toast("收藏加载失败：" + e.getMessage()); }
+                        public void run() {
+                            if (gen != favGen) return;
+                            toast("收藏加载失败：" + e.getMessage());
+                        }
                     });
                 }
             }
@@ -847,47 +880,64 @@ public class MainActivity extends Activity {
         ContentResolver cr = getContentResolver();
         Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
 
-        // 先按「显示名 + Movies 相对路径」查同名文件，找到就复用它的 Uri 覆盖写入
+        // A08: 只**记录**同名旧条目的 id，绝不打开它写（打开即 "w" 截断，
+        // 旧实现一旦下载失败，旧副本就被截成空文件 / 半截文件）。
+        List<Long> oldIds = new ArrayList<Long>();
         Cursor cur = cr.query(collection,
                 new String[]{MediaStore.MediaColumns._ID},
                 MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
                         + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
                 new String[]{fn, Environment.DIRECTORY_MOVIES + "%"}, null);
-        long id = -1;
         if (cur != null) {
-            if (cur.moveToFirst()) id = cur.getLong(0);
+            while (cur.moveToNext()) oldIds.add(cur.getLong(0));
             cur.close();
         }
-        final boolean overwrite = id >= 0;
-        Uri uri;
-        if (overwrite) {
-            uri = ContentUris.withAppendedId(collection, id);
-            toast("检测到同名文件，将覆盖：" + fn);
-        } else {
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fn);
-            cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
-            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES);
-            cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            uri = cr.insert(collection, cv);
-            if (uri == null) throw new IOException("无法在 Movies 中创建文件");
-        }
+        final boolean overwrite = !oldIds.isEmpty();
+        if (overwrite) toast("检测到同名文件，校验通过后覆盖：" + fn);
 
-        OutputStream os = cr.openOutputStream(uri); // 默认 "w" 模式，覆盖时截断
-        if (os == null) throw new IOException("无法打开 Movies 输出流");
+        // A08: 始终写到一个全新的 pending 条目（临时名 fn.new），旧片一个字节都不动
+        ContentValues cv = new ContentValues();
+        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fn + ".new");
+        cv.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES);
+        cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri uri = cr.insert(collection, cv);
+        if (uri == null) throw new IOException("无法在 Movies 中创建文件");
+
         final long written;
+        OutputStream os = null;
         try {
+            os = cr.openOutputStream(uri);
+            if (os == null) throw new IOException("无法打开 Movies 输出流");
+            // ApiClient.download 现在会在长度不符时抛异常，不会把短读当成功
             written = api.download(fn, os, null);
         } catch (Exception e) {
-            if (!overwrite) cr.delete(uri, null, null); // 清理新建但写失败的残条目
-            throw e;
+            try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+            throw e; // 旧片保持原样
         } finally {
-            try { os.close(); } catch (Exception ignored) { }
+            if (os != null) try { os.close(); } catch (Exception ignored) { }
         }
-        // 写完把 IS_PENDING 置 0 才对相册 / 播放器可见；覆盖时也顺手修正异常残留状态
-        ContentValues done = new ContentValues();
-        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        cr.update(uri, done, null, null);
+
+        // A08: 校验通过才发布——先改名并解除 pending，再删旧条目。
+        // 顺序保证任何一步失败旧片都完好（最多留一个 .new 残条目，可手动清理）。
+        try {
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.DISPLAY_NAME, fn);
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            cr.update(uri, done, null, null);
+        } catch (Exception e) {
+            try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+            throw new IOException("发布新文件失败，旧文件已保留：" + e.getMessage());
+        }
+        int removed = 0;
+        for (Long id : oldIds) {
+            try {
+                if (cr.delete(ContentUris.withAppendedId(collection, id), null, null) > 0) removed++;
+            } catch (Exception ignored) { }
+        }
+        if (overwrite && removed < oldIds.size()) {
+            toast("已保存；旧文件未完全清理，请在相册中手动删除");
+        }
         finishDownload(fn, written, overwrite);
     }
 
@@ -898,17 +948,46 @@ public class MainActivity extends Activity {
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建 Movies 目录");
         File out = new File(dir, fn);
         final boolean overwrite = out.exists();
-        if (overwrite) toast("检测到同名文件，将覆盖：" + fn);
-        FileOutputStream fos = new FileOutputStream(out); // 默认截断，即同名覆盖
+        if (overwrite) toast("检测到同名文件，校验通过后覆盖：" + fn);
+
+        // A08: 先写临时文件，校验通过再原子替换；失败时旧片保持原样
+        File part = new File(dir, fn + ".part");
+        if (part.exists() && !part.delete()) throw new IOException("无法清理残留临时文件");
         final long written;
+        FileOutputStream fos = new FileOutputStream(part);
         try {
             written = api.download(fn, fos, null);
+        } catch (Exception e) {
+            try { fos.close(); } catch (Exception ignored) { }
+            try { if (part.exists() && !part.delete()) Log.w("CastMobile", "part cleanup failed"); }
+            catch (Exception ignored) { }
+            throw e; // 旧片保持原样
         } finally {
-            fos.close();
+            try { fos.close(); } catch (Exception ignored) { }
         }
+        publishLocal(part, out);
         MediaScannerConnection.scanFile(this,
                 new String[]{out.getAbsolutePath()}, new String[]{"video/mp4"}, null);
         finishDownload(fn, written, overwrite);
+    }
+
+    /**
+     * A08: 本地文件原子替换。先把旧文件挪成 .old，新文件改名失败时恢复旧文件，
+     * 绝不允许出现「旧片已删、新片没到位」的空档。
+     */
+    private static void publishLocal(File tmp, File target) throws IOException {
+        if (tmp.renameTo(target)) return;
+        File bak = new File(target.getPath() + ".old");
+        if (bak.exists() && !bak.delete()) throw new IOException("无法清理残留备份文件");
+        boolean movedAside = !target.exists() || target.renameTo(bak);
+        if (!movedAside) throw new IOException("无法移开旧文件");
+        if (!tmp.renameTo(target)) {
+            if (bak.exists() && !bak.renameTo(target)) {
+                Log.e("CastMobile", "旧文件恢复失败! " + target.getName());
+            }
+            throw new IOException("发布新文件失败，旧文件已恢复");
+        }
+        if (bak.exists() && !bak.delete()) Log.w("CastMobile", "旧文件清理失败 " + bak.getName());
     }
 
     /** 下载收尾：统一提示 + 刷新顶部剩余空间（写入文件会占用空间） */

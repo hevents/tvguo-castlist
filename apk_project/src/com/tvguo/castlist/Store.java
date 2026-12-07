@@ -30,8 +30,14 @@ public class Store {
     private volatile long rev = 0;
     /** build 50 (R3): 磁盘文件损坏时置 false，保留损坏原件不覆盖，避免二次数据丢失 */
     private volatile boolean writable = true;
+    /** A04: 最近一次 save() 是否真正落盘成功。调用方据此回滚内存 / 判定提交结果，
+     *  不再依赖「全局 revision 前后差值」（并发时其他写操作也会让它增长，会误判成功）。 */
+    private volatile boolean lastSaveOk = true;
 
     public long revision() { return rev; }
+
+    /** A04: 最近一次落盘是否成功（false 时调用方必须回滚内存快照） */
+    public boolean lastSaveOk() { return lastSaveOk; }
 
     // v16: 设置项持久化（SharedPreferences，应用私有，重启/重装覆盖安装都保留）
     private static final String PREFS_NAME = "castlist_settings";
@@ -109,17 +115,24 @@ public class Store {
         }
     }
 
-    /** 原子写入磁盘（临时文件 → fsync → rename → 成功后才更新内存 rev） */
-    private void save() {
+    /**
+     * 原子写入磁盘（临时文件 → fsync → rename → 成功后才更新内存 rev）。
+     * A04: 返回是否真正落盘成功——调用方必须在 false 时回滚内存快照，
+     * 否则会出现「接口返回成功、重启后改动消失」的假成功。
+     */
+    private boolean save() {
         if (!writable) { // build 50 (R3): 坏文件只读保护，绝不覆盖损坏原件
             Log.e("CastList", "Store save skipped: read-only mode (corrupt file preserved)");
-            return;
+            lastSaveOk = false;
+            return false;
         }
         File tmp = new File(file.getPath() + ".tmp");
         FileOutputStream fos = null;
         boolean ok = false;
         try {
-            byte[] data = new JSONArray(records).toString().getBytes("UTF-8");
+            // A04: 先完整序列化到内存字符串。任一元素异常时直接失败，绝不写出半截内容。
+            String json = new JSONArray(records).toString();
+            byte[] data = json.getBytes("UTF-8");
             fos = new FileOutputStream(tmp);
             fos.write(data);
             fos.flush();
@@ -133,11 +146,18 @@ public class Store {
                 Log.e("CastList", "Store save: renameTo failed");
             }
         } catch (Exception e) {
+            ok = false;
             Log.e("CastList", "Store save error: " + e.getMessage());
         } finally {
             if (fos != null) try { fos.close(); } catch (Exception ignored) {}
         }
-        if (!ok) Log.e("CastList", "Store save FAILED — 数据未落盘，请勿断电");
+        if (!ok) {
+            try { if (tmp.exists() && !tmp.delete()) Log.w("CastList", "tmp cleanup failed"); }
+            catch (Exception ignored) {}
+            Log.e("CastList", "Store save FAILED — 数据未落盘，请勿断电");
+        }
+        lastSaveOk = ok;
+        return ok;
     }
 
     /**
@@ -160,10 +180,17 @@ public class Store {
             // build 50 (R1): 不可复用标识——删除时校验它，杜绝「旧 id 指向新片」误删。
             // UUID 与自增 id 无关，删掉最大 id 记录后即便 nextId 回退，也不会撞车。
             info.put("uuid", UUID.randomUUID().toString());
-        } catch (Exception e) { return false; }
+        } catch (Exception e) { seenUrls.remove(url); return false; }
         nextId++;
         records.add(info);
-        save();
+        // A04: 落盘失败必须回滚内存，否则「返回成功」但重启后这条记录消失。
+        if (!save()) {
+            records.remove(records.size() - 1);
+            seenUrls.remove(url);
+            nextId--;
+            Log.e("CastList", "add rolled back: 落盘失败，记录未保存 #" + info.optInt("id"));
+            return false;
+        }
         Log.i("CastList", "NEW #" + info.optInt("id") + " " + info.optString("title"));
         return true;
     }
@@ -177,6 +204,7 @@ public class Store {
         for (int i = 0; i < records.size(); i++) {
             JSONObject o = records.get(i);
             if (!url.equals(o.optString("video_url", ""))) continue;
+            String oldDate = o.optString("record_date", "");
             try {
                 // 用 info 里 Poller 传来的当前时间更新时间戳
                 String now = info.optString("record_date", "");
@@ -188,28 +216,51 @@ public class Store {
                 Log.i("CastList", "TOUCH #" + o.optInt("id") + " " + o.optString("title")
                         + " -> " + now);
             } catch (Exception e) { Log.w("CastList", "touch: " + e.getMessage()); }
+            // A04: 落盘失败回滚（恢复原时间戳与原位置），避免内存与磁盘不一致
+            if (changed && !save()) {
+                records.remove(records.size() - 1);
+                records.add(i, o);
+                try { o.put("record_date", oldDate); } catch (Exception ignored) {}
+                Log.e("CastList", "touch rolled back: 落盘失败 #" + o.optInt("id"));
+            }
             break;
         }
-        if (changed) save();
     }
 
     /** 补全已有记录缺失的标题/时长/封面 */
     private void fillMissing(String url, JSONObject info) {
         boolean changed = false;
+        JSONObject hit = null;
+        List<String> changedKeys = new ArrayList<String>();
+        List<String> oldVals = new ArrayList<String>();
         for (JSONObject o : records) {
             if (url.equals(o.optString("video_url", ""))) {
+                hit = o;
                 String[] keys = {"title", "duration", "image_url"};
                 for (String k : keys) {
                     String old = o.optString(k, "");
                     String nu = info.optString(k, "");
                     if ((old.isEmpty() || "null".equals(old)) && !nu.isEmpty() && !"null".equals(nu)) {
-                        try { o.put(k, nu); changed = true; } catch (Exception ignored) {}
+                        try {
+                            o.put(k, nu);
+                            changedKeys.add(k);
+                            oldVals.add(old);
+                            changed = true;
+                        } catch (Exception ignored) {}
                     }
                 }
                 break;
             }
         }
-        if (changed) save();
+        // A04: 落盘失败回滚补全的字段
+        if (changed && !save()) {
+            if (hit != null) {
+                for (int i = 0; i < changedKeys.size(); i++) {
+                    try { hit.put(changedKeys.get(i), oldVals.get(i)); } catch (Exception ignored) {}
+                }
+            }
+            Log.e("CastList", "fillMissing rolled back: 落盘失败 " + url);
+        }
     }
 
     /** 返回全部记录的快照（JSONArray） */
@@ -241,10 +292,12 @@ public class Store {
     private static final SimpleDateFormat FAV_DATE_FMT =
             new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
 
-    /** 切换收藏。on=true 时写入当前收藏时间；on=false 时清除时间。返回是否成功 */
+    /** 切换收藏。on=true 时写入当前收藏时间；on=false 时清除时间。返回是否成功（落盘失败也返回 false） */
     public synchronized boolean setFavorite(String id, boolean on) {
         JSONObject o = find(id);
         if (o == null) return false;
+        boolean oldFav = o.optBoolean("favorite", false);
+        String oldDate = o.optString("fav_date", "");
         try {
             o.put("favorite", on);
             if (on) {
@@ -254,7 +307,12 @@ public class Store {
             } else {
                 o.put("fav_date", "");
             }
-            save();
+            // A04: 落盘失败必须回滚，避免「点了收藏返回成功、刷新后却没收藏」
+            if (!save()) {
+                try { o.put("favorite", oldFav); o.put("fav_date", oldDate); } catch (Exception ignored) {}
+                Log.e("CastList", "setFavorite rolled back: 落盘失败 #" + id);
+                return false;
+            }
             Log.i("CastList", "favorite #" + id + " = " + on);
             return true;
         } catch (Exception e) {
@@ -292,22 +350,38 @@ public class Store {
      * v31: 批量删除多条记录（级联删除用）。
      * 一次 save() 落盘，避免逐条删除时反复写文件（同一视频可能有 30 条记录）。
      * 同步清理 seenUrls，防止同视频再次投屏被误判重复。
-     * @return 实际删除成功条数
+     * A04: 落盘失败时整体回滚（记录与 seenUrls 恢复原位），并返回 0，
+     *      调用方据此判定「记录未提交、文件应保留」，不再出现假成功。
+     * @return 实际删除成功条数（落盘失败返回 0）
      */
     public synchronized int deleteIds(List<String> ids) {
         if (ids == null || ids.isEmpty()) return 0;
         Set<String> target = new HashSet<>(ids);
-        int n = 0;
+        List<Integer> idx = new ArrayList<Integer>();
+        List<JSONObject> removed = new ArrayList<JSONObject>();
         for (int i = records.size() - 1; i >= 0; i--) {
             JSONObject o = records.get(i);
             if (!target.contains(String.valueOf(o.optInt("id")))) continue;
-            String url = o.optString("video_url", "");
+            idx.add(i);
+            removed.add(o);
             records.remove(i);
+            String url = o.optString("video_url", "");
             if (!url.isEmpty()) seenUrls.remove(url);
-            n++;
             Log.i("CastList", "DELETE RECORD #" + o.optInt("id") + " " + o.optString("title"));
         }
-        if (n > 0) save();
+        int n = removed.size();
+        if (n == 0) return 0;
+        if (!save()) {
+            // idx / removed 是倒序收集的（索引从大到小），从最小索引开始插回不会错位
+            for (int k = idx.size() - 1; k >= 0; k--) {
+                JSONObject o = removed.get(k);
+                records.add(idx.get(k), o);
+                String url = o.optString("video_url", "");
+                if (!url.isEmpty()) seenUrls.add(url);
+            }
+            Log.e("CastList", "deleteIds rolled back: 落盘失败，" + n + " 条记录已恢复");
+            return 0;
+        }
         return n;
     }
 }

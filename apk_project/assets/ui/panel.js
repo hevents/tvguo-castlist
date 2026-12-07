@@ -162,7 +162,21 @@ window.delFile=function(a){
   return false;
 };
 window.delFull=function(a){
-  askConfirm('删除此视频？\n下载文件和播放历史都会删除，不可恢复。').then(function(yes){if(!yes)return;
+  // A02 安全网：先只读预览连带删除范围，确认框里明确列出将被一起删掉的同名记录。
+  // 预览失败（网络抖动等）时退回原文案，不阻断删除操作。
+  var base='删除此视频？\n下载文件和播放历史都会删除，不可恢复。';
+  fetch(a.href.replace('/api/deletefull?','/api/deletepreview?'))
+    .then(function(r){return r.json()})
+    .then(function(p){
+      if(p&&p.ok&&p.cascadeCount>1){
+        var ts=(p.cascadeTitles||[]).slice(0,5).map(function(t){return '· '+t}).join('\n');
+        var more=p.cascadeCount>5?('\n… 共 '+p.cascadeCount+' 条'):'';
+        return askConfirm(base+'\n\n⚠️ 共有 '+p.cascadeCount+' 条同名记录指向同一文件，将被一起删除：\n'+ts+more);
+      }
+      return askConfirm(base);
+    })
+    .catch(function(){return askConfirm(base);})
+    .then(function(yes){if(!yes)return;
     fetch(a.href).then(function(r){return r.json()}).then(function(j){
       if(j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');
         setTimeout(function(){location.reload()},2500);return;}

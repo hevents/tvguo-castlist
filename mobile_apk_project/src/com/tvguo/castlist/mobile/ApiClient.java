@@ -89,6 +89,11 @@ public final class ApiClient {
             } finally {
                 in.close();
             }
+            // A08: 长度不符必须报错。否则短读 / 中断会被当成「保存成功」，
+            // 调用方一旦据此覆盖旧片，旧副本就被截断成半截文件了。
+            if (total > 0 && done != total) {
+                throw new IOException("下载不完整 " + done + "/" + total);
+            }
             return done;
         } finally {
             c.disconnect();

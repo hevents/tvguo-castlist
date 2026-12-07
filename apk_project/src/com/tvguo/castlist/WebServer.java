@@ -268,11 +268,18 @@ public class WebServer implements Runnable {
                     // v17: 同文件名串行化。两个 id 指向同一视频时，后一个等前一个完成后
                     //      走 downloadProgressive 的 "already complete" 快路径，不再重写文件。
                     synchronized (lockFor(fname)) {
-                        File out = new File(dlDir, fname);
+                        File finalOut = new File(dlDir, fname);
+                        // A02 安全网：写入带记录 id 的临时文件，完成后再原子发布到正式名。
+                        // 好处 ① 两个同名不同片的任务各写各的，不会交错损坏；
+                        //      ② "already complete" 快路径只认本记录自己上次的临时文件，
+                        //         不再因为「同名 + 长度恰好相同」就把别的影片当成已完成；
+                        //      ③ 下载失败时正式文件保持原样，不会留下半截或被清空。
+                        File out = new File(dlDir, fname + ".part." + id);
 
                         // v12: HLS 分片流 → 单独走 m3u8 合并逻辑（传 id 做临时文件名，防同标题并发冲突）
                         if (url.toLowerCase(Locale.US).contains("m3u8")) {
                             long size = downloadHls(url, out, id);
+                            publishFile(out, finalOut);
                             JSONObject done = new JSONObject();
                             done.put("status", "done");
                             done.put("file", fname);
@@ -284,6 +291,7 @@ public class WebServer implements Runnable {
                         }
 
                         long total = downloadProgressive(url, out, j);
+                        publishFile(out, finalOut);
 
                         JSONObject done = new JSONObject();
                         done.put("status", "done");
@@ -303,7 +311,7 @@ public class WebServer implements Runnable {
                         err.put("status", "error");
                         err.put("msg", "失败: " + e.getMessage());
                         // v17: 带上当前文件实际大小，网页可直接看到下了多少
-                        File partial = new File(dlDir, new File(fname).getName());
+                        File partial = new File(dlDir, new File(fname).getName() + ".part." + id);
                         if (partial.exists()) err.put("size", partial.length());
                     } catch (Exception ignored) {}
                     jobs.put(id, err);
@@ -473,6 +481,24 @@ public class WebServer implements Runnable {
             if (code == 416) return -1; // 交给调用方删残片重下
             if (code >= 400) throw new IOException("HTTP " + code);
 
+            // A03: 请求了续传就必须真的拿到 206，且 Content-Range 起点与本地长度吻合。
+            // 服务器忽略 Range 直接返回 200 时**绝不追加**——旧实现会把「旧片 + 完整新片」
+            // 拼成一个文件并照常报「完成」。此处改为写入全新临时文件，成功后原子替换。
+            boolean restart = false;
+            if (exist > 0) {
+                if (code != 206) {
+                    Log.w("CastList", "range ignored (HTTP " + code + "), restart from scratch: "
+                            + out.getName());
+                    restart = true;
+                } else {
+                    String cr = conn.getHeaderField("Content-Range");
+                    long start = parseContentRangeStart(cr);
+                    if (start != exist) {
+                        throw new IOException("Content-Range 起点不符（期望 " + exist + "）: " + cr);
+                    }
+                }
+            }
+
             // build 49 (R2): 失效直链常返回 200 + text/html 错误页，长度也"正确"。
             // 开写前拒绝明确非媒体的 Content-Type，避免错误页被当成视频发布、覆盖旧副本。
             // 缺失/未知类型一律放行，避免误伤合法源；HLS 仍走 downloadHls。
@@ -491,21 +517,47 @@ public class WebServer implements Runnable {
             long need = -1;
             try { need = Long.parseLong(conn.getHeaderField("Content-Length")); }
             catch (Exception ignored) {}
-            ensureSpace(need, out);
+
+            // A03: restart 时从 0 开始写独立临时文件，旧成品一个字节都不动
+            long base = restart ? 0 : exist;
+            File target = restart ? new File(out.getPath() + ".restart") : out;
+            ensureSpace(need, target);
 
             // v17: 用 try-finally 保证中断时也 flush+close，残留字节完整落盘供下次续传
             InputStream is = null;
             FileOutputStream fos = null;
             try {
                 is = conn.getInputStream();
-                fos = new FileOutputStream(out, exist > 0);
+                fos = new FileOutputStream(target, base > 0);
                 byte[] buf = new byte[65536];
                 int n;
-                long total = exist;
+                long total = base;
                 // v18: 网速/进度采样窗口（每 1 秒算一次，避免频繁写 JSON）
                 long t0 = System.currentTimeMillis(), b0 = total;
-                long remote = (need > 0) ? (exist + need) : j == null ? 0 : j.optLong("total", 0);
+                long remote = (need > 0) ? (base + need) : j == null ? 0 : j.optLong("total", 0);
                 if (j != null) { try { j.put("total", remote); } catch (Exception ignored) {} }
+
+                // A05: 从头下载时嗅探容器头魔数。Content-Type 可被伪造（错误页标成
+                // video/mp4 仍会通过上面的类型过滤），魔数能拦住「把 HTML 当视频发布」。
+                // 只在 base==0 时校验——续传拿到的首字节是文件中间数据，不是容器头。
+                if (base == 0) {
+                    byte[] head = new byte[16];
+                    int hn = 0;
+                    while (hn < head.length) {
+                        int k = is.read(head, hn, head.length - hn);
+                        if (k <= 0) break;
+                        hn += k;
+                    }
+                    if (hn > 0) {
+                        if (!looksLikeMedia(head, hn)) {
+                            throw new IOException("响应内容不是媒体容器（前 " + hn + " 字节 "
+                                    + hexPrefix(head, hn) + "）");
+                        }
+                        fos.write(head, 0, hn);
+                        total += hn;
+                    }
+                }
+
                 while ((n = is.read(buf)) > 0) {
                     fos.write(buf, 0, n);
                     total += n;
@@ -530,6 +582,13 @@ public class WebServer implements Runnable {
                         if (remote > 0) j.put("progress", 100);
                     } catch (Exception ignored) {}
                 }
+                // A03: 先关闭句柄，再把完整新文件原子替换到目标位置
+                if (restart) {
+                    fos.close();
+                    fos = null;
+                    publishFile(target, out);
+                    Log.i("CastList", "restart download published: " + out.getName() + " " + total + "B");
+                }
                 return total;
             } finally {
                 if (fos != null) try { fos.close(); } catch (Exception ignored) {}
@@ -537,6 +596,115 @@ public class WebServer implements Runnable {
             }
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    /**
+     * A02 安全网：清理某个正式文件名遗留的下载临时文件（<fname>.part.*）。
+     * 下载改用带记录 id 的临时文件后，删除记录时应一并回收，避免孤儿占空间。
+     */
+    private void cleanupPartFiles(String fname) {
+        try {
+            File[] fs = dlDir.listFiles();
+            if (fs == null) return;
+            String prefix = fname + ".part.";
+            for (File p : fs) {
+                if (!p.isFile() || !p.getName().startsWith(prefix)) continue;
+                if (p.delete()) Log.i("CastList", "cleaned part file: " + p.getName());
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "cleanupPartFiles: " + e.getMessage());
+        }
+    }
+
+    /**
+     * A03: 解析 Content-Range 响应头的起始偏移（形如 "bytes 65536-98303/98304"）。
+     * 解析失败返回 -1，调用方据此拒绝续传。
+     */
+    private static long parseContentRangeStart(String cr) {
+        if (cr == null) return -1;
+        try {
+            String s = cr.trim();
+            int sp = s.indexOf(' ');
+            if (sp >= 0) s = s.substring(sp + 1).trim();
+            int dash = s.indexOf('-');
+            if (dash <= 0) return -1;
+            return Long.parseLong(s.substring(0, dash).trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * A05: 判断前若干字节是否像媒体容器头。
+     * 明确拒绝 HTML/XML（错误页被标成 video/mp4 的常见情形）；
+     * 识别不了的格式一律放行，避免误伤合法源（容器头通过不等于整片可解码）。
+     */
+    private static boolean looksLikeMedia(byte[] h, int len) {
+        if (len <= 0) return false;
+        // 跳过前导空白后以 '<' 开头 → HTML / XML 错误页
+        int i = 0;
+        while (i < len && (h[i] == ' ' || h[i] == '\t' || h[i] == '\r' || h[i] == '\n')) i++;
+        if (i < len && h[i] == '<') return false;
+        if (len >= 4) {
+            int b0 = h[0] & 0xFF, b1 = h[1] & 0xFF, b2 = h[2] & 0xFF, b3 = h[3] & 0xFF;
+            if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) return true; // MKV / WebM
+            if (b0 == 'F' && b1 == 'L' && b2 == 'V') return true;               // FLV
+            if (b0 == 'O' && b1 == 'g' && b2 == 'g' && b3 == 'S') return true;   // Ogg
+            if (b0 == 0x30 && b1 == 0x26 && b2 == 0xB2 && b3 == 0x75) return true; // ASF / WMV
+            if (b0 == 0x47) return true;                                        // MPEG-TS
+            if (b0 == 0x00 && b1 == 0x00 && b2 == 0x01
+                    && (b3 == 0xBA || b3 == 0xB3)) return true;                  // MPEG-PS / MPEG-1/2
+        }
+        if (len >= 8) {
+            String box = new String(h, 4, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
+            if ("ftyp".equals(box) || "moov".equals(box) || "mdat".equals(box)
+                    || "free".equals(box) || "skip".equals(box) || "wide".equals(box)
+                    || "styp".equals(box)) return true;                          // MP4 / MOV / 3GP / fMP4
+        }
+        if (len >= 12) {
+            String riff = new String(h, 0, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
+            String avi = new String(h, 8, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
+            if ("RIFF".equals(riff) && "AVI ".equals(avi)) return true;          // AVI
+        }
+        Log.i("CastList", "unknown container header, allow: " + hexPrefix(h, len));
+        return true;
+    }
+
+    /** A05: 诊断用，把前若干字节转成十六进制串 */
+    private static String hexPrefix(byte[] h, int len) {
+        int n = Math.min(len, 8);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            int v = h[i] & 0xFF;
+            if (v < 16) sb.append('0');
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * A02 / A06: 把下载完成的临时文件发布到正式位置（原子替换）。
+     * Windows 上 renameTo 不覆盖已存在目标，因此先把旧成品挪成 .old，
+     * 新文件改名失败时**恢复旧成品**——绝不允许出现「旧片已删、新片没到位」的空档。
+     * @throws IOException 发布失败（此时旧成品保持原样可继续使用）
+     */
+    private void publishFile(File tmp, File target) throws IOException {
+        if (tmp.renameTo(target)) return;
+        File bak = new File(target.getPath() + ".old");
+        if (bak.exists() && !bak.delete()) {
+            throw new IOException("无法清理残留备份文件: " + bak.getName());
+        }
+        boolean movedAside = !target.exists() || target.renameTo(bak);
+        if (!movedAside) throw new IOException("无法移开旧成品: " + target.getName());
+        if (!tmp.renameTo(target)) {
+            if (bak.exists() && !bak.renameTo(target)) {
+                Log.e("CastList", "publishFile: 旧成品恢复失败! " + target.getName());
+            }
+            throw new IOException("发布下载文件失败: " + target.getName());
+        }
+        if (bak.exists() && !bak.delete()) {
+            Log.w("CastList", "publishFile: 旧成品清理失败 " + bak.getName());
         }
     }
 
@@ -606,10 +774,10 @@ public class WebServer implements Runnable {
         } finally {
             fos.close();
         }
-        if (!tmp.renameTo(out)) {
-            if (out.exists()) out.delete();
-            tmp.renameTo(out);
-        }
+        // A06: 旧实现「首次改名失败 → 删旧成品 → 二次改名不检查结果就 return total」，
+        // 会造成旧片已删、新片没到位却仍报「完成」。改用 publishFile：
+        // 失败时抛异常（任务标记 error），且旧成品要么完整保留、要么被完整替换。
+        publishFile(tmp, out);
         return total;
     }
 
@@ -773,8 +941,20 @@ public class WebServer implements Runnable {
                     return;
                 }
 
-                if ("GET".equals(method) || "HEAD".equals(method)) {
+                if ("GET".equals(method)) {
                     routeGet(path, query);
+                } else if ("HEAD".equals(method)) {
+                    // A07 最小修法：HEAD 必须保持只读。旧实现让 HEAD 与 GET 一起进 routeGet，
+                    // 于是预取 / 扫描器 / 链接检查器发一个 HEAD 就能改收藏、删记录、开调试。
+                    // 写接口一律 405 拒绝（GET 才是写入口，协议不变），只读路径照常响应。
+                    if (isWriteApi(path)) {
+                        Log.w("CastList", "HEAD rejected on write api: " + path);
+                        send("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"
+                                + "Content-Type: text/plain; charset=utf-8\r\n"
+                                + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else {
+                        routeGet(path, query);
+                    }
                 } else if ("OPTIONS".equals(method) || "PROPFIND".equals(method)) {
                     // v22: WebDAV —— Windows 资源管理器映射网络驱动器用
                     routeWebDav(method, path);
@@ -851,6 +1031,34 @@ public class WebServer implements Runnable {
                 boolean ok = f.exists() && f.isFile() && f.delete();
                 sendJson("{\"ok\":" + ok + "}");
 
+            } else if (path.equals("/api/deletepreview")) {
+                // A02 安全网：删除前预览连带范围。**只读**——不校验 uuid、不改任何状态，
+                // 供前端确认框明确列出「将被一起删掉的同名记录」，避免删一条连带删掉其他影片
+                // 而用户毫不知情。同名判定与 /api/deletefull 完全一致。
+                String id = param(query, "id");
+                JSONObject rec = store.find(id);
+                if (rec == null) {
+                    sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
+                    return;
+                }
+                String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+                JSONArray titles = new JSONArray();
+                int n = 0;
+                JSONArray all = store.all();
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject r = all.optJSONObject(i);
+                    if (r == null) continue;
+                    if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
+                        n++;
+                        try { titles.put(r.optString("title", "")); } catch (Exception ignored) {}
+                    }
+                }
+                File pf = new File(dlDir, new File(fn).getName());
+                sendJson("{\"ok\":true,\"cascadeCount\":" + n
+                        + ",\"cascadeTitles\":" + titles.toString()
+                        + ",\"file\":" + JSONObject.quote(fn)
+                        + ",\"fileExists\":" + pf.exists() + "}");
+
             } else if (path.equals("/api/deletefull")) {
                 // v31: 完整删除（级联）—— 删下载文件 + 所有指向该文件的播放历史记录。
                 // 同一视频多次投屏会产生多条记录，但下载文件名相同（safeFilename(title)+".mp4"）。
@@ -876,24 +1084,29 @@ public class WebServer implements Runnable {
                 File f = new File(dlDir, new File(fn).getName()); // getName 防路径穿越
 
                 // 遍历全部记录，收集所有指向同一文件的 id（标题经 safeFilename 后同名即视为同一文件）
+                // A02 安全网：同名不同片会命中同一文件名，这里把连带范围（id + 标题）回传前端，
+                // 由确认框明确列出，避免「删一条却连带删掉其他影片」而用户毫不知情。
                 List<String> ids = new ArrayList<String>();
+                JSONArray cascadeTitles = new JSONArray();
                 JSONArray all = store.all();
                 for (int i = 0; i < all.length(); i++) {
                     JSONObject r = all.optJSONObject(i);
                     if (r == null) continue;
                     if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
                         ids.add(String.valueOf(r.optInt("id")));
+                        try { cascadeTitles.put(r.optString("title", "")); } catch (Exception ignored) {}
                     }
                 }
-                // build 49 (R3): 先落盘记录、确认 revision 自增后才删文件。
-                // 记录落盘失败时文件保留（避免重启后「记录复活但文件已没」）。
-                long revBefore = store.revision();
+                // A04: deleteIds 落盘失败时已整体回滚并返回 0，不再用「全局 revision 差值」
+                // 判定（并发时别的写操作也会让 revision 增长，会把失败误判成成功）。
                 int deleted = store.deleteIds(ids);
-                boolean recordCommitted = deleted > 0 && store.revision() > revBefore;
+                boolean recordCommitted = deleted > 0;
                 boolean fileDeleted = false;
                 if (recordCommitted) {
                     for (String rid : ids) jobs.remove(rid); // 清内存态任务
                     fileDeleted = !f.exists() || (f.isFile() && f.delete());
+                    // A02 安全网：顺手清掉本文件名遗留的下载临时文件，避免孤儿占空间
+                    cleanupPartFiles(fn);
                 }
                 // 部分成功明确告知，前端据此提示（msg 是硬编码常量，JSON 安全）
                 String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
@@ -901,6 +1114,8 @@ public class WebServer implements Runnable {
                 sendJson("{\"ok\":" + (recordCommitted && fileDeleted)
                         + ",\"fileDeleted\":" + fileDeleted
                         + ",\"deletedCount\":" + deleted
+                        + ",\"cascadeCount\":" + ids.size()
+                        + ",\"cascadeTitles\":" + cascadeTitles.toString()
                         + ",\"recordDeleted\":" + recordCommitted
                         + ",\"msg\":" + JSONObject.quote(msg) + "}");
 
