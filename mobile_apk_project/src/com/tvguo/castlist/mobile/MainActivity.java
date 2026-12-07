@@ -882,12 +882,15 @@ public class MainActivity extends Activity {
 
         // A08: 只**记录**同名旧条目的 id，绝不打开它写（打开即 "w" 截断，
         // 旧实现一旦下载失败，旧副本就被截成空文件 / 半截文件）。
+        // HHZ.3 F1: RELATIVE_PATH 必须**精确匹配**本 App 写入的 "Movies/"，
+        // 旧实现用 LIKE 'Movies%'，会把 Movies/子目录 里的同名副本也收进来，
+        // 随后被一并删除 —— 清理范围超出实际替换目标。
         List<Long> oldIds = new ArrayList<Long>();
         Cursor cur = cr.query(collection,
                 new String[]{MediaStore.MediaColumns._ID},
                 MediaStore.MediaColumns.DISPLAY_NAME + "=? AND "
-                        + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
-                new String[]{fn, Environment.DIRECTORY_MOVIES + "%"}, null);
+                        + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                new String[]{fn, Environment.DIRECTORY_MOVIES + "/"}, null);
         if (cur != null) {
             while (cur.moveToNext()) oldIds.add(cur.getLong(0));
             cur.close();
@@ -918,13 +921,25 @@ public class MainActivity extends Activity {
             if (os != null) try { os.close(); } catch (Exception ignored) { }
         }
 
+        // HHZ.3 F1: 空结果绝不发布（会把有效旧片换成 0 字节文件）
+        if (written <= 0) {
+            try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+            throw new IOException("下载结果为空，已保留原文件");
+        }
+
         // A08: 校验通过才发布——先改名并解除 pending，再删旧条目。
         // 顺序保证任何一步失败旧片都完好（最多留一个 .new 残条目，可手动清理）。
+        // HHZ.3 F1: 必须核对 update 影响的行数。旧实现不看返回值，
+        // 若 update 返回 0（新条目没改成功、仍是 .new）就继续删旧条目，
+        // 结果是旧片被删、新片没发布 —— 两头空。
         try {
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.DISPLAY_NAME, fn);
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            cr.update(uri, done, null, null);
+            int rows = cr.update(uri, done, null, null);
+            if (rows <= 0) {
+                throw new IOException("发布新文件失败（update 影响 " + rows + " 行）");
+            }
         } catch (Exception e) {
             try { cr.delete(uri, null, null); } catch (Exception ignored) { }
             throw new IOException("发布新文件失败，旧文件已保留：" + e.getMessage());
@@ -951,8 +966,9 @@ public class MainActivity extends Activity {
         if (overwrite) toast("检测到同名文件，校验通过后覆盖：" + fn);
 
         // A08: 先写临时文件，校验通过再原子替换；失败时旧片保持原样
-        File part = new File(dir, fn + ".part");
-        if (part.exists() && !part.delete()) throw new IOException("无法清理残留临时文件");
+        // HHZ.3 F1: 临时文件名必须**每任务唯一**。旧实现固定用 fn + ".part"，
+        // 两个同名任务并发时共用同一暂存路径，会互相覆盖 / 提前发布 / 误清理。
+        File part = new File(dir, fn + ".part." + System.currentTimeMillis());
         final long written;
         FileOutputStream fos = new FileOutputStream(part);
         try {
@@ -964,6 +980,11 @@ public class MainActivity extends Activity {
             throw e; // 旧片保持原样
         } finally {
             try { fos.close(); } catch (Exception ignored) { }
+        }
+        // HHZ.3 F1: 空结果绝不发布（会把有效旧片换成 0 字节文件）
+        if (written <= 0 || !part.exists() || part.length() <= 0) {
+            try { if (part.exists()) part.delete(); } catch (Exception ignored) { }
+            throw new IOException("下载结果为空，已保留原文件");
         }
         publishLocal(part, out);
         MediaScannerConnection.scanFile(this,

@@ -279,6 +279,7 @@ public class WebServer implements Runnable {
                         // v12: HLS 分片流 → 单独走 m3u8 合并逻辑（传 id 做临时文件名，防同标题并发冲突）
                         if (url.toLowerCase(Locale.US).contains("m3u8")) {
                             long size = downloadHls(url, out, id);
+                            requireNonEmpty(out, size);
                             publishFile(out, finalOut);
                             JSONObject done = new JSONObject();
                             done.put("status", "done");
@@ -291,6 +292,7 @@ public class WebServer implements Runnable {
                         }
 
                         long total = downloadProgressive(url, out, j);
+                        requireNonEmpty(out, total);
                         publishFile(out, finalOut);
 
                         JSONObject done = new JSONObject();
@@ -330,7 +332,7 @@ public class WebServer implements Runnable {
      * @return 最终文件总字节数
      */
     private long downloadProgressive(String url, File out, JSONObject job) throws IOException {
-        long remoteLen = probeContentLength(url);
+        long remoteLen = probeContentLength(url, job);
         // v18: 把远端总长度写进 job，设备状态页据此算进度条
         if (job != null && remoteLen > 0) {
             try { job.put("total", remoteLen); } catch (Exception ignored) {}
@@ -435,8 +437,12 @@ public class WebServer implements Runnable {
         return total;
     }
 
-    /** 读取远端 Content-Length；HEAD 失败或未知返回 -1（不阻断下载） */
-    private long probeContentLength(String url) {
+    /**
+     * 读取远端 Content-Length；HEAD 失败或未知返回 -1（不阻断下载）。
+     * HHZ.3 M3: 同时把强校验标识（ETag 优先，其次 Last-Modified）写进 job，
+     * 供续传时发 If-Range 并核对实体是否变化。
+     */
+    private long probeContentLength(String url, JSONObject job) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
@@ -446,6 +452,13 @@ public class WebServer implements Runnable {
             c.setRequestProperty("User-Agent", "Mozilla/5.0");
             int code = c.getResponseCode();
             if (code >= 200 && code < 400) {
+                String validator = c.getHeaderField("ETag");
+                if (validator == null || validator.isEmpty()) {
+                    validator = c.getHeaderField("Last-Modified");
+                }
+                if (job != null && validator != null && !validator.isEmpty()) {
+                    try { job.put("validator", validator); } catch (Exception ignored) {}
+                }
                 String len = c.getHeaderField("Content-Length");
                 if (len != null) return Long.parseLong(len);
             }
@@ -454,6 +467,10 @@ public class WebServer implements Runnable {
             if (c != null) c.disconnect();
         }
         return -1;
+    }
+
+    private long probeContentLength(String url) {
+        return probeContentLength(url, null);
     }
 
     /**
@@ -476,10 +493,22 @@ public class WebServer implements Runnable {
             conn.setReadTimeout(30000);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
             if (exist > 0) conn.setRequestProperty("Range", "bytes=" + exist + "-");
+            // HHZ.3 M3: 续传必须绑定实体。带上首轮探测到的强校验标识，
+            // 资源已变化时服务端应返回 200（整份）而不是 206（从旧偏移继续）。
+            String savedValidator = (j == null) ? null : j.optString("validator", "");
+            if (exist > 0 && savedValidator != null && !savedValidator.isEmpty()) {
+                conn.setRequestProperty("If-Range", savedValidator);
+            }
 
             int code = conn.getResponseCode();
             if (code == 416) return -1; // 交给调用方删残片重下
             if (code >= 400) throw new IOException("HTTP " + code);
+            // HHZ.3 M2: 204/205 是「无正文」响应。旧实现放行，会把 0 字节当成
+            // 完整视频发布，直接把已有的有效成品替换成空文件（实测 empty:
+            // job=done / served_bytes=0）。这里一律拒绝。
+            if (code == 204 || code == 205) {
+                throw new IOException("HTTP " + code + " 无响应正文，拒绝发布");
+            }
 
             // A03: 请求了续传就必须真的拿到 206，且 Content-Range 起点与本地长度吻合。
             // 服务器忽略 Range 直接返回 200 时**绝不追加**——旧实现会把「旧片 + 完整新片」
@@ -495,6 +524,24 @@ public class WebServer implements Runnable {
                     long start = parseContentRangeStart(cr);
                     if (start != exist) {
                         throw new IOException("Content-Range 起点不符（期望 " + exist + "）: " + cr);
+                    }
+                    // HHZ.3 M3: 起点正确**不代表**是同一个实体。服务端若不理会 If-Range
+                    // 仍返回 206，但 ETag 已经变了，说明资源被替换——此时拼接出来的
+                    // 是「旧片前半 + 新片后半」的等长假文件（实测 mixed=true，任务还报完成）。
+                    // 放弃断点，从头整份重下（exist=0 不带 Range，不会再次进入本分支）。
+                    String curEtag = conn.getHeaderField("ETag");
+                    if (savedValidator != null && !savedValidator.isEmpty()
+                            && curEtag != null && !curEtag.isEmpty()
+                            && !curEtag.equals(savedValidator)) {
+                        Log.w("CastList", "entity changed during resume (ETag " + savedValidator
+                                + " -> " + curEtag + "), restart whole file: " + out.getName());
+                        if (j != null) {
+                            // 后续续传要绑定**新**实体，否则会拿旧标识再判一次变化
+                            try { j.put("validator", curEtag); } catch (Exception ignored) {}
+                        }
+                        conn.disconnect();
+                        conn = null;
+                        return doHttpDownload(url, out, 0, j);
                     }
                 }
             }
@@ -548,14 +595,17 @@ public class WebServer implements Runnable {
                         if (k <= 0) break;
                         hn += k;
                     }
-                    if (hn > 0) {
-                        if (!looksLikeMedia(head, hn)) {
-                            throw new IOException("响应内容不是媒体容器（前 " + hn + " 字节 "
-                                    + hexPrefix(head, hn) + "）");
-                        }
-                        fos.write(head, 0, hn);
-                        total += hn;
+                    // HHZ.3 M2: 头部一个字节都读不到 = 空响应。旧实现 `if (hn > 0)`
+                    // 直接跳过判断，最终把 0 字节文件发布成正式成品。
+                    if (hn == 0) {
+                        throw new IOException("响应正文为空，拒绝发布");
                     }
+                    if (!looksLikeMedia(head, hn)) {
+                        throw new IOException("响应内容不是媒体容器（前 " + hn + " 字节 "
+                                + hexPrefix(head, hn) + "）");
+                    }
+                    fos.write(head, 0, hn);
+                    total += hn;
                 }
 
                 while ((n = is.read(buf)) > 0) {
@@ -600,8 +650,59 @@ public class WebServer implements Runnable {
     }
 
     /**
-     * A02 安全网：清理某个正式文件名遗留的下载临时文件（<fname>.part.*）。
+     * HHZ.3 D2: 收集「标题经 safeFilename 后指向同一文件」的全部记录 id。
+     * 预览（/api/deletepreview）与提交（/api/deletefull）必须走**同一个**实现，
+     * 否则两边算出的范围不一致，确认框就成了摆设。
+     * @param titlesOut 可为 null；非 null 时顺带填入每条记录的原始标题
+     */
+    private List<String> collectCascadeIds(String fn, JSONArray titlesOut) {
+        List<String> ids = new ArrayList<String>();
+        JSONArray all = store.all();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject r = all.optJSONObject(i);
+            if (r == null) continue;
+            if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
+                ids.add(String.valueOf(r.optInt("id")));
+                if (titlesOut != null) {
+                    try { titlesOut.put(r.optString("title", "")); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return ids;
+    }
+
+    /** HHZ.3 D2: 目标 id 集合的稳定签名（排序后拼接），用于预览与提交的绑定校验 */
+    private static String cascadeSig(List<String> ids) {
+        List<String> sorted = new ArrayList<String>(ids);
+        Collections.sort(sorted);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < sorted.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(sorted.get(i));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * HHZ.3 M2: 发布前的最后一道闸门——空结果一律不发布。
+     * 旧实现只要下载流程没抛异常就 publishFile()，于是一次 204 / 空响应 / 长度未知
+     * 的短读就能把已有的有效成品替换成 0 字节文件，任务还显示「完成」。
+     * 抛异常 → 任务转 error，正式文件保持原样。
+     */
+    private void requireNonEmpty(File f, long reported) throws IOException {
+        if (reported <= 0 || !f.exists() || f.length() <= 0) {
+            throw new IOException("下载结果为空（" + reported + " 字节），拒绝发布");
+        }
+    }
+
+    /**
+     * A02 安全网：清理某个正式文件名遗留的下载临时文件（<fname>.part.<id>）。
      * 下载改用带记录 id 的临时文件后，删除记录时应一并回收，避免孤儿占空间。
+     *
+     * HHZ.3 D3: 旧实现用 startsWith(fname + ".part.") 前缀匹配，会把
+     * 「AuditSame.mp4.part.extra.mp4」这类**合法的正式影片**当成临时文件删掉
+     * （实测 side_http=404）。这里改为精确匹配「<fname>.part.<纯数字 id>」，
+     * 只有本服务自己生成的临时文件名才会被回收。
      */
     private void cleanupPartFiles(String fname) {
         try {
@@ -609,8 +710,23 @@ public class WebServer implements Runnable {
             if (fs == null) return;
             String prefix = fname + ".part.";
             for (File p : fs) {
-                if (!p.isFile() || !p.getName().startsWith(prefix)) continue;
-                if (p.delete()) Log.i("CastList", "cleaned part file: " + p.getName());
+                if (!p.isFile()) continue;
+                String n = p.getName();
+                if (!n.startsWith(prefix)) continue;
+                // 后缀必须是纯数字 id（记录 id 或任务 id 都是数字），否则一律保留
+                String suffix = n.substring(prefix.length());
+                // A03 的整份重下临时文件是 <fname>.part.<id>.restart，一并回收
+                if (suffix.endsWith(".restart")) {
+                    suffix = suffix.substring(0, suffix.length() - ".restart".length());
+                }
+                if (suffix.isEmpty() || suffix.length() > 20) continue;
+                boolean allDigits = true;
+                for (int i = 0; i < suffix.length(); i++) {
+                    char c = suffix.charAt(i);
+                    if (c < '0' || c > '9') { allDigits = false; break; }
+                }
+                if (!allDigits) continue;
+                if (p.delete()) Log.i("CastList", "cleaned part file: " + n);
             }
         } catch (Exception e) {
             Log.w("CastList", "cleanupPartFiles: " + e.getMessage());
@@ -1035,6 +1151,8 @@ public class WebServer implements Runnable {
                 // A02 安全网：删除前预览连带范围。**只读**——不校验 uuid、不改任何状态，
                 // 供前端确认框明确列出「将被一起删掉的同名记录」，避免删一条连带删掉其他影片
                 // 而用户毫不知情。同名判定与 /api/deletefull 完全一致。
+                // HHZ.3 D2: 额外回传目标 id 集合的签名 sig，提交时必须原样带回，
+                // 服务端重新计算后不一致就整次拒绝——杜绝「确认框显示 1 条、实际删 2 条」。
                 String id = param(query, "id");
                 JSONObject rec = store.find(id);
                 if (rec == null) {
@@ -1043,19 +1161,11 @@ public class WebServer implements Runnable {
                 }
                 String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
                 JSONArray titles = new JSONArray();
-                int n = 0;
-                JSONArray all = store.all();
-                for (int i = 0; i < all.length(); i++) {
-                    JSONObject r = all.optJSONObject(i);
-                    if (r == null) continue;
-                    if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
-                        n++;
-                        try { titles.put(r.optString("title", "")); } catch (Exception ignored) {}
-                    }
-                }
+                List<String> ids = collectCascadeIds(fn, titles);
                 File pf = new File(dlDir, new File(fn).getName());
-                sendJson("{\"ok\":true,\"cascadeCount\":" + n
+                sendJson("{\"ok\":true,\"cascadeCount\":" + ids.size()
                         + ",\"cascadeTitles\":" + titles.toString()
+                        + ",\"sig\":" + JSONObject.quote(cascadeSig(ids))
                         + ",\"file\":" + JSONObject.quote(fn)
                         + ",\"fileExists\":" + pf.exists() + "}");
 
@@ -1086,16 +1196,20 @@ public class WebServer implements Runnable {
                 // 遍历全部记录，收集所有指向同一文件的 id（标题经 safeFilename 后同名即视为同一文件）
                 // A02 安全网：同名不同片会命中同一文件名，这里把连带范围（id + 标题）回传前端，
                 // 由确认框明确列出，避免「删一条却连带删掉其他影片」而用户毫不知情。
-                List<String> ids = new ArrayList<String>();
                 JSONArray cascadeTitles = new JSONArray();
-                JSONArray all = store.all();
-                for (int i = 0; i < all.length(); i++) {
-                    JSONObject r = all.optJSONObject(i);
-                    if (r == null) continue;
-                    if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
-                        ids.add(String.valueOf(r.optInt("id")));
-                        try { cascadeTitles.put(r.optString("title", "")); } catch (Exception ignored) {}
-                    }
+                List<String> ids = collectCascadeIds(fn, cascadeTitles);
+
+                // HHZ.3 D2: 预览与提交必须绑定。确认框里看到的目标集合，
+                // 到真正提交时可能已经变了（确认期间又投了同名新片）。
+                // 旧实现只校验入口记录的 uuid，无法约束服务端重新扫描出来的整组记录，
+                // 实测「预览 1 条 → 提交删 2 条」。
+                // 带 sig 时重新计算当前集合签名，不一致就整次拒绝、要求重新确认。
+                // 不带 sig（手机端旧调用）保持原行为，向后兼容。
+                String expectSig = param(query, "sig");
+                if (!expectSig.isEmpty() && !expectSig.equals(cascadeSig(ids))) {
+                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                            + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
+                    return;
                 }
                 // A04: deleteIds 落盘失败时已整体回滚并返回 0，不再用「全局 revision 差值」
                 // 判定（并发时别的写操作也会让 revision 增长，会把失败误判成成功）。
@@ -1160,7 +1274,12 @@ public class WebServer implements Runnable {
 
             } else if (path.equals("/api/deletebatch")) {
                 // v18: 批量删除。names=urlEncode(name1)|urlEncode(name2)|...；返回成功/失败计数
-                String names = param(query, "names");
+                // HHZ.3 D1: 必须取**原始未解码**参数再逐项解码一次。
+                // 旧实现用 param()（内部已 urlDecode 一次）后再逐项 urlDecode，等于解码两次：
+                // 前端 encodeURIComponent("A+B.mp4") = "A%2BB.mp4" → 第一次解码得 "A+B.mp4"
+                // → 第二次解码把 "+" 变空格 → 实际删掉的是 "A B.mp4"（未选中的文件）。
+                // 同理文件名里的 "%xx" 字面量会被二次解释。
+                String names = rawParam(query, "names");
                 int ok = 0, fail = 0;
                 if (!names.isEmpty()) {
                     for (String enc : names.split("\\|")) {
@@ -1582,6 +1701,16 @@ public class WebServer implements Runnable {
                     start = Long.parseLong(seg[0]);
                     if (seg.length > 1 && !seg[1].isEmpty()) end = Long.parseLong(seg[1]);
                     if (end >= size) end = size - 1;
+                    // HHZ.3: 必须先校验区间再写响应头。
+                    // 旧实现不校验，bytes=70000-（文件 65536）会算出
+                    // length = 65535 - 70000 + 1 = -4464，发出 "Content-Length: -4464"
+                    // 的 206 响应（实测 ranges.json）。不可满足时应返回 416 + 完整长度。
+                    if (start < 0 || start >= size || end < start) {
+                        send("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                + "Content-Range: bytes */" + size + "\r\n"
+                                + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
                     code = 206;
                 } catch (Exception e) { start = 0; end = size - 1; code = 200; }
             }
@@ -2413,10 +2542,16 @@ public class WebServer implements Runnable {
     }
 
     private static String param(String query, String key) {
+        String raw = rawParam(query, key);
+        return raw.isEmpty() ? "" : urlDecode(raw);
+    }
+
+    /** HHZ.3 D1: 取**未解码**的原始参数值，供「值内含分隔符、需逐项解码」的接口使用。 */
+    private static String rawParam(String query, String key) {
         if (query == null) return "";
         for (String pair : query.split("&")) {
             String[] kv = pair.split("=", 2);
-            if (kv.length == 2 && kv[0].equals(key)) return urlDecode(kv[1]);
+            if (kv.length == 2 && kv[0].equals(key)) return kv[1];
         }
         return "";
     }

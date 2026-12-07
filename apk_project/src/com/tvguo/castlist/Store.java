@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.util.Log;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.*;
@@ -39,6 +40,13 @@ public class Store {
     /** A04: 最近一次落盘是否成功（false 时调用方必须回滚内存快照） */
     public boolean lastSaveOk() { return lastSaveOk; }
 
+    /** HHZ.3 S1: 最近一次 add() 是否因**写盘失败**而回滚。
+     *  add() 返回 false 有两种含义：① URL 已存在（正常，无需重试）；② 落盘失败已回滚（必须重试）。
+     *  调用方（Poller）必须据此区分，否则会把「写盘失败」当成「已处理」，
+     *  提前更新去重状态导致这条投屏永远不再入库（实测移除障碍后轮询六次仍零记录）。 */
+    private volatile boolean lastAddFailed = false;
+    public boolean lastAddFailed() { return lastAddFailed; }
+
     // v16: 设置项持久化（SharedPreferences，应用私有，重启/重装覆盖安装都保留）
     private static final String PREFS_NAME = "castlist_settings";
     private static final String KEY_RESUME_ON_BOOT = "resume_on_boot";
@@ -69,6 +77,33 @@ public class Store {
         Log.i("CastList", "setting resume_on_boot = " + on);
     }
 
+    /**
+     * HHZ.3 S3: 找出顶层 JSON 数组的结束下标（+1），字符串字面量内的括号不计数。
+     * 用于检测「首个数组之后还有多余内容」——org.json 会静默忽略尾随数据。
+     * @return 顶层数组结束后的下标；结构不完整返回 -1
+     */
+    private static int topLevelArrayEnd(String s) {
+        int depth = 0;
+        boolean inStr = false, esc = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '[' || c == '{') depth++;
+            else if (c == ']' || c == '}') {
+                depth--;
+                if (depth == 0) return i + 1;
+                if (depth < 0) return -1;
+            }
+        }
+        return -1;
+    }
+
     /** 从磁盘加载已有记录 */
     private synchronized void load() {
         if (!file.exists()) return;
@@ -79,11 +114,23 @@ public class Store {
             String line;
             while ((line = r.readLine()) != null) sb.append(line);
             if (sb.length() == 0) return;
-            JSONArray arr = new JSONArray(sb.toString());
+            String text = sb.toString();
+            // HHZ.3 S3: 必须确认整个文件**只有一个**顶层数组。
+            // 旧实现直接 new JSONArray(text)，org.json 会解析首个数组后忽略尾随内容：
+            // 实测「[] [...]」被当成空数组且不报错，下次 add 成功就把后半段覆盖丢失。
+            int endIdx = topLevelArrayEnd(text);
+            if (endIdx < 0 || !text.substring(endIdx).trim().isEmpty()) {
+                throw new JSONException("索引文件含多余内容（尾随数据），拒绝加载");
+            }
+            JSONArray arr = new JSONArray(text);
             // build 50 (R3): 先全部解析到临时容器，成功后再一次性提交到内存。
             // 坏文件（半截 JSON / 结构异常）时不污染已有状态，也绝不覆盖原件。
             List<JSONObject> loaded = new ArrayList<JSONObject>();
             Set<String> urls = new HashSet<String>();
+            // HHZ.3 S3: id / uuid 必须唯一。旧实现只取 maxId，
+            // 同 id 的两条记录会被一次 deleteIds 一起删掉（实测：删 id=4 移除两条不同记录）。
+            Set<Integer> ids = new HashSet<Integer>();
+            Set<String> uuids = new HashSet<String>();
             int maxId = 0;
             boolean uuidMigrated = false;
             for (int i = 0; i < arr.length(); i++) {
@@ -94,10 +141,17 @@ public class Store {
                 if (uuid.isEmpty()) {
                     try { o.put("uuid", UUID.randomUUID().toString()); uuidMigrated = true; }
                     catch (Exception ignored) {}
+                    uuid = o.optString("uuid", "");
+                }
+                if (!uuid.isEmpty() && !uuids.add(uuid)) {
+                    throw new JSONException("索引文件 uuid 重复: " + uuid);
                 }
                 loaded.add(o);
                 urls.add(o.optString("video_url", ""));
                 int id = o.optInt("id", 0);
+                if (id <= 0 || !ids.add(id)) {
+                    throw new JSONException("索引文件 id 非法或重复: " + id);
+                }
                 if (id >= maxId) maxId = id;
             }
             records.addAll(loaded);
@@ -172,6 +226,7 @@ public class Store {
                 fillMissing(url, info);
                 touch(url, info);
             }
+            lastAddFailed = false; // HHZ.3 S1: 已存在属正常处理，不需调用方重试
             return false;
         }
         seenUrls.add(url);
@@ -180,7 +235,7 @@ public class Store {
             // build 50 (R1): 不可复用标识——删除时校验它，杜绝「旧 id 指向新片」误删。
             // UUID 与自增 id 无关，删掉最大 id 记录后即便 nextId 回退，也不会撞车。
             info.put("uuid", UUID.randomUUID().toString());
-        } catch (Exception e) { seenUrls.remove(url); return false; }
+        } catch (Exception e) { seenUrls.remove(url); lastAddFailed = true; return false; }
         nextId++;
         records.add(info);
         // A04: 落盘失败必须回滚内存，否则「返回成功」但重启后这条记录消失。
@@ -188,9 +243,11 @@ public class Store {
             records.remove(records.size() - 1);
             seenUrls.remove(url);
             nextId--;
+            lastAddFailed = true; // HHZ.3 S1: 通知调用方必须重试
             Log.e("CastList", "add rolled back: 落盘失败，记录未保存 #" + info.optInt("id"));
             return false;
         }
+        lastAddFailed = false;
         Log.i("CastList", "NEW #" + info.optInt("id") + " " + info.optString("title"));
         return true;
     }

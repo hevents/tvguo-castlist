@@ -163,21 +163,30 @@ window.delFile=function(a){
 };
 window.delFull=function(a){
   // A02 安全网：先只读预览连带删除范围，确认框里明确列出将被一起删掉的同名记录。
-  // 预览失败（网络抖动等）时退回原文案，不阻断删除操作。
+  // HHZ.3 D2: 预览返回的 sig（目标集合签名）必须原样带回提交请求；
+  // 服务端重新计算后不一致就整次拒绝，杜绝「确认框显示 1 条、实际删 2 条」。
+  // 预览失败时**不再继续**——无法确认删除范围就取消，而不是盲删。
   var base='删除此视频？\n下载文件和播放历史都会删除，不可恢复。';
+  var sig=null;
   fetch(a.href.replace('/api/deletefull?','/api/deletepreview?'))
     .then(function(r){return r.json()})
     .then(function(p){
-      if(p&&p.ok&&p.cascadeCount>1){
+      if(!p||!p.ok)throw new Error('preview failed');
+      sig=p.sig||'';
+      if(p.cascadeCount>1){
         var ts=(p.cascadeTitles||[]).slice(0,5).map(function(t){return '· '+t}).join('\n');
         var more=p.cascadeCount>5?('\n… 共 '+p.cascadeCount+' 条'):'';
         return askConfirm(base+'\n\n⚠️ 共有 '+p.cascadeCount+' 条同名记录指向同一文件，将被一起删除：\n'+ts+more);
       }
       return askConfirm(base);
     })
-    .catch(function(){return askConfirm(base);})
+    .catch(function(){
+      showToast('无法确认删除范围，已取消删除','err');
+      return null;
+    })
     .then(function(yes){if(!yes)return;
-    fetch(a.href).then(function(r){return r.json()}).then(function(j){
+    var url=a.href+(sig?'&sig='+encodeURIComponent(sig):'');
+    fetch(url).then(function(r){return r.json()}).then(function(j){
       if(j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');
         setTimeout(function(){location.reload()},2500);return;}
       a.innerHTML=j.ok?'✓ 已删除':'✗ 失败';

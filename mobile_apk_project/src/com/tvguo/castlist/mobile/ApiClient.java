@@ -74,6 +74,11 @@ public final class ApiClient {
         try {
             int code = c.getResponseCode();
             if (code >= 400) throw new IOException("HTTP " + code);
+            // HHZ.3 F1: 204/205 是「无正文」响应，绝不能当成 0 字节的成功下载，
+            // 否则调用方会把已有的有效旧片替换成空文件。
+            if (code == 204 || code == 205) {
+                throw new IOException("HTTP " + code + " 无响应正文");
+            }
             int total = c.getContentLength();
             InputStream in = c.getInputStream();
             byte[] buf = new byte[8192];
@@ -93,6 +98,10 @@ public final class ApiClient {
             // 调用方一旦据此覆盖旧片，旧副本就被截断成半截文件了。
             if (total > 0 && done != total) {
                 throw new IOException("下载不完整 " + done + "/" + total);
+            }
+            // HHZ.3 F1: 0 字节也必须报错（total 未知时旧实现会放行）
+            if (done <= 0) {
+                throw new IOException("下载内容为空");
             }
             return done;
         } finally {

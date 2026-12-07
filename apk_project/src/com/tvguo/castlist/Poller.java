@@ -84,6 +84,10 @@ public class Poller implements Runnable {
 
         // 同一个 URI 且播放进度连续前进 = 同一段播放，不重复 touch、不重复保存/推送。
         // 进度倒退或明显跳变 = 重新播放/拖动，允许再 touch 一次；拿不到进度时最多 60 秒兜底一次。
+        // HHZ.3 S1: 这里的 lastUri / lastPosSec 表示「最近一次**成功提交**」，不是「最近观察」。
+        // 旧实现在 store.add() 之前就更新，一旦 add 因写盘失败回滚（A04），
+        // 下次同 URI 同进度会被判成「同一段播放」直接 return，这条投屏永远不再入库
+        // （实测：移除写入障碍后连轮询六次仍零记录，直到进度推进到第 30 秒才入库）。
         long nowMs = System.currentTimeMillis();
         if (uri.equals(lastUri)) {
             boolean sameSession = posSec >= 0 && lastPosSec >= 0
@@ -91,9 +95,6 @@ public class Poller implements Runnable {
             boolean fallbackQuiet = posSec < 0 && nowMs - lastFallbackTouch < 60000L;
             if ((sameSession || fallbackQuiet) && !title.isEmpty() && !duration.isEmpty()) return;
         }
-        lastUri = uri;
-        lastPosSec = posSec;
-        lastFallbackTouch = nowMs;
 
         JSONObject info = new JSONObject();
         try {
@@ -110,6 +111,14 @@ public class Poller implements Runnable {
         // v4: 新片入库后立即触发自动下载（边投边下，抢直链时效）
         // store.add 返回 true 表示新 URL（去重后首次出现），此时才下载
         boolean isNew = store.add(info);
+        if (store.lastAddFailed()) {
+            // HHZ.3 S1: 写盘失败已回滚 → **不更新**去重状态，下次轮询必须重试
+            Log.w("CastList", "poll: 入库写盘失败，保留去重状态待重试: " + uri);
+            return;
+        }
+        lastUri = uri;
+        lastPosSec = posSec;
+        lastFallbackTouch = nowMs;
         if (isNew && webServer != null) {
             String newId = String.valueOf(info.optInt("id"));
             Log.i("CastList", "auto download triggered for #" + newId);

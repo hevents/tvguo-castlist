@@ -31,17 +31,30 @@ else
 fi
 
 # ---- 构建临时目录必须是纯 ASCII 路径（aapt2 --dir 无法读取含中文的目录）----
+# HHZ.3 F3: TVGUO_BUILD_DIR 只当**父目录**，实际构建目录固定为它下面的 tvguo_build，
+# 且只清理这个子目录。旧实现把 TVGUO_BUILD_DIR 直接当构建目录并整体 rmtree，
+# 误填成项目根目录就会递归删掉整个工程。
 if [ -n "$TVGUO_BUILD_DIR" ]; then
-  SRC="$TVGUO_BUILD_DIR"
+  BUILD_PARENT="$TVGUO_BUILD_DIR"
 elif command -v cygpath >/dev/null 2>&1; then
-  SRC="$(cygpath -m "${TMPDIR:-/tmp}")/tvguo_build"
+  BUILD_PARENT="$(cygpath -m "${TMPDIR:-/tmp}")"
 else
-  SRC="/tmp/tvguo_build"
+  BUILD_PARENT="/tmp"
+fi
+SRC="$BUILD_PARENT/tvguo_build"
+MARKER="$SRC/.tvguo_build_marker"
+
+# 哨兵校验：只清理本脚本自己创建过的目录，否则宁可报错也不删
+if [ -d "$SRC" ] && [ ! -f "$MARKER" ]; then
+  echo "安全检查失败：$SRC 存在但没有 $MARKER，不是本脚本创建的构建目录，拒绝清理" >&2
+  echo "请换一个 TVGUO_BUILD_DIR，或手动删除该目录后重试" >&2
+  exit 1
 fi
 
 # rm -rf 可能被安全策略拦截，用 Python shutil
 "$PY" -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$SRC"
 mkdir -p "$SRC/gen" "$SRC/classes" "$SRC/dex" "$SRC/assets" "$SRC/res"
+: > "$MARKER"
 cp -r "$PROJ/src" "$SRC/"
 cp "$PROJ/AndroidManifest.xml" "$SRC/"
 if [ -d "$PROJ/res" ]; then cp -r "$PROJ/res/." "$SRC/res/"; fi
