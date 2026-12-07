@@ -29,6 +29,10 @@ else
   JAVAC="javac"; JAVA="java"
 fi
 
+# CR-14: 签名口令改为从环境变量读取，默认值仍是 123456 —— 不设变量时行为与旧脚本完全一致，
+#         已有 keystore 不受影响，签名结果不变（覆盖安装照常可用）。
+KS_PASS="${TVGUO_KS_PASS:-123456}"
+
 # HHZ.3 F3: TVGUO_BUILD_DIR 只当**父目录**，实际构建目录固定为它下面的 tvguo_mobile_build，
 # 且只清理这个子目录（旧实现会 rmtree 整个 "$TVGUO_BUILD_DIR-mobile"）。
 if [ -n "$TVGUO_BUILD_DIR" ]; then
@@ -93,12 +97,12 @@ echo "=== [6/6] 签名 ==="
 KEY="${TVGUO_KEYSTORE:-$PROJ/mobile.jks}"
 if [ ! -f "$KEY" ]; then
   keytool -genkeypair -keystore "$KEY" \
-    -storepass 123456 -keypass 123456 -alias castmobile \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" -alias castmobile \
     -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=CastMobile, OU=DIY, O=Home, L=Home, ST=Home, C=CN" 2>/dev/null
 fi
 "$JAVA" -jar "$BT/lib/apksigner.jar" sign \
-    --ks "$KEY" --ks-pass pass:123456 --key-pass pass:123456 \
+    --ks "$KEY" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
     --out "$SRC/mobile.apk" "$SRC/aligned.apk"
 
 echo "=== 校验签名 ==="

@@ -36,10 +36,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -100,8 +103,11 @@ public class MainActivity extends Activity {
         if (sPool == null || sPool.isShutdown()) sPool = Executors.newFixedThreadPool(6);
         return sPool;
     }
-    // build 51 (R8): 在途「保存到手机」的文件名（静态，跨旋转保留）；null = 无在途保存
-    private static volatile String sSavingFile = null;
+    // build 51 (R8): 在途「保存到手机」的文件名（静态，跨旋转保留）；空 = 无在途保存
+    // CR-17: 旧实现是单个 volatile String 槽位，两个并发「下载到手机」会互相覆盖状态提示
+    // （下载本身互不影响，只是提示错乱）。改为线程安全的文件名集合。
+    private static final Set<String> sSavingFiles =
+            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     private List<JSONObject> records = new ArrayList<JSONObject>();
     private List<JSONObject> favRecords = new ArrayList<JSONObject>();
@@ -256,7 +262,7 @@ public class MainActivity extends Activity {
         setConnectedUI(false); // 初始未连接：隐藏页签与内容
         startDiscover();
         // build 51 (R8): 若旋转前有在途保存任务，新 Activity 立即把进度提示恢复出来
-        if (sSavingFile != null) updateStatus();
+        if (!sSavingFiles.isEmpty()) updateStatus();
     }
 
     @Override
@@ -444,8 +450,17 @@ public class MainActivity extends Activity {
     private void updateStatus() {
         updateStorage(); // v1.4: 状态刷新时顺带刷新剩余空间（切页签、下拉刷新都会走到）
         // build 51 (R8): 在途保存优先显示，旋转后用户仍能看到「正在保存」而不是误以为任务丢了
-        if (sSavingFile != null) {
-            status.setText("正在保存到手机：" + sSavingFile
+        // CR-17: 支持多个在途任务，列出全部文件名（最多显示 2 个，超出只报数量）
+        if (!sSavingFiles.isEmpty()) {
+            StringBuilder names = new StringBuilder();
+            int n = 0;
+            for (String f : sSavingFiles) {
+                if (n == 2) { names.append(" 等 ").append(sSavingFiles.size()).append(" 个文件"); break; }
+                if (n > 0) names.append("、");
+                names.append(f);
+                n++;
+            }
+            status.setText("正在保存到手机：" + names
                     + (landscape ? "（旋转不会中断）" : "\n（旋转屏幕不会中断）"));
             return;
         }
@@ -795,11 +810,15 @@ public class MainActivity extends Activity {
             toast("该视频还没下载到电视果，请先在网页投屏或点「下载」");
             return;
         }
+        // CR-11: 与 loadData()/fetchTheme() 一致，提交前固定 ApiClient 快照。
+        // 否则后台任务执行时 api 可能已换成新探测到的设备，界面状态却来自旧设备。
+        final ApiClient c = api;
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String s = api.get("/api/playontv?name=" + ApiClient.enc(fn));
+                    if (c == null) { toast("未连接电视果"); return; }
+                    String s = c.get("/api/playontv?name=" + ApiClient.enc(fn));
                     JSONObject j = new JSONObject(s);
                     toast(j.optBoolean("ok") ? "已在电视果播放" : "播放失败：" + j.optString("msg"));
                 } catch (Exception e) {
@@ -812,11 +831,13 @@ public class MainActivity extends Activity {
     /** 收藏 / 取消收藏；收藏页取消后会立即从收藏列表移除 */
     private void toggleFav(final JSONObject rec) {
         final boolean on = !rec.optBoolean("favorite", false);
+        final ApiClient c = api; // CR-11: 快照
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    String s = api.get("/api/favorite?id=" + rec.optInt("id")
+                    if (c == null) { toast("未连接电视果"); return; }
+                    String s = c.get("/api/favorite?id=" + rec.optInt("id")
                             + "&on=" + (on ? 1 : 0));
                     JSONObject j = new JSONObject(s);
                     if (j.optBoolean("ok")) {
@@ -867,7 +888,7 @@ public class MainActivity extends Activity {
         }
         toast("开始下载到手机：" + fn);
         // build 51 (R8): 记录跨旋转的在途保存状态；完成/失败后清除并刷新状态栏
-        sSavingFile = fn;
+        sSavingFiles.add(fn); // CR-17: 多槽位
         updateStatus();
         pool().execute(new Runnable() {
             @Override
@@ -878,7 +899,7 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     toast("下载失败：" + e.getMessage());
                 } finally {
-                    sSavingFile = null;
+                    sSavingFiles.remove(fn); // CR-17: 只清自己这一条，不影响其它在途任务
                     runOnUiThread(new Runnable() {
                         @Override public void run() { updateStatus(); }
                     });
@@ -1045,6 +1066,9 @@ public class MainActivity extends Activity {
             if (fn.equals(recFileName(r))) cnt++;
         }
         final int count = cnt;
+        // CR-11: 快照。deleteFull 最危险——id/uuid 来自旧设备，若请求打到新探测到的设备，
+        // 语义就是错的（可能 409，也可能 uuid 恰好匹配的误删）。
+        final ApiClient c = api;
         new AlertDialog.Builder(this)
                 .setTitle("删除 " + title)
                 .setMessage("将删除电视果上的下载文件，以及全部 " + count
@@ -1056,8 +1080,9 @@ public class MainActivity extends Activity {
                             @Override
                             public void run() {
                                 try {
+                                    if (c == null) { toast("未连接电视果"); return; }
                                     // build 50 (R1): 带 uuid，服务端校验防止旧缓存 id 误删新片
-                                    String s = api.get("/api/deletefull?id=" + rec.optInt("id")
+                                    String s = c.get("/api/deletefull?id=" + rec.optInt("id")
                                             + "&uuid=" + ApiClient.enc(rec.optString("uuid", "")));
                                     JSONObject j = new JSONObject(s);
                                     if (j.optInt("code") == 409) { // 列表已变更，先刷新再让用户重试

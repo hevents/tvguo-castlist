@@ -2,7 +2,8 @@
 
 > 装在**电视果6**（Android TV 盒子）本机上的无界面 APK：抓取本机 DLNA 投屏视频直链，自动下载保存到电视果本地，并提供局域网 Web 面板查看 / 播放 / 管理。
 > 纯 Java + 原生 `ServerSocket` HTTP 服务，无 Gradle、无第三方依赖、无需 root。
-> 当前对外版本 **1.1**（`versionCode=2` / `versionName=1.1`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前 `build 70`），不是产品版本。界面预览见 [screenshots/](screenshots/)。
+> 当前源码版本 **1.2**（`versionCode=3` / `versionName=1.2`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前 `build 71`），不是产品版本。界面预览见 [screenshots/](screenshots/)。
+> **注意**：线上 Release 仍是 **v1.1**（下载包未换），1.2 只在 `main` 分支与本地设备上，Release v1.2 尚未创建。
 
 ---
 
@@ -14,7 +15,7 @@
 
 ## 发布物
 
-> **当前状态（2026-12-07）**：**1.1 已发布** —— [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1) 只提供 `tvguo-castlist-tv-v1.1.zip`（TV APK + 3 个 BAT / PS1 脚本，扁平无子目录，不含 README 与截图）与 GitHub 自动生成的源码归档；源码已推送到 `main`（tag `v1.1`）。下表为发布物清单。
+> **当前状态（2026-12-08）**：**线上仍是 [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1)**（只提供 `tvguo-castlist-tv-v1.1.zip` 与 GitHub 自动生成的源码归档）。`main` 已推进到 **1.2 / build 71**（第三份独立 Code Review 的 13 项修复，见 [CHANGELOG](CHANGELOG.md#120--2026-12-08)），**Release v1.2 尚未创建**——想用 1.2 请按「从源码编译」自行构建。下表为现有发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
@@ -22,7 +23,7 @@
 | `tvguo-castlist-tv-v1.1.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
 | `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.1` 自动生成，无需手动上传 |
 | `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
-| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一为 1.1 |
+| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 1.1，`main` 为 1.2） |
 
 两者包名与签名均不同（`com.tvguo.castlist` / `com.tvguo.castlist.mobile`），互不冲突。手机端只是查看与控制，**数据全部来自电视果 TV 版**，手机端不保存播放历史，卸载重装无影响。TV 版只是局域网文件服务器，Android 不能跨设备装 App——是手机把 APK 下载下来由手机自己的安装器安装。
 
@@ -93,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File scripts\open_panel.ps1 -Ip 192.168.x.x
 
 面板主页页尾二维码 / 下载链接 → `tvguo-castlist-mobile.apk`。微信 / 支付宝内置浏览器会拦截 APK，请用系统浏览器或「在浏览器中打开」。
 
-> v35 起网页不再提供「上传覆盖包」入口（后端 `/api/uploadmobile`、`/api/resetmobile` 仍保留）。**升级手机版只有一条路**：改手机版源码 → 跑 `mobile_apk_project/build.sh` → 再跑 `apk_project/build.sh`（TV 版会自动把新包同步进 `assets/mobile.apk`）→ 覆盖安装 TV 版 → 重新扫码。**手机包不会自动升级，1.1 的手机端需重新扫码安装**。
+> v35 起网页不再提供「上传覆盖包」入口（后端 `/api/uploadmobile`、`/api/resetmobile` 仍保留）。**升级手机版只有一条路**：改手机版源码 → 跑 `mobile_apk_project/build.sh` → 再跑 `apk_project/build.sh`（TV 版会自动把新包同步进 `assets/mobile.apk`）→ 覆盖安装 TV 版 → 重新扫码。**手机包不会自动升级，1.2 的手机端需重新扫码安装**。
 
 ## 面板使用提示
 
@@ -203,7 +204,7 @@ bash mobile_apk_project/build.sh     # -> tvguo-castlist-mobile.apk
 bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 
-若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（1.1 内置包），二维码开箱可用。
+若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（1.2 内置包），二维码开箱可用。
 
 **两个已知坑**：
 - `aapt2` 是两阶段工具，`link` **没有 `-S` 选项**（那是旧 aapt1 的）。必须先 `aapt2 compile --dir res -o res.zip`，再把 `res.zip` 作为**位置参数**传给 `link`。
@@ -229,7 +230,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 .
 ├── apk_project/                       # TV 版工程
-│   ├── AndroidManifest.xml            # versionCode=2 / versionName=1.1
+│   ├── AndroidManifest.xml            # versionCode=3 / versionName=1.2
 │   ├── build.sh
 │   ├── assets/
 │   │   ├── ui/                        # 面板 HTML 模板 + 公共 CSS/JS（UI-4 起）
@@ -239,7 +240,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 │   │   └── ic_launcher.png            # launcher 图标
 │   └── src/com/tvguo/castlist/        # Java 源码
 ├── mobile_apk_project/                # 手机版工程（随仓库开源，不单独发版）
-│   ├── AndroidManifest.xml            # versionCode=2 / versionName=1.1
+│   ├── AndroidManifest.xml            # versionCode=3 / versionName=1.2
 │   ├── build.sh
 │   ├── res/mipmap-xxxhdpi/ic_launcher.png
 │   └── src/com/tvguo/castlist/mobile/

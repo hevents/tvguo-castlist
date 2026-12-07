@@ -3,6 +3,52 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.2.0 — 2026-12-08
+
+对应内部构建 `build 71`（网页徽标 `build 71`）。以下为自 1.1.0 起的增量。
+
+> **发布状态**：源码已推送 `main`；**尚未创建 Release v1.2**（线上仍是 [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1)）。TV 版已覆盖安装到设备并通过回归，手机版需重新扫码安装。
+>
+> **来源**：第三份独立 Code Review（`电视果-CodeReview-独立审阅-20261208.md`，20 项）。逐条核实后**接受 13 项、部分接受 3 项、拒绝 4 项**，本节只记录实际落地的改动。
+
+### 修复（按审查编号）
+
+**服务生命周期 / 线程**
+- **CR-03 服务销毁未停轮询线程**：`MainService.onDestroy()` 只停 HTTP 服务，从不 `interrupt()` 轮询线程，而 `Poller.run()` 的退出条件只有中断标志。服务被 `stopService` 或 `START_STICKY` 重建后，旧 Poller 仍每 10 秒发 SOAP、持有旧 `WebServer` 引用无法回收，并与新实例共享同一个 `Store` 单例竞争写入；每重建一次累积一个常驻线程。改为销毁时中断 poll / resume 两个线程（resume 线程改为保存引用），`Poller.soap()` 入口先查中断标志。实测连续重启 3 次线程数恒为 4（主线程 + http + poll + resume）
+- **CR-07 任务可永久卡在「下载中」**：`startDownload()` 先 `jobs.put(id, j)` 再 `pool.execute(...)`，而 `execute` 在 `try` 之外——线程池已 shutdown（服务停止或与重建竞态）时抛 `RejectedExecutionException` 无人捕获，job 永远停在 `downloading`，前端一直转圈且防重入检查会一直拒绝重试。改为捕获后写入 `error` 态
+- **CR-06 job 对象跨线程读写无同步**：`ConcurrentHashMap` 只保证 map 结构安全，值里的 `JSONObject` 内部是普通 `LinkedHashMap`；下载线程每秒写 `size`/`speed`/`progress`/`retry`，HTTP / SSE 线程同时遍历读取。新增 `jobPut()` / `jobSnapshot()` / `jobStatus()` / `jobRetrying()`，写侧全部加锁，读侧一律取快照（SSE 指纹走不分配对象的同步读）
+
+**HTTP 健壮性**
+- **CR-12 请求头行数与字节无上限**：旧实现只限单行 16KB，构造大量不同名字的 header 可让 `headers` map 无限增长。新增行数（100）与累计字节（64KB）双上限，超限回 `431`；并补 `drainRequest()` 把剩余请求读空再关闭——否则内核会发 RST，客户端收不到 431（实测 99 行 → 200、101 行 → 431）
+- **CR-16 不支持 suffix Range**：`bytes=-500`（取最后 500 字节，播放器探测尾部 moov 时会发）会因 `Long.parseLong("")` 抛异常而回退 200 全量传输，白白浪费带宽。按 RFC 7233 补上；实测返回 `206` + `Content-Range: bytes 12018598-12019097/12019098`
+- **CR-02（部分）Origin 校验只比 host**：同 host 不同端口 / 不同协议的页面会被当成同源。改为比较协议 + host + 端口。**放行规则不变**——「既无 `Sec-Fetch-Site` 又无 `Origin`」仍然放行，否则手机 App / curl / DLNA / WebDAV 的零配置链路会全断（审查建议里的另一半明确不采纳）
+
+**数据 / 落盘**
+- **CR-05 主题 JSON 未转义**：`themeVarsJson()` 直接 `o.toString()`，是全工程唯一「原样信任存储内容」的输出通道，而它被写进 `<script>window.__themeVars=…</script>`。改为与 `themeVarsCss()` 同一套白名单 + 6 位 hex 过滤，再对 `<` `>` `&` `U+2028` `U+2029` 做 JSON 上下文转义（注意 Java 源码里不能直接写 `\\u003c`，会被 Unicode 转义预处理吃掉）
+- **CR-15 迁移时可能让两条记录共用文件名**：`migrateFileFields()` 的 `if (n > 999) break;` 跳出后 `cand` 可能仍是被占用名，紧接着 `taken.add(cand)` 就会写出重复名——正是 M1 要消灭的状态。改为与 `allocFileName()` 一致：序号用尽即跳过该记录（保留无 `file` 字段待下次重试），绝不写重复名
+- **CR-18 WebDAV 列出半成品残片**：PROPFIND 会列出 `dlDir` 全部普通文件，`.part.<id>` / `.part.<id>.restart` / `.old` 这些播不了的残片也会被客户端看到并尝试拷贝。新增 `isTransientFile()`（判定规则与 `cleanupPartFiles()` 一致：精确匹配 + 纯数字后缀，绝不用前缀）并在列表中过滤。实测设备上 1 个在途 `.part.164` 已不再出现在 WebDAV
+- **CR-20 `fmtSize` 用默认 Locale**：`%.1fKB` 在部分 locale 下小数点是逗号。统一为 `Locale.US`（与手机端 `formatSize` 一致）
+
+**手机端**
+- **CR-11 三个写操作未固定设备快照**：`tvPlay` / `toggleFav` / `deleteFull` 在后台 Runnable 里直接读 `api` 字段，与 A09 的快照约定不一致；`deleteFull` 语义最危险——id / uuid 来自旧设备，请求却可能打到重新探测到的新设备。三处均改为提交前 `final ApiClient c = api;`
+- **CR-17 在途保存提示单槽位**：`sSavingFile` 是单个静态 `volatile String`，两个并发「下载到手机」会互相覆盖状态提示（下载本身互不影响）。改为线程安全的文件名集合，状态栏可同时显示多个在途任务
+
+**构建脚本**
+- **CR-14 签名口令明文**：两个 `build.sh` 的 `-storepass` / `--ks-pass` 硬编码 `123456`。改为 `KS_PASS="${TVGUO_KS_PASS:-123456}"`——**默认值不变，已有 keystore 与签名结果完全不受影响**
+- **CR-19 固定临时文件名**：工作区两个 `build.sh` 用固定的 `/tmp/sources.txt` / `/tmp/classlist.txt`，并发构建会互相覆盖。改写到构建目录 `$SRC` 内（每次构建开头整体清掉，无需 `trap rm`——`rm` 会被安全删除机制拦截并告警）。发布副本的两个 `build.sh` 本来就写在 `$SRC` 内，无需改动
+- **CR-08 `lastSaveOk` 死代码**：字段与 getter 全工程无任何读取点，但注释称「调用方据此回滚内存」，会误导维护者以为存在两个独立信号。保留字段（供调试），把注释改为如实说明
+
+### 未做（与既定禁区或设计冲突）
+- **CR-01 局域网写接口无鉴权**：禁区明确「不加鉴权 / token，写接口保持 GET + CSRF」。按「已知风险接受」处理，README「三条必读」第 2 条已显式记录；`/api/setadb` 等调试能力保留
+- **CR-04 无界线程池 + SSE 每秒 O(N) 目录枚举**：禁区明确「不引入有界线程池（v40 变慢主因）、不加统计缓存」。只落地了其中的请求头限制（即 CR-12）
+- **CR-09 重复投屏执行两次独立 `save()`**：收益有限（重复投屏时 Poller 大概率在同 URI 分支提前 return），但要重写已验证过的 `fillMissing` / `touch` 回滚逻辑，风险大于收益
+- **CR-10 手机端 `getView()` 不复用 `convertView`**：这是刻意设计（换主题时 `notifyDataSetChanged()` 即换色，已真机验证）。改 ViewHolder 属手机端结构性改动，本轮不做
+- **CR-13 删除 `SettingsLauncherActivity`**：审查称它「占一个导出面」不准确——Manifest 里是 `android:exported="false"`。它是 v28 绕后台启动限制的现成通道，删除后要恢复 `/api/opensettings` 需重写
+
+### 版本
+- TV 版与手机版统一 `versionCode=3` / `versionName="1.2"`
+- 覆盖安装属升级，**不删除已有投屏记录 / 收藏 / 已下载文件**（实测记录数 160、文件数 155 前后一致）；但会重置 `WRITE_SECURE_SETTINGS` 授权，装完需重新 `pm grant`
+
 ## 1.1.0 — 2026-12-07
 
 对应内部构建 `build 49` ~ `build 70`（网页徽标仍为 `build 70`）。以下为自 1.0.0 起的增量。

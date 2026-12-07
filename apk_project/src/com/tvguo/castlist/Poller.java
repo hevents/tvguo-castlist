@@ -146,6 +146,9 @@ public class Poller implements Runnable {
 
     /** 调用一个无参 AVTransport SOAP 动作，返回原始响应文本 */
     private String soap(String action) {
+        // CR-03: 服务销毁时会中断本线程。SOAP 单次最长可阻塞 4s+4s，
+        // 这里先看中断标志，避免销毁后还多跑一整轮网络调用。
+        if (Thread.currentThread().isInterrupted()) return "";
         String body = "<?xml version=\"1.0\"?>"
                 + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                 + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"

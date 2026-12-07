@@ -31,13 +31,15 @@ public class Store {
     private volatile long rev = 0;
     /** build 50 (R3): 磁盘文件损坏时置 false，保留损坏原件不覆盖，避免二次数据丢失 */
     private volatile boolean writable = true;
-    /** A04: 最近一次 save() 是否真正落盘成功。调用方据此回滚内存 / 判定提交结果，
-     *  不再依赖「全局 revision 前后差值」（并发时其他写操作也会让它增长，会误判成功）。 */
+    /** A04: 最近一次 save() 是否真正落盘成功。
+     *  CR-08 澄清：**当前全工程没有任何读取点**——所有调用方一律用 save() 的返回值
+     *  判定提交结果、用 lastAddFailed() 区分「重复」与「写盘失败回滚」。
+     *  保留字段与 getter 仅供调试 / logcat 排查，不要再据此写新逻辑。 */
     private volatile boolean lastSaveOk = true;
 
     public long revision() { return rev; }
 
-    /** A04: 最近一次落盘是否成功（false 时调用方必须回滚内存快照） */
+    /** CR-08: 仅供调试保留，实际无人调用（调用方请用 save() 返回值） */
     public boolean lastSaveOk() { return lastSaveOk; }
 
     /** HHZ.3 S1: 最近一次 add() 是否因**写盘失败**而回滚。

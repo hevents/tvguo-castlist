@@ -21,6 +21,7 @@ public class MainService extends Service {
     private WebServer webServer;
     private Poller poller;
     private Thread pollThread;
+    private Thread resumeThread; // CR-03: 保存引用，销毁时一并中断
     private volatile boolean running = false;
     /** 只做一次自动重播：static 防止 onCreate 多次调用（如广播重复启动）重复切源 */
     private static boolean resumeDone = false;
@@ -46,7 +47,7 @@ public class MainService extends Service {
         //    仅在本次进程内执行一次；若开机后用户已在投新片则跳过，避免打断。
         if (!resumeDone && Store.getInstance(getApplicationContext()).isResumeOnBoot()) {
             resumeDone = true;
-            new Thread(new Runnable() {
+            resumeThread = new Thread(new Runnable() {
                 @Override public void run() {
                     try {
                         Thread.sleep(20000); // 开机后 DLNA 服务约需数十秒就绪
@@ -83,7 +84,8 @@ public class MainService extends Service {
                         Log.i("CastList", "auto resume interrupted");
                     }
                 }
-            }, "castlist-resume").start();
+            }, "castlist-resume");
+            resumeThread.start();
         }
     }
 
@@ -101,6 +103,13 @@ public class MainService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        // CR-03: 旧实现只停 HTTP 服务，从不中断 pollThread。Poller.run() 的退出条件
+        // 只有 Thread.currentThread().isInterrupted()，所以服务被 stopService 或
+        // START_STICKY 重建后，旧轮询线程会一直常驻：每 10 秒继续向 127.0.0.1:39620
+        // 发 SOAP、持有旧 WebServer 引用无法回收，并与新实例共享同一个 Store 单例
+        // 竞争写入；每重建一次就多一个常驻线程。这里显式中断两个线程。
+        if (pollThread != null) pollThread.interrupt();
+        if (resumeThread != null) resumeThread.interrupt();
         if (webServer != null) webServer.stop();
         super.onDestroy();
     }

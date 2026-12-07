@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 70";
+    private static final String BUILD_TAG = "build 71";
     /** UI-4: 模板缓存——assets/ui/ 下文件只读一次；Java8 非静态内部类不能放 static，故放外层类 */
     private static final Map<String, String> UI_CACHE = new ConcurrentHashMap<>();
     /** UI-4: 模板占位符 {{KEY}}，一次性替换，注入内容不再二次解析 */
@@ -68,6 +68,9 @@ public class WebServer implements Runnable {
             "--line", "--warn", "--danger", "--muted"));
     /** build 51 (R5): 单条请求行/请求头 16KB 上限，超限回 431，避免无界读行吃内存/被中间设备截断 */
     private static final int MAX_LINE_BYTES = 16 * 1024;
+    /** CR-12: 请求头行数与累计字节上限（超限回 431），防止构造海量 header 耗尽内存 */
+    private static final int MAX_HEADER_LINES = 100;
+    private static final long MAX_HEADER_BYTES = 64L * 1024;
     /** build 51 (R5): 请求行超限专用异常（放外层，Java8 非静态内部类不能放 static） */
     private static class LineTooLongException extends java.io.IOException {
         private static final long serialVersionUID = 1L;
@@ -79,6 +82,43 @@ public class WebServer implements Runnable {
     private final Store store;
     private final File dlDir;
     private final Map<String, JSONObject> jobs = new ConcurrentHashMap<>();
+
+    // ===== CR-06: job 对象跨线程读写同步 =====
+    // ConcurrentHashMap 只保证 map 结构线程安全，值里的 JSONObject 内部是普通 LinkedHashMap。
+    // 下载线程每秒写 size/speed/progress/retry，HTTP / SSE 线程同时遍历并 optString/optBoolean，
+    // 存在竞态（读到中间态、极端情况 ConcurrentModificationException）。
+    // 约定：发布后的 job 一律通过 jobPut() 写、通过 jobSnapshot()/jobStatus()/jobRetrying() 读。
+    /** 线程安全地写一个 job 字段 */
+    private static void jobPut(JSONObject job, String key, Object val) {
+        if (job == null) return;
+        synchronized (job) {
+            jobPut(job, key, val);
+        }
+    }
+
+    /** 取 job 的深拷贝快照，供序列化 / 渲染使用（避免遍历时被别人改） */
+    private static JSONObject jobSnapshot(JSONObject job) {
+        if (job == null) return null;
+        synchronized (job) {
+            try { return new JSONObject(job.toString()); } catch (Exception e) { return new JSONObject(); }
+        }
+    }
+
+    /** 只读 status（不分配对象，SSE 指纹每秒调用） */
+    private static String jobStatus(JSONObject job) {
+        if (job == null) return "";
+        synchronized (job) {
+            try { return job.optString("status", ""); } catch (Exception e) { return ""; }
+        }
+    }
+
+    /** 只读 retrying（不分配对象，SSE 指纹每秒调用） */
+    private static boolean jobRetrying(JSONObject job) {
+        if (job == null) return false;
+        synchronized (job) {
+            try { return job.optBoolean("retrying", false); } catch (Exception e) { return false; }
+        }
+    }
     private final ExecutorService pool = Executors.newCachedThreadPool();
     /** v17: 同一文件名的下载互斥锁，防止不同 id（同标题/重投屏）并发写坏同一个文件 */
     private final Map<String, Object> fileLocks = new ConcurrentHashMap<>();
@@ -242,7 +282,7 @@ public class WebServer implements Runnable {
     public void startDownload(final String id, final JSONObject rec) {
         // 防重复：同一 id 正在下载就直接忽略（自动+手动并发时的双保险）
         JSONObject cur = jobs.get(id);
-        if (cur != null && "downloading".equals(cur.optString("status"))) return;
+        if (cur != null && "downloading".equals(jobStatus(cur))) return; // CR-06: 同步读
 
         JSONObject j = new JSONObject();
         try {
@@ -259,7 +299,12 @@ public class WebServer implements Runnable {
         } catch (Exception ignored) {}
         jobs.put(id, j);
 
-        pool.execute(new Runnable() {
+        // CR-07: pool.execute 在 try 之外，服务 stop()（pool.shutdownNow()）与重建竞态时
+        // 会抛 RejectedExecutionException 且无人捕获 → job 永远停在 "downloading"，
+        // 前端一直转圈，而上面的防重入检查又会一直拒绝重试，彻底卡死。
+        // 这里失败时改写为 error 态，让前端能显示失败、用户可以重新点下载。
+        try {
+            pool.execute(new Runnable() {
             @Override
             public void run() {
                 String fname = rec.optString("title", "video");
@@ -324,7 +369,19 @@ public class WebServer implements Runnable {
                     // v17: 锁对象常驻 map（同名复用），这里不 remove，避免等待线程拿到不同锁
                 }
             }
-        });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ree) {
+            // CR-07: 线程池已 shutdown（服务正在停止或与重建竞态）。写 error 态而非留 downloading，
+            // 否则前端永远转圈且防重入检查会一直拒绝重试。
+            JSONObject err = new JSONObject();
+            try {
+                err.put("status", "error");
+                err.put("msg", "服务正在重启，请稍后重新下载");
+                err.put("retrying", false);
+            } catch (Exception ignored) {}
+            jobs.put(id, err);
+            Log.w("CastList", "startDownload rejected (pool shutdown): #" + id);
+        }
     }
 
     /**
@@ -337,7 +394,7 @@ public class WebServer implements Runnable {
         long remoteLen = probeContentLength(url, job);
         // v18: 把远端总长度写进 job，设备状态页据此算进度条
         if (job != null && remoteLen > 0) {
-            try { job.put("total", remoteLen); } catch (Exception ignored) {}
+            jobPut(job, "total", remoteLen);
         }
         long exist = out.exists() ? out.length() : 0;
 
@@ -388,11 +445,11 @@ public class WebServer implements Runnable {
                 // v18: 重试状态写进 job，「设备状态」页能看到"正在重试第 N 次"
                 if (job != null) {
                     try {
-                        job.put("retry", retry);
-                        job.put("retrying", true);
-                        job.put("size", disk);
-                        job.put("speed", 0);
-                        job.put("msg", "连接中断，重试第 " + retry + " 次…");
+                        jobPut(job, "retry", retry);
+                        jobPut(job, "retrying", true);
+                        jobPut(job, "size", disk);
+                        jobPut(job, "speed", 0);
+                        jobPut(job, "msg", "连接中断，重试第 " + retry + " 次…");
                     } catch (Exception ignored) {}
                 }
                 Log.w("CastList", "download interrupted #" + retry + ": " + e.getMessage()
@@ -403,10 +460,10 @@ public class WebServer implements Runnable {
                             + remoteLen + "): " + e.getMessage());
                 }
             try { Thread.sleep(1500); } catch (InterruptedException ignored) { break; }
-            if (job != null) { try { job.put("retrying", false); } catch (Exception ignored) {} }
+            if (job != null) { jobPut(job, "retrying", false); }
             continue;
         }
-        if (job != null) { try { job.put("retrying", false); } catch (Exception ignored) {} }
+        if (job != null) { jobPut(job, "retrying", false); }
         if (total < 0) {
                 // 探测失准收到 416：删残片整文件重下一次
                 Log.w("CastList", "416 fallback: delete and redownload whole file");
@@ -418,10 +475,10 @@ public class WebServer implements Runnable {
             retry++;
             if (job != null) {
                 try {
-                    job.put("retry", retry);
-                    job.put("retrying", true);
-                    job.put("size", total);
-                    job.put("msg", "传输未完成，重试第 " + retry + " 次…");
+                    jobPut(job, "retry", retry);
+                    jobPut(job, "retrying", true);
+                    jobPut(job, "size", total);
+                    jobPut(job, "msg", "传输未完成，重试第 " + retry + " 次…");
                 } catch (Exception ignored) {}
             }
             Log.w("CastList", "short read, retry #" + retry + ": " + total + "/" + remoteLen);
@@ -435,7 +492,7 @@ public class WebServer implements Runnable {
         if (total < remoteLen) {
             throw new IOException("下载不完整 " + total + "/" + remoteLen);
         }
-        if (job != null) { try { job.put("retrying", false); } catch (Exception ignored) {} }
+        if (job != null) { jobPut(job, "retrying", false); }
         return total;
     }
 
@@ -459,7 +516,7 @@ public class WebServer implements Runnable {
                     validator = c.getHeaderField("Last-Modified");
                 }
                 if (job != null && validator != null && !validator.isEmpty()) {
-                    try { job.put("validator", validator); } catch (Exception ignored) {}
+                    jobPut(job, "validator", validator);
                 }
                 String len = c.getHeaderField("Content-Length");
                 if (len != null) return Long.parseLong(len);
@@ -539,7 +596,7 @@ public class WebServer implements Runnable {
                                 + " -> " + curEtag + "), restart whole file: " + out.getName());
                         if (j != null) {
                             // 后续续传要绑定**新**实体，否则会拿旧标识再判一次变化
-                            try { j.put("validator", curEtag); } catch (Exception ignored) {}
+                            jobPut(j, "validator", curEtag);
                         }
                         conn.disconnect();
                         conn = null;
@@ -584,7 +641,7 @@ public class WebServer implements Runnable {
                 // v18: 网速/进度采样窗口（每 1 秒算一次，避免频繁写 JSON）
                 long t0 = System.currentTimeMillis(), b0 = total;
                 long remote = (need > 0) ? (base + need) : j == null ? 0 : j.optLong("total", 0);
-                if (j != null) { try { j.put("total", remote); } catch (Exception ignored) {} }
+                if (j != null) { jobPut(j, "total", remote); }
 
                 // A05: 从头下载时嗅探容器头魔数。Content-Type 可被伪造（错误页标成
                 // video/mp4 仍会通过上面的类型过滤），魔数能拦住「把 HTML 当视频发布」。
@@ -619,9 +676,9 @@ public class WebServer implements Runnable {
                             long speed = (total - b0) * 1000 / Math.max(1, now - t0);
                             int pct = remote > 0 ? (int) (total * 100 / remote) : -1;
                             try {
-                                j.put("size", total);
-                                j.put("speed", speed);
-                                if (pct >= 0) j.put("progress", Math.min(100, pct));
+                                jobPut(j, "size", total);
+                                jobPut(j, "speed", speed);
+                                if (pct >= 0) jobPut(j, "progress", Math.min(100, pct));
                             } catch (Exception ignored) {}
                             t0 = now; b0 = total;
                         }
@@ -630,8 +687,8 @@ public class WebServer implements Runnable {
                 fos.flush();
                 if (j != null) {
                     try {
-                        j.put("size", total);
-                        if (remote > 0) j.put("progress", 100);
+                        jobPut(j, "size", total);
+                        if (remote > 0) jobPut(j, "progress", 100);
                     } catch (Exception ignored) {}
                 }
                 // A03: 先关闭句柄，再把完整新文件原子替换到目标位置
@@ -755,10 +812,19 @@ public class WebServer implements Runnable {
                     boolean conflict = false;
                     if (taken.contains(base)) {
                         int n = 1;
+                        // CR-15: 旧实现这里是 `if (n > 999) break;`，跳出后 cand 可能仍是
+                        // 已占用名，紧接着 taken.add(cand) 就会让两条记录共用一个文件名——
+                        // 正是 M1 要消灭的状态。改为与 allocFileName() 一致：找不到就跳过
+                        // 这条记录（保持无 file 字段，下次启动再试），绝不写出重复名。
                         while (taken.contains(cand) || new File(dlDir, cand).exists()) {
                             n++;
                             cand = stem + " (" + n + ").mp4";
-                            if (n > 999) break;
+                            if (n > 999) { cand = null; break; }
+                        }
+                        if (cand == null) {
+                            Log.w("CastList", "M1 迁移跳过 #" + r.optInt("id")
+                                    + "：同名序号已用尽，保留无 file 字段待下次重试");
+                            continue;
                         }
                         conflict = true;
                     }
@@ -865,6 +931,30 @@ public class WebServer implements Runnable {
         } catch (Exception e) {
             Log.w("CastList", "cleanupPartFiles: " + e.getMessage());
         }
+    }
+
+    /**
+     * CR-18: 判断一个文件名是否为本服务自己产生的**半成品/临时文件**。
+     * 命中三类：<fname>.part.<纯数字 id>、<fname>.part.<id>.restart、<fname>.old。
+     * 判定规则与 cleanupPartFiles() 保持一致（精确匹配 + 纯数字后缀），
+     * 绝不用前缀匹配——否则「AuditSame.mp4.part.extra.mp4」这类合法影片会被误判。
+     * 用途：WebDAV PROPFIND 列表过滤掉残片，避免客户端看到/拷贝无法播放的半截文件。
+     */
+    private static boolean isTransientFile(String name) {
+        if (name == null || name.isEmpty()) return false;
+        if (name.endsWith(".old")) return true;
+        int idx = name.lastIndexOf(".part.");
+        if (idx < 0) return false;
+        String suffix = name.substring(idx + ".part.".length());
+        if (suffix.endsWith(".restart")) {
+            suffix = suffix.substring(0, suffix.length() - ".restart".length());
+        }
+        if (suffix.isEmpty() || suffix.length() > 20) return false;
+        for (int i = 0; i < suffix.length(); i++) {
+            char c = suffix.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     /**
@@ -1172,9 +1262,30 @@ public class WebServer implements Runnable {
                 String target = parts[1];
 
                 // 读取请求头，保存 Range / Content-Length 等字段
+                // CR-12: 旧实现只限单行 16KB，header 行数与累计字节无上限，
+                // 构造大量不同名字的 header 可让 headers map 无限增长（内存耗尽型请求）。
+                // 这里加行数与累计字节双上限，超限回 431。
                 headers.clear();
+                int headerLines = 0;
+                long headerBytes = 0;
+                boolean headerTooMany = false;
                 while ((line = readLineBytes(in)) != null && !line.isEmpty()) {
+                    headerLines++;
+                    headerBytes += line.length();
+                    if (headerLines > MAX_HEADER_LINES || headerBytes > MAX_HEADER_BYTES) {
+                        headerTooMany = true;
+                        break;
+                    }
                     fillHeaders(line);
+                }
+                if (headerTooMany) {
+                    send("HTTP/1.1 431 Request Header Fields Too Large\r\n"
+                            + "Content-Type: text/plain; charset=utf-8\r\n"
+                            + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                    // CR-12: 必须把剩余请求字节读空再关，否则内核因接收缓冲区仍有未读数据
+                    // 直接发 RST，客户端收不到 431（实测只会看到连接被重置）。
+                    drainRequest(in);
+                    return;
                 }
 
                 String path = target;
@@ -1235,7 +1346,9 @@ public class WebServer implements Runnable {
                 JSONObject out = new JSONObject();
                 try {
                     for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
-                        out.put(e.getKey(), e.getValue());
+                        // CR-06: 必须放快照而非活对象——out.toString() 会遍历它，
+                        // 与下载线程的写入并发时可能读到中间态甚至 CME。
+                        out.put(e.getKey(), jobSnapshot(e.getValue()));
                     }
                 } catch (Exception ignored) {}
                 sendJson(out.toString());
@@ -1245,7 +1358,7 @@ public class WebServer implements Runnable {
                     js.put("records", store.all());
                     JSONObject jjobs = new JSONObject();
                     for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
-                        jjobs.put(e.getKey(), e.getValue());
+                        jjobs.put(e.getKey(), jobSnapshot(e.getValue())); // CR-06: 快照
                     }
                     js.put("jobs", jjobs);
                     js.put("dlDir", dlDir.getAbsolutePath());
@@ -1268,7 +1381,7 @@ public class WebServer implements Runnable {
                     return;
                 }
                 JSONObject cur = jobs.get(id);
-                if (cur != null && "downloading".equals(cur.optString("status"))) {
+                if (cur != null && "downloading".equals(jobStatus(cur))) { // CR-06: 同步读
                     sendJson("{\"ok\":false,\"msg\":\"已在下载中\"}");
                     return;
                 }
@@ -1788,7 +1901,8 @@ public class WebServer implements Runnable {
             StringBuilder sb = new StringBuilder();
             sb.append("rev=").append(store.revision());
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
-                sb.append(",j").append(e.getKey()).append("=").append(e.getValue().optString("status", ""));
+                // CR-06: 同步读，且不分配快照对象（指纹每秒每连接调用一次）
+                sb.append(",j").append(e.getKey()).append("=").append(jobStatus(e.getValue()));
             }
             // build 57: freeBytes() 会随系统日志/缓存每秒波动，若放进指纹会让三页无数据变化也反复重绘；
             // 收藏变化已包含在 Store.revision() 中，无需再 O(N) 统计 favoriteCount()。
@@ -1798,7 +1912,7 @@ public class WebServer implements Runnable {
             //      实时进度/网速由设备状态页自己每 2 秒轮询 /api/list 获取，不依赖 SSE。
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
                 sb.append(",r").append(e.getKey()).append("=")
-                  .append(e.getValue().optBoolean("retrying", false));
+                  .append(jobRetrying(e.getValue())); // CR-06: 同步读
             }
             return sb.toString();
         }
@@ -1832,9 +1946,25 @@ public class WebServer implements Runnable {
             if (range != null && range.startsWith("bytes=")) {
                 try {
                     String[] seg = range.substring(6).split("-");
-                    start = Long.parseLong(seg[0]);
-                    if (seg.length > 1 && !seg[1].isEmpty()) end = Long.parseLong(seg[1]);
-                    if (end >= size) end = size - 1;
+                    if (seg[0].isEmpty()) {
+                        // CR-16: RFC 7233 suffix range「bytes=-500」= 最后 500 字节。
+                        // 旧实现 Long.parseLong("") 抛异常 → catch 回退 200 全量，白白浪费带宽
+                        // （播放器探测尾部 moov 时正好会发这种请求）。
+                        if (seg.length < 2 || seg[1].isEmpty()) throw new IllegalArgumentException("bad range");
+                        long suffix = Long.parseLong(seg[1]);
+                        if (suffix <= 0) {
+                            send("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                    + "Content-Range: bytes */" + size + "\r\n"
+                                    + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                        start = (suffix >= size) ? 0 : size - suffix;
+                        end = size - 1;
+                    } else {
+                        start = Long.parseLong(seg[0]);
+                        if (seg.length > 1 && !seg[1].isEmpty()) end = Long.parseLong(seg[1]);
+                        if (end >= size) end = size - 1;
+                    }
                     // HHZ.3: 必须先校验区间再写响应头。
                     // 旧实现不校验，bytes=70000-（文件 65536）会算出
                     // length = 65535 - 70000 + 1 = -4464，发出 "Content-Length: -4464"
@@ -1897,6 +2027,12 @@ public class WebServer implements Runnable {
          * - Sec-Fetch-Site: cross-site / same-site → 拦（现代浏览器）
          * - Origin 存在且与 Host 不一致 → 拦
          * - 两者都没有（手机 App / curl / 老浏览器 / DLNA）→ 放行，保持零配置兼容
+         *
+         * CR-02（部分接受）：Origin 比较从「只比 host」收紧为「比协议 + host + 端口」。
+         * 旧实现把同 host 不同端口的页面也当同源，例如本机另一个端口上的页面可以
+         * 直接打这些写接口。这里补上协议与端口；**不放行规则保持不变**——
+         * 「无 Sec-Fetch-Site 且无 Origin」仍然放行，否则手机 App / curl / DLNA /
+         * WebDAV 的零配置链路会全断（那是 CR-02 建议里我们明确不采纳的一半）。
          */
         private boolean csrfBlocked() {
             String site = headers.get("sec-fetch-site");
@@ -1906,9 +2042,24 @@ public class WebServer implements Runnable {
             String host = headers.get("host");
             if (origin != null && !origin.isEmpty() && host != null && !host.isEmpty()) {
                 try {
-                    String oh = new URL(origin).getHost().toLowerCase(Locale.US);
+                    URL ou = new URL(origin);
+                    String oh = ou.getHost().toLowerCase(Locale.US);
+                    // Host 头可能带端口（"192.168.1.5:18090"）也可能不带
                     String hh = host.split(":")[0].toLowerCase(Locale.US);
                     if (!oh.equals(hh)) return true;
+                    // 端口：Origin 缺省按协议默认端口（http=80 / https=443），
+                    // Host 缺省端口则视为 80（浏览器访问 18090 时一定带端口）。
+                    int op = ou.getPort() != -1 ? ou.getPort()
+                            : ("https".equalsIgnoreCase(ou.getProtocol()) ? 443 : 80);
+                    int hp = 80;
+                    int colon = host.lastIndexOf(':');
+                    if (colon > 0) {
+                        try { hp = Integer.parseInt(host.substring(colon + 1).trim()); }
+                        catch (NumberFormatException nfe) { return true; }
+                    }
+                    if (op != hp) return true;
+                    // 协议：本服务只跑明文 HTTP，https 的同 host 页面也视为跨站
+                    if (!"http".equalsIgnoreCase(ou.getProtocol())) return true;
                 } catch (Exception e) { return true; }
             }
             return false;
@@ -1926,6 +2077,23 @@ public class WebServer implements Runnable {
         // ===== 响应发送辅助 =====
         private void sendJson(String json) throws IOException {
             send(json, "application/json; charset=utf-8");
+        }
+
+        /**
+         * CR-12: 提前终止请求处理前把剩余字节读空（上限 256KB / 300ms），
+         * 避免 close 时内核对未读数据发 RST，导致客户端收不到已写出的响应。
+         */
+        private void drainRequest(InputStream in) {
+            try {
+                socket.setSoTimeout(300);
+                byte[] buf = new byte[4096];
+                int total = 0;
+                while (total < 256 * 1024) {
+                    int n = in.read(buf);
+                    if (n <= 0) break;
+                    total += n;
+                }
+            } catch (Exception ignored) {}
         }
 
         private void send(String body, String ctype) throws IOException {
@@ -2085,7 +2253,13 @@ public class WebServer implements Runnable {
             if (dep >= 1) {
                 File[] fs = dlDir.listFiles();
                 List<File> list = new ArrayList<File>();
-                if (fs != null) for (File f : fs) if (f.isFile()) list.add(f);
+                // CR-18: 过滤掉 .part.<id> / .part.<id>.restart / .old 这类半成品，
+                // 否则 WebDAV 客户端会看到并尝试拷贝根本播不了的残片。
+                if (fs != null) for (File f : fs) {
+                    if (!f.isFile()) continue;
+                    if (isTransientFile(f.getName())) continue;
+                    list.add(f);
+                }
                 Collections.sort(list, new Comparator<File>() {
                     public int compare(File a, File b) { return a.getName().compareToIgnoreCase(b.getName()); }
                 });
@@ -2177,8 +2351,34 @@ public class WebServer implements Runnable {
             return sb.append('}').toString();
         }
         private String themeVarsJson() {
+            // CR-05: 旧实现直接 o.toString()，是全工程唯一「原样信任存储内容」的输出通道。
+            // layout.html 里它被写进 <script>window.__themeVars={{THEME_JSON}}</script>，
+            // 一旦 SharedPreferences 因旧版本残留 / 同签名组件 / adb 改动而含 "</script>"，
+            // 就会在每个页面执行。这里与 themeVarsCss() 用同一套白名单 + 6 位 hex 过滤，
+            // 再逐值走 JSONObject.quote()，把 < > & U+2028/U+2029 全部转义掉。
             JSONObject o = themeVars();
-            return o.length() == 0 ? "{}" : o.toString();
+            JSONObject safe = new JSONObject();
+            try {
+                Iterator<String> it = o.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if (!THEME_KEYS.contains(k)) continue;
+                    String v = o.optString(k, "");
+                    if (!v.matches("#[0-9a-fA-F]{6}")) continue;
+                    safe.put(k, v);
+                }
+            } catch (Exception ignored) {}
+            if (safe.length() == 0) return "{}";
+            // 再做一层 JSON 上下文转义：即便将来放宽了上面的校验，也不会 break out of <script>。
+            // 注意：不能在源码里直接写 "\\u003c"——Java 的 Unicode 转义预处理会把
+            // 第二个反斜杠 + u003c 当成转义序列，编译成 "\<" 直接报错。统一用 char 拼。
+            final String BS = String.valueOf((char) 92);
+            return safe.toString()
+                    .replace("<", BS + "u003c")
+                    .replace(">", BS + "u003e")
+                    .replace("&", BS + "u0026")
+                    .replace(String.valueOf((char) 0x2028), BS + "u2028")
+                    .replace(String.valueOf((char) 0x2029), BS + "u2029");
         }
 
         /** 首屏 HTML：顶部一个合并提示块 + 可变内容 + 尾部二维码卡片 + 页脚 + EventSource 客户端脚本 */
@@ -2225,7 +2425,7 @@ public class WebServer implements Runnable {
                 String site = esc(r.optString("site_id", ""));
                 String date = esc(r.optString("record_date", ""));
                 String dur = r.optString("duration", "");
-                JSONObject job = jobs.get(id);
+                JSONObject job = jobSnapshot(jobs.get(id)); // CR-06: 快照，避免渲染时并发写
                 String st = job == null ? "" : job.optString("status", "");
                 File saved = new File(dlDir, recFileName(r)); // M1: 实际文件名
                 boolean hasFile = saved.isFile() && saved.length() > 0;
@@ -2712,11 +2912,13 @@ public class WebServer implements Runnable {
     }
 
     private static String fmtSize(long b) {
+        // CR-20: 旧实现用默认 Locale，部分 locale 下 "%.1f" 的小数点是逗号（"1,5MB"）。
+        // 手机端 formatSize 已显式 Locale.US，这里统一。
         if (b < 0) return "未知";
         if (b < 1024) return b + "B";
-        if (b < 1048576) return String.format("%.1fKB", b / 1024.0);
-        if (b < 1073741824) return String.format("%.1fMB", b / 1048576.0);
-        return String.format("%.2fGB", b / 1073741824.0);
+        if (b < 1048576) return String.format(Locale.US, "%.1fKB", b / 1024.0);
+        if (b < 1073741824) return String.format(Locale.US, "%.1fMB", b / 1048576.0);
+        return String.format(Locale.US, "%.2fGB", b / 1073741824.0);
     }
 
     /** v44: 正则预编译 —— 旧版每次 replaceAll 都重新编译 Pattern，
