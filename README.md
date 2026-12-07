@@ -35,7 +35,7 @@
 
 ### 1. U 盘安装 TV 版（最简单，推荐）
 
-1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.1.zip` 并解压，把里面的 `tvguo-castlist-tv-v1.1.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
+1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.2.zip` 并解压，把里面的 `tvguo-castlist-tv-v1.2.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
 2. U 盘插到电视果 USB 口，电视果会提示浏览 U 盘；在**文件管理器 / 媒体中心 / 本地文件**里找到 U 盘里的 APK，选中安装。
 3. 首次若提示「未知来源 / 禁止安装未知应用」，在弹窗里允许该来源后重试（只需一次）。
 4. 安装完成点 **「完成」**，**不要点「打开」** —— 点图标会启动带界面的 Activity，会被电视果固件约 0.2 秒后 `forceStopPackage`（见「三条必读」第 1 条）。
@@ -60,10 +60,10 @@ adb devices
 
 #### 2.2 安装并启动
 
-下载 `tvguo-castlist-tv-v1.1.zip` 解压，取出 `tvguo-castlist-tv-v1.1.apk` 后：
+下载 `tvguo-castlist-tv-v1.2.zip` 解压，取出 `tvguo-castlist-tv-v1.2.apk` 后：
 
 ```
-adb install -r tvguo-castlist-tv-v1.1.apk
+adb install -r tvguo-castlist-tv-v1.2.apk
 adb shell pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS
 adb shell am broadcast -a com.tvguo.castlist.START -n com.tvguo.castlist/.BootReceiver
 ```
