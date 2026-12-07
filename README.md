@@ -3,7 +3,7 @@
 > 装在**电视果6**（Android TV 盒子）本机上的无界面 APK：抓取本机 DLNA 投屏视频直链，自动下载保存到电视果本地，并提供局域网 Web 面板查看 / 播放 / 管理。
 > 纯 Java + 原生 `ServerSocket` HTTP 服务，无 Gradle、无第三方依赖、无需 root。
 > 当前源码版本 **1.2**（`versionCode=3` / `versionName=1.2`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前 `build 71`），不是产品版本。界面预览见 [screenshots/](screenshots/)。
-> **注意**：线上 Release 仍是 **v1.1**（下载包未换），1.2 只在 `main` 分支与本地设备上，Release v1.2 尚未创建。
+> **当前发布**：线上 [Release v1.2](https://github.com/hevents/tvguo-castlist/releases/tag/v1.2) 已发布（asset `tvguo-castlist-tv-v1.2.zip`，135798 B / md5 `d8cc473433c17d946d6964889a7564d7`，内 APK 即 1.2 / build 71）。
 
 ---
 

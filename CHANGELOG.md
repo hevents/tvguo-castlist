@@ -7,7 +7,7 @@
 
 对应内部构建 `build 71`（网页徽标 `build 71`）。以下为自 1.1.0 起的增量。
 
-> **发布状态**：源码已推送 `main`；**尚未创建 Release v1.2**（线上仍是 [Release v1.1](https://github.com/hevents/tvguo-castlist/releases/tag/v1.1)）。TV 版已覆盖安装到设备并通过回归，手机版需重新扫码安装。
+> **发布状态**：[Release v1.2](https://github.com/hevents/tvguo-castlist/releases/tag/v1.2) **已发布**（tag `v1.2` → `b70f1fc`；asset `847536792` = `tvguo-castlist-tv-v1.2.zip`，135798 B / md5 `d8cc473433c17d946d6964889a7564d7`，内 APK 900238a9…）。TV 版已覆盖安装到设备并通过回归，手机版需重新扫码安装。
 >
 > **来源**：第三份独立 Code Review（`电视果-CodeReview-独立审阅-20261208.md`，20 项）。逐条核实后**接受 13 项、部分接受 3 项、拒绝 4 项**，本节只记录实际落地的改动。
 
