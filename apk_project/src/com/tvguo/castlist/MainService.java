@@ -57,9 +57,20 @@ public class MainService extends Service {
                                 Log.i("CastList", "auto resume skipped: disabled by setting");
                                 return;
                             }
-                            if (poller != null && poller.isExternalVideoPlaying()) {
-                                Log.i("CastList", "auto resume skipped: external cast active");
-                                return;
+                            // build 49 (R6): 三态守卫。ACTIVE 退出、UNKNOWN 进入下一次
+                            // attempt（首轮 DLNA 超时不再误判空闲切源）、IDLE 才重播。
+                            if (poller != null) {
+                                Poller.PlaybackState state = poller.externalPlaybackState();
+                                if (state == Poller.PlaybackState.ACTIVE) {
+                                    Log.i("CastList", "auto resume skipped: external cast active");
+                                    return;
+                                }
+                                if (state == Poller.PlaybackState.UNKNOWN) {
+                                    Log.i("CastList", "auto resume deferred: DLNA state unknown, attempt "
+                                            + (attempt + 1) + "/3");
+                                    try { Thread.sleep(10000); } catch (InterruptedException e) { return; }
+                                    continue;
+                                }
                             }
                             String fn = webServer.resumeLastPlayed();
                             if (fn != null) {

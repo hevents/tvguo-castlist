@@ -29,6 +29,10 @@ public class Poller implements Runnable {
     private final WebServer webServer; // v4: 抓到新片时触发自动下载
     private final SimpleDateFormat dateFmt =
             new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
+    // build 57: 同一个播放会话不要每 10 秒 touch 一次，避免无意义的磁盘写入与 SSE 全量刷新。
+    private String lastUri = "";
+    private int lastPosSec = -1;
+    private long lastFallbackTouch = 0;
 
     public Poller(Context ctx, WebServer webServer) {
         this.ctx = ctx;
@@ -67,6 +71,7 @@ public class Poller implements Runnable {
 
         // 补充元数据：标题、时长、封面
         String title = "", duration = "", image = "";
+        int posSec = -1;
         String pos = soap("GetPositionInfo");
         if (pos != null && !pos.isEmpty()) {
             // SOAP 里 <dc:title> 被转义成 &lt;dc:title&gt;，整体反转义后再匹配
@@ -74,7 +79,21 @@ public class Poller implements Runnable {
             title = htmlUnescape(match(decoded, "dc:title")).trim();
             duration = match(decoded, "TrackDuration").trim();
             image = htmlUnescape(match(decoded, "upnp:albumArtURI")).trim();
+            posSec = parseHms(match(decoded, "RelTime").trim());
         }
+
+        // 同一个 URI 且播放进度连续前进 = 同一段播放，不重复 touch、不重复保存/推送。
+        // 进度倒退或明显跳变 = 重新播放/拖动，允许再 touch 一次；拿不到进度时最多 60 秒兜底一次。
+        long nowMs = System.currentTimeMillis();
+        if (uri.equals(lastUri)) {
+            boolean sameSession = posSec >= 0 && lastPosSec >= 0
+                    && posSec >= lastPosSec && posSec - lastPosSec <= 20;
+            boolean fallbackQuiet = posSec < 0 && nowMs - lastFallbackTouch < 60000L;
+            if ((sameSession || fallbackQuiet) && !title.isEmpty() && !duration.isEmpty()) return;
+        }
+        lastUri = uri;
+        lastPosSec = posSec;
+        lastFallbackTouch = nowMs;
 
         JSONObject info = new JSONObject();
         try {
@@ -99,14 +118,21 @@ public class Poller implements Runnable {
     }
 
     /**
-     * v11：判断当前是否正在播放"外部投屏"（非本机 18090 文件）。
-     * 开机自动重播前用它做守卫：若用户已经在投新片，就不再自动切回旧文件。
+     * build 49 (R6): 外部投屏检测三态。
+     * - UNKNOWN：soap 无响应（开机 DLNA 尚未就绪）——不能当空闲，须让调用方重试；
+     * - ACTIVE ：正在播放外部投屏（非本机 18090 文件）——不能再切源打断用户；
+     * - IDLE   ：已拿到响应且确认无外部投屏——可安全自动重播。
+     * 旧实现把 UNKNOWN 当 false（空闲），开机首轮超时就会切源；
+     * 但简单地一律 return true 又会让 3 次重试失效，故改为三态。
      */
-    public boolean isExternalVideoPlaying() {
+    public enum PlaybackState { UNKNOWN, ACTIVE, IDLE }
+
+    public PlaybackState externalPlaybackState() {
         String media = soap("GetMediaInfo");
-        if (media == null || media.isEmpty()) return false;
+        if (media == null || media.isEmpty()) return PlaybackState.UNKNOWN;
         String uri = htmlUnescape(match(media, "CurrentURI")).trim();
-        return uri.startsWith("http") && !uri.contains(":18090/");
+        if (uri.startsWith("http") && !uri.contains(":18090/")) return PlaybackState.ACTIVE;
+        return PlaybackState.IDLE;
     }
 
     /** 调用一个无参 AVTransport SOAP 动作，返回原始响应文本 */
@@ -142,6 +168,19 @@ public class Poller implements Runnable {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /** DLNA RelTime：HH:MM:SS → 秒；解析失败返回 -1。 */
+    private static int parseHms(String s) {
+        if (s == null) return -1;
+        String[] p = s.split(":");
+        if (p.length != 3) return -1;
+        try {
+            int h = Integer.parseInt(p[0].trim());
+            int m = Integer.parseInt(p[1].trim());
+            int sec = Integer.parseInt(p[2].trim());
+            return h * 3600 + m * 60 + sec;
+        } catch (Exception e) { return -1; }
     }
 
     /** v44: 固定几个标签的 Pattern 缓存，避免每次轮询重新编译 */

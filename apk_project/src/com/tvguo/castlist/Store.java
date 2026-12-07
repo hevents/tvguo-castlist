@@ -28,6 +28,8 @@ public class Store {
     /** v42: 数据版本号，每次落盘成功后自增。SSE 指纹用它做 O(1) 变更检测，
      *  取代旧的"每秒全量序列化 400+ 记录"。 */
     private volatile long rev = 0;
+    /** build 50 (R3): 磁盘文件损坏时置 false，保留损坏原件不覆盖，避免二次数据丢失 */
+    private volatile boolean writable = true;
 
     public long revision() { return rev; }
 
@@ -72,42 +74,68 @@ public class Store {
             while ((line = r.readLine()) != null) sb.append(line);
             if (sb.length() == 0) return;
             JSONArray arr = new JSONArray(sb.toString());
+            // build 50 (R3): 先全部解析到临时容器，成功后再一次性提交到内存。
+            // 坏文件（半截 JSON / 结构异常）时不污染已有状态，也绝不覆盖原件。
+            List<JSONObject> loaded = new ArrayList<JSONObject>();
+            Set<String> urls = new HashSet<String>();
+            int maxId = 0;
+            boolean uuidMigrated = false;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
-                records.add(o);
-                seenUrls.add(o.optString("video_url", ""));
+                // build 50 (R1): 旧记录没有 uuid，加载时补齐一个不可复用标识并立即落盘固化，
+                // 否则重启会换一个 uuid、手机缓存的旧值会误触发 409。旧数据格式平滑迁移。
+                String uuid = o.optString("uuid", "");
+                if (uuid.isEmpty()) {
+                    try { o.put("uuid", UUID.randomUUID().toString()); uuidMigrated = true; }
+                    catch (Exception ignored) {}
+                }
+                loaded.add(o);
+                urls.add(o.optString("video_url", ""));
                 int id = o.optInt("id", 0);
-                if (id >= nextId) nextId = id + 1;
+                if (id >= maxId) maxId = id;
             }
+            records.addAll(loaded);
+            seenUrls.addAll(urls);
+            nextId = maxId + 1;
+            if (uuidMigrated) save(); // 固化迁移后的 uuid（此时 writable 仍为 true）
             Log.i("CastList", "Store loaded " + records.size() + " records");
         } catch (Exception e) {
-            Log.e("CastList", "Store load error: " + e.getMessage());
+            // build 50 (R3): 坏文件保护——置只读，保留损坏原件供人工恢复，
+            // 后续 save() 一律拒绝写入，避免把损坏内容当作最新状态覆盖回去。
+            writable = false;
+            Log.e("CastList", "Store load error (read-only mode): " + e.getMessage());
         } finally {
             if (r != null) try { r.close(); } catch (Exception ignored) {}
         }
     }
 
-    /** 原子写入磁盘 */
+    /** 原子写入磁盘（临时文件 → fsync → rename → 成功后才更新内存 rev） */
     private void save() {
+        if (!writable) { // build 50 (R3): 坏文件只读保护，绝不覆盖损坏原件
+            Log.e("CastList", "Store save skipped: read-only mode (corrupt file preserved)");
+            return;
+        }
         File tmp = new File(file.getPath() + ".tmp");
-        PrintWriter w = null;
+        FileOutputStream fos = null;
         boolean ok = false;
         try {
-            w = new PrintWriter(new OutputStreamWriter(new FileOutputStream(tmp), "UTF-8"));
-            w.print(new JSONArray(records).toString());
-            w.flush();
-            ok = !w.checkError(); // v42: PrintWriter 吞 IO 异常，必须显式检查
-            w.close();
-            if (ok && tmp.renameTo(file)) {
-                rev++; // v42: 仅在真正落盘成功后递增版本号
+            byte[] data = new JSONArray(records).toString().getBytes("UTF-8");
+            fos = new FileOutputStream(tmp);
+            fos.write(data);
+            fos.flush();
+            fos.getFD().sync(); // build 50 (R3): fsync 确保 rename 前数据真正落盘
+            fos.close();
+            fos = null;
+            ok = tmp.renameTo(file);
+            if (ok) {
+                rev++; // v42: 仅在真正落盘成功后递增版本号（R3 的 revision() 判定依赖此信号）
             } else {
-                ok = false;
                 Log.e("CastList", "Store save: renameTo failed");
             }
         } catch (Exception e) {
             Log.e("CastList", "Store save error: " + e.getMessage());
         } finally {
-            if (w != null) w.close();
+            if (fos != null) try { fos.close(); } catch (Exception ignored) {}
         }
         if (!ok) Log.e("CastList", "Store save FAILED — 数据未落盘，请勿断电");
     }
@@ -127,7 +155,12 @@ public class Store {
             return false;
         }
         seenUrls.add(url);
-        try { info.put("id", nextId); } catch (Exception e) { return false; }
+        try {
+            info.put("id", nextId);
+            // build 50 (R1): 不可复用标识——删除时校验它，杜绝「旧 id 指向新片」误删。
+            // UUID 与自增 id 无关，删掉最大 id 记录后即便 nextId 回退，也不会撞车。
+            info.put("uuid", UUID.randomUUID().toString());
+        } catch (Exception e) { return false; }
         nextId++;
         records.add(info);
         save();
