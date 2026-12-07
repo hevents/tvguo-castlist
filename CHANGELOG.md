@@ -11,6 +11,19 @@
 >
 > **源码一致性修复（`b0ecee0`）**：1.1 发布时漏同步 `Store.java` / `Poller.java` / `MainService.java`，导致从仓库源码编译的包缺少记录 `uuid`（`/api/deletefull` 必然返回 409、无法删除）及 build 49/50/57 的若干修复。已补齐并验证：用本仓库 `build.sh` 编译出的 `classes.dex` 与 v1.1 发布包**逐字节一致**（81964B）。**发布包本身无需重发。**
 
+### 稳定性与数据安全（外部审查 A02–A09，commit `db5bcb4`）
+
+> 这一批改动**未改下载文件名规则、未迁移任何旧文件**，属安全网性质；已随 TV 版部署到设备，手机端需重新扫码安装。**尚未重发 Release**（Release 仍只有 1.1 的整合 zip）。
+
+- **A03 续传完整性**：请求 Range 后必须拿到 `206` 且 `Content-Range` 起点与本地长度吻合；服务器忽略 Range 返回 `200` 时改写独立临时文件、成功后原子替换——不再把「旧片 + 完整新片」拼成一个文件还报「完成」
+- **A05 容器头魔数**：从头下载时嗅探前 16 字节，拦住把错误页标成 `video/mp4` 的源站（Content-Type 过滤可被伪造）；无法识别的容器一律放行，不误伤合法源
+- **A06 HLS 改名**：二次 `renameTo` 结果必须检查；失败即报错，旧成品要么完整保留、要么被完整替换，不再出现「旧片已删、新片没到位却报完成」
+- **A07 HEAD 只读**：写接口的 `HEAD` 请求返回 `405`，不再产生写入副作用（`GET` 仍是写入口，协议不变、不加鉴权）
+- **A02 同名安全网**：下载改用带记录 id 的临时文件 + 原子发布，「已完成」快路径只认本记录自己的文件（不再因同名 + 等长把别的影片当成已完成）；`/api/deletefull` 回传 `cascadeCount` / `cascadeTitles`；新增只读 `/api/deletepreview`，删除确认框明确列出将被连带删除的同名记录
+- **A04 写盘确认**：`save()` 返回是否真正落盘；`add` / `touch` / `fillMissing` / `setFavorite` 落盘失败即回滚内存，`deleteIds` 失败整体回滚并返回 0；新增 `lastSaveOk()` 取代「全局 revision 前后差值」判定（并发时会把失败误判成成功）
+- **A08 手机保存保护**：`ApiClient.download` 校验写入字节数与 `Content-Length`；MediaStore 与 legacy 两条路径都先写独立临时目标，校验通过才发布覆盖，失败时旧副本摘要保持不变
+- **A09 请求代次**：手机端 `loadData` / `loadFavs` 固定设备与请求代次，过期结果不再覆盖新结果
+
 ### 界面
 - **UI-4 工程化重构**：6 个页面的 HTML / CSS / JS 从 `WebServer.java` 内联字符串抽到 `apk_project/assets/ui/` 模板 + 公共 `panel.css` / `panel.js`；Java 由 3025 行减到 2243 行；新增 `/ui/panel.css`、`/ui/panel.js` 静态路由，HTML 模板只供内部渲染、不对外暴露
 - **外观颜色设置**：右上「🎨 外观」提供 6 套预设 + 自定义主色（自动派生其余配色），即时预览、取消 / Esc 回滚、保存后所有页面共用、可恢复默认；配色存 TV 端 `SharedPreferences`，服务端变量名白名单 + 6 位 hex 校验防 CSS 注入，`/api/settheme` 纳入 CSRF 写接口
