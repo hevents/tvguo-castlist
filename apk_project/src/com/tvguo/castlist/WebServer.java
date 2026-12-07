@@ -114,6 +114,8 @@ public class WebServer implements Runnable {
         if (base == null) base = ctx.getFilesDir();
         this.dlDir = new File(base, "downloads");
         if (!dlDir.exists()) dlDir.mkdirs();
+        // M1: 给旧记录补「实际落盘文件名」，只写字段、不动任何磁盘文件
+        migrateFileFields();
     }
 
     @Override
@@ -180,7 +182,7 @@ public class WebServer implements Runnable {
             if (r == null) continue;
             String title = r.optString("title", "");
             if (title.isEmpty() || "(无标题)".equals(title)) continue;
-            String fn = safeFilename(title) + ".mp4";
+            String fn = recFileName(r); // M1: 用记录实际文件名，不再按标题反推
             File f = new File(dlDir, fn);
             // 小于 100KB 的多半是下载中断的残片，跳过
             if (f.isFile() && f.length() > 100L * 1024) {
@@ -263,8 +265,8 @@ public class WebServer implements Runnable {
                 String fname = rec.optString("title", "video");
                 try {
                     String url = rec.optString("video_url", "");
-                    String title = rec.optString("title", "video");
-                    fname = safeFilename(title) + ".mp4";
+                    // M1: 按「实际文件名」下载。同名不同片自动另存为「标题 (2).mp4」，永不覆盖旧片。
+                    fname = allocFileName(id, rec);
                     // v17: 同文件名串行化。两个 id 指向同一视频时，后一个等前一个完成后
                     //      走 downloadProgressive 的 "already complete" 快路径，不再重写文件。
                     synchronized (lockFor(fname)) {
@@ -650,9 +652,141 @@ public class WebServer implements Runnable {
     }
 
     /**
-     * HHZ.3 D2: 收集「标题经 safeFilename 后指向同一文件」的全部记录 id。
+     * M1: 记录**实际落盘文件名**。
+     * 旧记录没有 file 字段时回退到老规则 safeFilename(title)+".mp4"，保证升级瞬间
+     * 面板/手机端不会突然显示「文件不存在」。
+     */
+    private static String recFileName(JSONObject r) {
+        if (r == null) return "video.mp4";
+        String f = r.optString("file", "");
+        if (f != null && !f.isEmpty()) return new File(f).getName(); // getName 防路径穿越
+        return safeFilename(r.optString("title", "video")) + ".mp4";
+    }
+
+    /** M1: 文件名分配锁——「读占用集合 → 选名 → 写回记录」必须是原子段，否则并发任务会选到同一个名字 */
+    private final Object fileAllocLock = new Object();
+
+    /**
+     * M1: 为记录分配实际落盘文件名，并把结果写回记录。
+     *
+     * 规则：
+     *  - 记录已有 file 字段 → 直接沿用（重试下载绝不换名、绝不覆盖别人）
+     *  - 目标名未被任何其它记录占用 → 用 safeFilename(title)+".mp4"，conflict=false
+     *  - 已被占用（同名不同片）→ 另存为「标题 (2).mp4」「(3)」…，conflict=true
+     *
+     * 判定用「其它记录的 file 字段」而不是内容哈希：Poller 本来就按 video_url 去重，
+     * 所以标题同名而 URL 不同必然是两部不同的片，这个信号是白送的。
+     * 序号名在磁盘上也不能已存在，避免覆盖手工拷入 / WebDAV 写入的文件。
+     */
+    private String allocFileName(final String id, final JSONObject rec) {
+        String cur = rec.optString("file", "");
+        if (cur != null && !cur.isEmpty()) return new File(cur).getName();
+        String base = safeFilename(rec.optString("title", "video")) + ".mp4";
+        String stem = base.substring(0, base.length() - 4);
+        String cand;
+        boolean conflict;
+        synchronized (fileAllocLock) {
+            Set<String> taken = new HashSet<String>();
+            JSONArray all = store.all();
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject r = all.optJSONObject(i);
+                if (r == null) continue;
+                if (String.valueOf(r.optInt("id")).equals(id)) continue;
+                taken.add(recFileName(r));
+            }
+            if (!taken.contains(base)) {
+                cand = base;
+                conflict = false;
+            } else {
+                int n = 1;
+                cand = base;
+                while (taken.contains(cand) || new File(dlDir, cand).exists()) {
+                    n++;
+                    cand = stem + " (" + n + ").mp4";
+                    if (n > 999) throw new IllegalStateException("同名文件过多，无法分配序号名");
+                }
+                conflict = true;
+            }
+            if (!store.setFile(id, cand, conflict)) {
+                Log.w("CastList", "M1: file 字段落盘失败 #" + id + "，本次仍按 " + cand + " 下载");
+            }
+            if (conflict) {
+                Log.w("CastList", "M1 同名冲突：记录 #" + id + " 另存为 " + cand + "（原名 " + base + " 已被占用）");
+            }
+        }
+        return cand;
+    }
+
+    /**
+     * M1: 启动时为旧记录补 file / conflict 字段。**只写字段，不移动、不删除任何磁盘文件。**
+     *
+     * 按 id 升序先到先得：同名的第一条记录认领 safeFilename(title)+".mp4"（哪怕磁盘上
+     * 已有这个名字的遗留文件，也按老行为认领它），后续同名记录分配「标题 (2).mp4」并打
+     * conflict 标记。这样历史遗留的「多条记录共用一个文件名」被拆开，但一个字节都不丢——
+     * 被拆出去的记录只是显示「未下载」，可以重新下载到自己的新名字。
+     */
+    private void migrateFileFields() {
+        try {
+            synchronized (fileAllocLock) {
+                JSONArray all = store.all();
+                List<JSONObject> recs = new ArrayList<JSONObject>();
+                for (int i = 0; i < all.length(); i++) {
+                    JSONObject r = all.optJSONObject(i);
+                    if (r != null) recs.add(r);
+                }
+                Collections.sort(recs, new Comparator<JSONObject>() {
+                    public int compare(JSONObject a, JSONObject b) {
+                        return Integer.compare(a.optInt("id", 0), b.optInt("id", 0));
+                    }
+                });
+                Set<String> taken = new HashSet<String>();
+                List<String> ids = new ArrayList<String>();
+                List<String> names = new ArrayList<String>();
+                List<Boolean> confs = new ArrayList<Boolean>();
+                for (JSONObject r : recs) {
+                    String cur = r.optString("file", "");
+                    if (cur != null && !cur.isEmpty()) {
+                        taken.add(new File(cur).getName());
+                        continue;
+                    }
+                    String base = safeFilename(r.optString("title", "video")) + ".mp4";
+                    String stem = base.substring(0, base.length() - 4);
+                    String cand = base;
+                    boolean conflict = false;
+                    if (taken.contains(base)) {
+                        int n = 1;
+                        while (taken.contains(cand) || new File(dlDir, cand).exists()) {
+                            n++;
+                            cand = stem + " (" + n + ").mp4";
+                            if (n > 999) break;
+                        }
+                        conflict = true;
+                    }
+                    taken.add(cand);
+                    ids.add(String.valueOf(r.optInt("id")));
+                    names.add(cand);
+                    confs.add(Boolean.valueOf(conflict));
+                }
+                if (ids.isEmpty()) return;
+                if (store.setFiles(ids, names, confs)) {
+                    int c = 0;
+                    for (Boolean b : confs) if (b.booleanValue()) c++;
+                    Log.i("CastList", "M1 迁移完成：" + ids.size() + " 条记录补 file 字段，"
+                            + c + " 条因同名被拆为另存");
+                }
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "migrateFileFields: " + e.getMessage());
+        }
+    }
+
+    /**
+     * HHZ.3 D2: 收集「指向同一个文件」的全部记录 id。
      * 预览（/api/deletepreview）与提交（/api/deletefull）必须走**同一个**实现，
      * 否则两边算出的范围不一致，确认框就成了摆设。
+     *
+     * M1: 判定依据从「标题经 safeFilename 后同名」改为「记录的实际文件名相同」。
+     * 同名但已另存为「标题 (2).mp4」的记录不再被牵连，级联范围回到「真正共享一个文件」。
      * @param titlesOut 可为 null；非 null 时顺带填入每条记录的原始标题
      */
     private List<String> collectCascadeIds(String fn, JSONArray titlesOut) {
@@ -661,7 +795,7 @@ public class WebServer implements Runnable {
         for (int i = 0; i < all.length(); i++) {
             JSONObject r = all.optJSONObject(i);
             if (r == null) continue;
-            if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) {
+            if (fn.equals(recFileName(r))) {
                 ids.add(String.valueOf(r.optInt("id")));
                 if (titlesOut != null) {
                     try { titlesOut.put(r.optString("title", "")); } catch (Exception ignored) {}
@@ -935,7 +1069,7 @@ public class WebServer implements Runnable {
 
     /**
      * v18: 判断某个已下载文件是否被收藏。
-     * 下载文件名规则是 safeFilename(title)+".mp4"，反查收藏记录即可。
+     * M1: 按记录的实际文件名（file 字段）反查，不再按标题反推。
      */
     private boolean isFavoriteFile(File f) {
         // v21: 复用预计算集合，避免每次遍历全部记录（旧实现 224×407 导致 /api/files 慢 14 秒）
@@ -1159,7 +1293,7 @@ public class WebServer implements Runnable {
                     sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
                     return;
                 }
-                String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+                String fn = recFileName(rec);
                 JSONArray titles = new JSONArray();
                 List<String> ids = collectCascadeIds(fn, titles);
                 File pf = new File(dlDir, new File(fn).getName());
@@ -1171,8 +1305,8 @@ public class WebServer implements Runnable {
 
             } else if (path.equals("/api/deletefull")) {
                 // v31: 完整删除（级联）—— 删下载文件 + 所有指向该文件的播放历史记录。
-                // 同一视频多次投屏会产生多条记录，但下载文件名相同（safeFilename(title)+".mp4"）。
-                // 只删一条会留下"有记录没文件"的孤儿；这里按文件名把所有关联记录一起删掉。
+                // M1: 关联依据是记录的实际文件名（file 字段）。同名但已另存为「标题 (2).mp4」
+                // 的记录不会被牵连，级联范围只覆盖真正共享同一个文件的记录。
                 String id = param(query, "id");
                 JSONObject rec = store.find(id);
                 if (rec == null) {
@@ -1190,7 +1324,7 @@ public class WebServer implements Runnable {
                             + "\"msg\":\"列表已更新，请刷新后重试（避免误删新视频）\"}");
                     return;
                 }
-                String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+                String fn = recFileName(rec);
                 File f = new File(dlDir, new File(fn).getName()); // getName 防路径穿越
 
                 // 遍历全部记录，收集所有指向同一文件的 id（标题经 safeFilename 后同名即视为同一文件）
@@ -1258,7 +1392,7 @@ public class WebServer implements Runnable {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject r = arr.optJSONObject(i);
                     if (r == null) continue;
-                    String fn = safeFilename(r.optString("title", "video")) + ".mp4";
+                    String fn = recFileName(r);
                     if (fn.equals(name) && store.setFavorite(String.valueOf(r.optInt("id")), want)) n++;
                 }
                 // n=0 表示该文件没有对应投屏记录（手工拷入等），无法标记收藏，前端会提示
@@ -2093,7 +2227,7 @@ public class WebServer implements Runnable {
                 String dur = r.optString("duration", "");
                 JSONObject job = jobs.get(id);
                 String st = job == null ? "" : job.optString("status", "");
-                File saved = new File(dlDir, safeFilename(rawTitle) + ".mp4");
+                File saved = new File(dlDir, recFileName(r)); // M1: 实际文件名
                 boolean hasFile = saved.isFile() && saved.length() > 0;
                 String actions;
                 String state;
@@ -2120,6 +2254,10 @@ public class WebServer implements Runnable {
                     state = "未下载";
                 }
                 if (!dur.isEmpty()) state += " · " + dur;
+                // M1: 同名不同片被另存时明确标出，文件名旁可见，不靠通知
+                if (r.optBoolean("conflict", false)) {
+                    state = "⚠️ 同名另存为 " + esc(recFileName(r)) + " · " + state;
+                }
                 boolean faved = r.optBoolean("favorite", false);
                 String favBtn = "<a class=\"btn fav" + (faved ? " on" : "") + "\" "
                         + "href=\"/api/favorite?id=" + id + "&on=" + (faved ? 0 : 1)
@@ -2237,8 +2375,8 @@ public class WebServer implements Runnable {
         Collections.sort(favs, new Comparator<JSONObject>() {
             public int compare(JSONObject a, JSONObject b) {
                 if (byName) {
-                    String na = safeFilename(a.optString("title", "")) + ".mp4";
-                    String nb = safeFilename(b.optString("title", "")) + ".mp4";
+                    String na = recFileName(a);
+                    String nb = recFileName(b);
                     return na.compareToIgnoreCase(nb);
                 }
                 // 默认按收藏时间倒序（新的在前）
@@ -2252,10 +2390,11 @@ public class WebServer implements Runnable {
             for (String k : keys) {
                 try { o.put(k, r.opt(k)); } catch (Exception ignored) {}
             }
-            String fn = safeFilename(r.optString("title", "video")) + ".mp4";
+            String fn = recFileName(r);
             File f = new File(dlDir, fn);
             try {
                 o.put("file", fn);
+                o.put("conflict", r.optBoolean("conflict", false)); // M1: 同名另存标记
                 o.put("downloaded", f.isFile());
                 o.put("size", f.isFile() ? f.length() : 0);
             } catch (Exception ignored) {}
@@ -2275,7 +2414,7 @@ public class WebServer implements Runnable {
         for (int i = 0; i < arr.length(); i++) {
             JSONObject r = arr.optJSONObject(i);
             if (r != null && r.optBoolean("favorite", false)) {
-                set.add(safeFilename(r.optString("title", "video")) + ".mp4");
+                set.add(recFileName(r)); // M1: 收藏按实际文件名匹配
             }
         }
         return set;

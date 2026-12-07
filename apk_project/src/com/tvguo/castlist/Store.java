@@ -342,6 +342,62 @@ public class Store {
         return null;
     }
 
+    /**
+     * M1: 批量写入「实际落盘文件名 file」与「同名另存标记 conflict」，只落盘一次。
+     * 迁移旧记录时可能有上百条，逐条 save() 会反复 fsync，这里一次提交。
+     * A04: 落盘失败整体回滚，绝不出现「内存已改、磁盘没改」。
+     * @return 是否落盘成功
+     */
+    public synchronized boolean setFiles(List<String> ids, List<String> names, List<Boolean> conflicts) {
+        if (ids == null || ids.isEmpty()) return true;
+        if (names == null || conflicts == null
+                || names.size() != ids.size() || conflicts.size() != ids.size()) return false;
+        List<JSONObject> recs = new ArrayList<JSONObject>();
+        List<String> oldFiles = new ArrayList<String>();
+        List<Boolean> oldConfs = new ArrayList<Boolean>();
+        for (int i = 0; i < ids.size(); i++) {
+            JSONObject o = find(ids.get(i));
+            if (o == null) {
+                Log.w("CastList", "setFiles: 记录不存在 #" + ids.get(i));
+                return false;
+            }
+            recs.add(o);
+            oldFiles.add(o.optString("file", ""));
+            oldConfs.add(Boolean.valueOf(o.optBoolean("conflict", false)));
+        }
+        try {
+            for (int i = 0; i < recs.size(); i++) {
+                recs.get(i).put("file", names.get(i));
+                recs.get(i).put("conflict", conflicts.get(i).booleanValue());
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "setFiles: " + e.getMessage());
+            return false;
+        }
+        if (!save()) {
+            try {
+                for (int i = 0; i < recs.size(); i++) {
+                    recs.get(i).put("file", oldFiles.get(i));
+                    recs.get(i).put("conflict", oldConfs.get(i).booleanValue());
+                }
+            } catch (Exception ignored) {}
+            Log.e("CastList", "setFiles rolled back: 落盘失败");
+            return false;
+        }
+        return true;
+    }
+
+    /** M1: 单条记录写 file / conflict（下载前分配文件名时用） */
+    public synchronized boolean setFile(String id, String name, boolean conflict) {
+        List<String> ids = new ArrayList<String>();
+        List<String> names = new ArrayList<String>();
+        List<Boolean> confs = new ArrayList<Boolean>();
+        ids.add(id);
+        names.add(name);
+        confs.add(Boolean.valueOf(conflict));
+        return setFiles(ids, names, confs);
+    }
+
     // ===== v18: 收藏 =====
     // 收藏状态直接写在记录 JSON 里（favorite=true/false + fav_date 收藏时间），
     // 好处：随 /api/export 导出、随 cast_playlist.json 落盘，重装/重启都保留；

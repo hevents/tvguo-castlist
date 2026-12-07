@@ -776,9 +776,21 @@ public class MainActivity extends Activity {
         return cleaned;
     }
 
+    /**
+     * M1: 记录**实际落盘文件名**。同名不同片在电视端会另存为「标题 (2).mp4」，
+     * 手机端必须读记录里的 file 字段，否则会去请求一个不存在的旧名字。
+     * 旧记录没有 file 字段时回退到标题规则，保证升级后仍能正常播放/下载。
+     */
+    private static String recFileName(JSONObject r) {
+        if (r == null) return "video.mp4";
+        String f = r.optString("file", "");
+        if (f != null && !f.isEmpty()) return new File(f).getName(); // getName 防路径穿越
+        return safeFilename(r.optString("title", "video")) + ".mp4";
+    }
+
     /** 播放：让电视果系统播放器播已下载文件 */
     private void tvPlay(final JSONObject rec) {
-        final String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+        final String fn = recFileName(rec);
         if (!files.containsKey(fn) && !rec.optBoolean("downloaded", false)) {
             toast("该视频还没下载到电视果，请先在网页投屏或点「下载」");
             return;
@@ -848,7 +860,7 @@ public class MainActivity extends Activity {
      * 同名文件一律覆盖，覆盖前 toast 提示；新建条目写失败时会清理残留，避免媒体库留 0 字节垃圾。
      */
     private void downloadToPhone(final JSONObject rec) {
-        final String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+        final String fn = recFileName(rec);
         if (!files.containsKey(fn) && !rec.optBoolean("downloaded", false)) {
             toast("该视频还没下载到电视果，无法转存到手机");
             return;
@@ -1026,11 +1038,11 @@ public class MainActivity extends Activity {
     /** 级联删除：删文件 + 所有指向同一文件的播放历史（确认框显示将删除的条目数） */
     private void deleteFull(final JSONObject rec) {
         final String title = rec.optString("title", "视频");
-        final String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+        final String fn = recFileName(rec);
         // 本地先算同文件的记录条数，给用户明确提示
         int cnt = 0;
         for (JSONObject r : records) {
-            if (fn.equals(safeFilename(r.optString("title", "video")) + ".mp4")) cnt++;
+            if (fn.equals(recFileName(r))) cnt++;
         }
         final int count = cnt;
         new AlertDialog.Builder(this)
@@ -1103,12 +1115,14 @@ public class MainActivity extends Activity {
             tvTitle.setTextColor(theme.ink);
             item.addView(tvTitle);
 
-            String fn = safeFilename(rec.optString("title", "video")) + ".mp4";
+            String fn = recFileName(rec);
             Long size = files.get(fn); // 有体积记录即表示电视果上确有该文件
             boolean has = size != null || rec.optBoolean("downloaded", false);
             TextView meta = new TextView(MainActivity.this);
             String extra = favMode && rec.has("fav_date")
                     ? " · 收藏于 " + rec.optString("fav_date", "") : "";
+            // M1: 同名不同片被另存时明确标出，不靠通知
+            if (rec.optBoolean("conflict", false)) extra = " · ⚠️同名另存" + extra;
             // v1.3: 「已下载」后追加文件体积，方便在下载到手机前判断文件多大
             String dl = has
                     ? (" · 已下载" + (size != null && size > 0 ? " " + formatSize(size) : ""))
