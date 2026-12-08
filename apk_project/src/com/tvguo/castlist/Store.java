@@ -328,10 +328,16 @@ public class Store {
         catch (Exception e) { return new JSONArray(); }
     }
 
-    /** 按 id 查记录 */
+    /** 按 id 查记录。复审 P1-2: 返回深拷贝——synchronized 锁在 return 时释放，
+     *  旧实现把内部活对象交给锁外的调用方，Poller 的 touch/fillMissing 与下载线程
+     *  并发读写同一个 JSONObject（内部普通 LinkedHashMap），可能读到中间态或 CME。
+     *  写回必须走 setFile()/setFiles()/add() 等同步方法。 */
     public synchronized JSONObject find(String id) {
         for (JSONObject o : records) {
-            if (String.valueOf(o.optInt("id")).equals(id)) return o;
+            if (String.valueOf(o.optInt("id")).equals(id)) {
+                try { return new JSONObject(o.toString()); }
+                catch (Exception e) { return null; }
+            }
         }
         return null;
     }

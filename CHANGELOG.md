@@ -3,6 +3,39 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.2.1 — 2026-12-08
+
+对应内部构建 `build 72`（网页徽标 `build 72`），`versionCode=4` / `versionName=1.2.1`（TV 与手机统一）。
+**来源**：第四份独立复审（`电视果-代码审查报告-2026-12-08-独立复审.md`），P0 1 项 + P1 4 项 + P2 11 项 + P3 若干，逐条核实后落地 16 项。
+
+### 🔴 P0 止血（必须升级）
+- **P0-1 `jobPut()` 自我递归**：1.2 引入的 CR-06 同步辅助里 `jobPut()` 内部调用了 `jobPut()` 而非 `job.put()`，第一次写 job 就抛 `StackOverflowError`（继承 `Error`，`catch(Exception)` 兜不住）→ 普通 mp4 下载线程直接死亡、job 永久停在 `downloading`。1.2.1 改为 `job.put()`。**真机实证：id=5 的 168097632 B mp4 从 5% 一路下到 `done/100%`，文件长度与远端 Content-Length 完全一致**。
+
+### P1 高优先级
+- **P1-1 空间清理误删在途临时文件**：`ensureSpace()` 原来只排除目标文件与收藏，会把其它任务的 `.part.*`/`.restart`/`.old` 一并删除；续传时若文件在「算 exist」与「打开文件」之间被删，会发布截断文件还报完成。新增 `activePartFiles` 集合 + `isTransientFile()` 双重保护，打开续传文件后复核 `channel.size()==base`，不符即整份重下
+- **P1-2 `Store.find()` 返回活对象**：锁在 return 时释放，调用方拿到内部 `JSONObject` 与 Poller 的 `touch/fillMissing` 并发读写。改为返回深拷贝；`allocFileName()` 写回走 `store.setFile()`
+- **P1-3（部分）DNS Rebinding 防护**：写接口增加 Host 白名单（只接受本机网卡 IP / localhost + 端口 18090），挡住 `evil.example` 解析到内网 IP 的绕过。**鉴权 / token / 改 POST 未做**（既定禁区）；无 Origin / 无 Host 的手机 App、curl、DLNA、WebDAV 零配置链路照常放行
+- **P1-4 Android 6–9 存储权限**： Manifest 声明 `WRITE_EXTERNAL_STORAGE maxSdk=28` 但从未 `requestPermissions`，`downloadLegacy()` 必然 EACCES。新增 API 23–28 运行时申请 + 回调续跑
+
+### P2 中优先级
+- **P2-1 HEAD 返回完整正文**：`serveFile`/`sendBytes`/`sendJson` 统一按 `headOnly` 跳过正文（Content-Length 保留）。实测 HEAD 大文件头 265B / 正文 0B
+- **P2-2 `startDownload` check-then-act 竞态**：改用 `jobs.putIfAbsent(id, j)` 原子占位，done/error 允许重试替换
+- **P2-3 临时文件混入列表/统计**：`filesJson()`/`downloadBytes()`/`fileCount()` 统一过滤 `isTransientFile()`
+- **P2-4 WebDAV href 空格变 `+`**：URL **路径**里 `+` 是字面加号，Windows 资源管理器打不开「标题 (2).mp4」。改为 `%20`（实测 16 个空格文件名全部 `%20`、0 个 `+`）
+- **P2-5 APK 整包进内存**：外置覆盖包改为流式输出（assets 内置包仅 41KB，保留 readAsset 避免 aapt 压缩导致 `openFd()` 404）
+- **P2-6 `Poller.TAG_PATTERNS` HashMap 竞态**：改 `ConcurrentHashMap`（poll 与 resume 两线程共用）
+- **P2-7 无元数据每 10 秒 fsync**：同一 URI 且进度连续时不再要求 title/duration 非空，避免持续磨损 eMMC
+- **P2-8 WebServer 启停竞态**：`run()` 绑定端口后再查一次 `running`，已停止立即关闭退出
+- **P2-9 HLS**：去掉双层 `.part` 孤儿命名；分片失败重试 2 次 + 截断已写字节；校验分片 Content-Type（拒绝 HTML 错误页）。**fMP4 `EXT-X-MAP` 与 TS 存 `.mp4` 未做**（结构性改动）
+- **P2-10 手机下载未固定快照**：`downloadToPhone()` 固定 `ApiClient` 并传入两个下载方法
+- **P3-3** `status.html` 的上传轮询定时器纳入 `__pageTimers`；**P3-5** APK 安装后删除 500MB 缓存；**P3-12** 探测失败递增代次防晚到回调复活列表
+
+### 未做（既定禁区 / 结构性风险）
+鉴权 / token / 改 POST、有界线程池与统计缓存、合并 `save()`、ViewHolder、删 `SettingsLauncherActivity`、强制环境变量口令（会破坏签名兼容）、fMP4 `EXT-X-MAP`、TS 容器改名。
+
+### 升级注意
+覆盖安装不删记录 / 收藏 / 文件，但会重置 `WRITE_SECURE_SETTINGS`（adb 路需重新 `pm grant`）。手机端需**重新扫码安装**（第 6 次）。
+
 ## 1.2.0 — 2026-12-08
 
 对应内部构建 `build 71`（网页徽标 `build 71`）。以下为自 1.1.0 起的增量。

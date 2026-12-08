@@ -10,6 +10,7 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.content.pm.PackageManager;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.MediaStore;
@@ -106,6 +107,9 @@ public class MainActivity extends Activity {
     // build 51 (R8): 在途「保存到手机」的文件名（静态，跨旋转保留）；空 = 无在途保存
     // CR-17: 旧实现是单个 volatile String 槽位，两个并发「下载到手机」会互相覆盖状态提示
     // （下载本身互不影响，只是提示错乱）。改为线程安全的文件名集合。
+    // 复审 P1-4: Android 6-9 写公共目录需运行时授权；申请期间暂存待下载文件名
+    private static final int REQ_STORAGE = 1001;
+    private static volatile String sPendingSave = null;
     private static final Set<String> sSavingFiles =
             Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
@@ -563,6 +567,10 @@ public class MainActivity extends Activity {
                         if (ip == null) {
                             tvIp = null;
                             api = null;
+                            // 复审 P3-12: 递增代次，让失败前已发出的 loadData/loadFavs 回调作废，
+                            // 否则晚到的结果会把"未连接"状态的列表重新填满。
+                            dataGen++;
+                            favGen++;
                             // 探测失败时清掉待恢复状态，避免下次连上后跳到旧位置
                             pendingTab = -1;
                             pendingListPos = -1;
@@ -886,16 +894,50 @@ public class MainActivity extends Activity {
             toast("该视频还没下载到电视果，无法转存到手机");
             return;
         }
+        // 复审 P1-4: API 23-28 的 WRITE_EXTERNAL_STORAGE 是危险权限，
+        // Manifest 声明了但代码从未 requestPermissions → downloadLegacy() 必然 EACCES。
+        if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28
+                && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+            sPendingSave = fn;
+            requestPermissions(
+                    new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+            return;
+        }
         toast("开始下载到手机：" + fn);
         // build 51 (R8): 记录跨旋转的在途保存状态；完成/失败后清除并刷新状态栏
+        startSaveToPhone(fn);
+    }
+
+    /** 复审 P1-4: Android 6-9 存储权限申请回调——同意则续跑，拒绝则给出明确提示 */
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_STORAGE) return;
+        String fn = sPendingSave;
+        sPendingSave = null;
+        if (fn == null) return;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            toast("已获得存储权限，开始下载：" + fn);
+            startSaveToPhone(fn);
+        } else {
+            toast("未授权存储权限，无法保存到手机（Android 9 及以下需要）");
+        }
+    }
+
+    /** 把真正的下载任务投递到线程池（供正常入口与权限回调共用） */
+    private void startSaveToPhone(final String fn) {
         sSavingFiles.add(fn); // CR-17: 多槽位
         updateStatus();
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (Build.VERSION.SDK_INT >= 29) downloadViaMediaStore(fn);
-                    else downloadLegacy(fn);
+                    // 复审 P2-10: 固定快照，避免下载途中 api 被重新探测替换、
+                    // 请求打到另一台设备而文件名来自旧设备。
+                    final ApiClient c = api;
+                    if (Build.VERSION.SDK_INT >= 29) downloadViaMediaStore(fn, c);
+                    else downloadLegacy(fn, c);
                 } catch (Exception e) {
                     toast("下载失败：" + e.getMessage());
                 } finally {
@@ -909,7 +951,7 @@ public class MainActivity extends Activity {
     }
 
     /** Android 10+：用 MediaStore 写公共 Movies，IS_PENDING 防止播放器读到写了一半的文件 */
-    private void downloadViaMediaStore(String fn) throws Exception {
+    private void downloadViaMediaStore(String fn, ApiClient c) throws Exception {
         ContentResolver cr = getContentResolver();
         Uri collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
 
@@ -946,7 +988,7 @@ public class MainActivity extends Activity {
             os = cr.openOutputStream(uri);
             if (os == null) throw new IOException("无法打开 Movies 输出流");
             // ApiClient.download 现在会在长度不符时抛异常，不会把短读当成功
-            written = api.download(fn, os, null);
+            written = c.download(fn, os, null);
         } catch (Exception e) {
             try { cr.delete(uri, null, null); } catch (Exception ignored) { }
             throw e; // 旧片保持原样
@@ -990,7 +1032,7 @@ public class MainActivity extends Activity {
     }
 
     /** Android 9 及以下：直接写公共 Movies 文件，再通知媒体扫描登记进媒体库 */
-    private void downloadLegacy(String fn) throws Exception {
+    private void downloadLegacy(String fn, ApiClient c) throws Exception {
         File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES);
         if (dir == null) throw new IOException("无法获取 Movies 目录");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建 Movies 目录");
@@ -1005,7 +1047,7 @@ public class MainActivity extends Activity {
         final long written;
         FileOutputStream fos = new FileOutputStream(part);
         try {
-            written = api.download(fn, fos, null);
+            written = c.download(fn, fos, null);
         } catch (Exception e) {
             try { fos.close(); } catch (Exception ignored) { }
             try { if (part.exists() && !part.delete()) Log.w("CastMobile", "part cleanup failed"); }

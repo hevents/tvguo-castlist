@@ -9,6 +9,7 @@ import java.io.*;
 import java.net.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.*;
 
 /**
@@ -93,7 +94,11 @@ public class Poller implements Runnable {
             boolean sameSession = posSec >= 0 && lastPosSec >= 0
                     && posSec >= lastPosSec && posSec - lastPosSec <= 20;
             boolean fallbackQuiet = posSec < 0 && nowMs - lastFallbackTouch < 60000L;
-            if ((sameSession || fallbackQuiet) && !title.isEmpty() && !duration.isEmpty()) return;
+            // 复审 P2-7: 旧实现还要求 title/duration 都非空才 return；部分源（开机早期、
+            // 某些直播）常年拿不到这两个字段 → 每 10 秒一次 add→touch→save→fsync，
+            // 白白磨损 eMMC 且让 SSE 版本号不停跳。同一 URI 且进度连续本身就足以判定同一会话，
+            // 元数据缺失不再作为"必须重复 touch"的理由（首次入库仍由 uri.equals(lastUri) 为假保证）。
+            if (sameSession || fallbackQuiet) return;
         }
 
         JSONObject info = new JSONObject();
@@ -196,7 +201,10 @@ public class Poller implements Runnable {
     }
 
     /** v44: 固定几个标签的 Pattern 缓存，避免每次轮询重新编译 */
-    private static final Map<String, Pattern> TAG_PATTERNS = new HashMap<String, Pattern>();
+    // 复审 P2-6: poll 线程与 resume 线程都会调用 match()，HashMap 并发 get/put
+    // 无内存可见性保证；标签集合固定（无界增长风险为零），直接预编译更简单，
+    // 这里最小改动为 ConcurrentHashMap。
+    private static final Map<String, Pattern> TAG_PATTERNS = new ConcurrentHashMap<String, Pattern>();
 
     /** 正则取 XML 标签内容（支持带属性的标签，如 &lt;res ...&gt;） */
     private static String match(String xml, String tag) {

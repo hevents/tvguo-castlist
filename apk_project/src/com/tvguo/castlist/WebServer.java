@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 71";
+    private static final String BUILD_TAG = "build 72";
     /** UI-4: 模板缓存——assets/ui/ 下文件只读一次；Java8 非静态内部类不能放 static，故放外层类 */
     private static final Map<String, String> UI_CACHE = new ConcurrentHashMap<>();
     /** UI-4: 模板占位符 {{KEY}}，一次性替换，注入内容不再二次解析 */
@@ -82,6 +82,10 @@ public class WebServer implements Runnable {
     private final Store store;
     private final File dlDir;
     private final Map<String, JSONObject> jobs = new ConcurrentHashMap<>();
+    // 复审 P1-1: 正在下载的临时文件集合。ensureSpace() 绝不能删别人的 .part/.restart/.old，
+    // 否则并发下载互杀、甚至把截断文件发布成完成态。文件名在下载线程进入时登记、退出时移除。
+    private final Set<String> activePartFiles = Collections.newSetFromMap(
+            new ConcurrentHashMap<String, Boolean>());
 
     // ===== CR-06: job 对象跨线程读写同步 =====
     // ConcurrentHashMap 只保证 map 结构线程安全，值里的 JSONObject 内部是普通 LinkedHashMap。
@@ -92,7 +96,10 @@ public class WebServer implements Runnable {
     private static void jobPut(JSONObject job, String key, Object val) {
         if (job == null) return;
         synchronized (job) {
-            jobPut(job, key, val);
+            // 复审 P0-1: 这里曾误写成 jobPut(job, key, val) 自我递归，
+            // 第一次写 job 就 StackOverflowError（Error 不被 catch(Exception) 兜住），
+            // 下载线程直接死亡、job 永久停在 downloading。必须是 job.put()。
+            try { job.put(key, val); } catch (Exception ignored) {}
         }
     }
 
@@ -163,6 +170,14 @@ public class WebServer implements Runnable {
         running = true;
         try {
             server = new ServerSocket(PORT);
+            // 复审 P2-8: stop() 可能已在此线程尚未绑定时执行过（server 当时为 null）。
+            // 绑定成功后再查一次标志，若已停止立刻关闭并退出，避免旧实例占住 18090。
+            if (!running) {
+                server.close();
+                server = null;
+                Log.w("CastList", "HTTP server stopped during startup, released port");
+                return;
+            }
             Log.i("CastList", "HTTP server listening on 0.0.0.0:" + PORT);
             Log.i("CastList", "download dir: " + dlDir.getAbsolutePath());
             while (running) {
@@ -183,6 +198,8 @@ public class WebServer implements Runnable {
         running = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         pool.shutdownNow();
+        // 复审 P2-8: stop() 在 run() 之前执行时 server 为 null，run() 里的二次检查
+        // 会自行 close 并退出；这里不 join（MainService.onDestroy 在主线程，join 会阻塞 ANR）。
     }
 
     /**
@@ -280,10 +297,8 @@ public class WebServer implements Runnable {
      * v12：HEAD 探测真实长度避免 HTTP 416；416 自动删残片重下；HLS(m3u8) 走分片合并。
      */
     public void startDownload(final String id, final JSONObject rec) {
-        // 防重复：同一 id 正在下载就直接忽略（自动+手动并发时的双保险）
-        JSONObject cur = jobs.get(id);
-        if (cur != null && "downloading".equals(jobStatus(cur))) return; // CR-06: 同步读
-
+        // 复审 P2-2: 原实现是 check-then-act（jobs.get → jobs.put），Poller 自动下载
+        // 与用户手点并发时两个线程都可能看到 null 而各自启动，写同一个 .part 并把 job 互相覆盖。
         JSONObject j = new JSONObject();
         try {
             j.put("status", "downloading");
@@ -297,7 +312,13 @@ public class WebServer implements Runnable {
             j.put("retry", 0);
             j.put("retrying", false);
         } catch (Exception ignored) {}
-        jobs.put(id, j);
+        // putIfAbsent 原子占位：只有一个线程能成功发布 job，另一个立即返回。
+        // 已 done/error 的旧任务允许被新任务替换（用户主动重试语义）。
+        JSONObject prev = jobs.putIfAbsent(id, j);
+        if (prev != null) {
+            if ("downloading".equals(jobStatus(prev))) return;
+            jobs.put(id, j); // 旧任务已结束 → 替换
+        }
 
         // CR-07: pool.execute 在 try 之外，服务 stop()（pool.shutdownNow()）与重建竞态时
         // 会抛 RejectedExecutionException 且无人捕获 → job 永远停在 "downloading"，
@@ -315,6 +336,9 @@ public class WebServer implements Runnable {
                     // v17: 同文件名串行化。两个 id 指向同一视频时，后一个等前一个完成后
                     //      走 downloadProgressive 的 "already complete" 快路径，不再重写文件。
                     synchronized (lockFor(fname)) {
+                        // 复审 P1-1: 登记所有可能的临时文件名，ensureSpace() 一律跳过
+                        activePartFiles.add(fname + ".part." + id);
+                        activePartFiles.add(fname + ".part." + id + ".restart");
                         File finalOut = new File(dlDir, fname);
                         // A02 安全网：写入带记录 id 的临时文件，完成后再原子发布到正式名。
                         // 好处 ① 两个同名不同片的任务各写各的，不会交错损坏；
@@ -366,6 +390,8 @@ public class WebServer implements Runnable {
                     jobs.put(id, err);
                     Log.w("CastList", "download fail: " + e.getMessage());
                 } finally {
+                    activePartFiles.remove(fname + ".part." + id);
+                    activePartFiles.remove(fname + ".part." + id + ".restart");
                     // v17: 锁对象常驻 map（同名复用），这里不 remove，避免等待线程拿到不同锁
                 }
             }
@@ -635,6 +661,18 @@ public class WebServer implements Runnable {
             try {
                 is = conn.getInputStream();
                 fos = new FileOutputStream(target, base > 0);
+                // 复审 P1-1: exist 来自此前 out.length()，若这期间临时文件被清理/替换，
+                // append 模式会静默从 0 开始写，而 total 仍从 base 起算 → 发布截断文件还报完成。
+                // 打开后立即复核实际长度，不符就整份重下。
+                if (fos.getChannel().size() != base) {
+                    fos.close();
+                    fos = null;
+                    Log.w("CastList", "resume target changed before open (expected " + base
+                            + "), restart from scratch: " + target.getName());
+                    conn.disconnect();
+                    conn = null;
+                    return doHttpDownload(url, out, 0, j);
+                }
                 byte[] buf = new byte[65536];
                 int n;
                 long total = base;
@@ -1087,8 +1125,11 @@ public class WebServer implements Runnable {
         Log.i("CastList", "HLS segments: " + segs.size());
 
         ensureSpace(segs.size() * 2L * 1024 * 1024, out); // 粗估：每分片 2MB 预检
-        // v13: 临时文件名带任务 id——两个同标题 HLS 并发时各写各的，不互相破坏
-        File tmp = new File(dlDir, safeFilename(out.getName()) + ".part." + taskId);
+        // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
+        // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
+        // cleanupPartFiles()/isTransientFile() 都不认（后缀不再是纯数字）。
+        // 直接复用 out，任务 id 已经在其名字里，仍满足并发隔离。
+        File tmp = out;
         FileOutputStream fos = new FileOutputStream(tmp, false);
         long total = 0;
         long deadline = System.currentTimeMillis() + 15L * 60 * 1000; // 整体 15 分钟超时
@@ -1097,19 +1138,52 @@ public class WebServer implements Runnable {
             for (int i = 0; i < segs.size(); i++) {
                 if (System.currentTimeMillis() > deadline) throw new IOException("HLS 下载超时(15分钟)");
                 HttpURLConnection c = null;
-                try {
-                    c = (HttpURLConnection) new URL(segs.get(i)).openConnection();
-                    c.setConnectTimeout(12000);
-                    c.setReadTimeout(20000);
-                    c.setRequestProperty("User-Agent", "Mozilla/5.0");
-                    if (c.getResponseCode() >= 400) throw new IOException("分片 " + i + " HTTP " + c.getResponseCode());
-                    InputStream is = c.getInputStream();
-                    int n;
-                    while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; }
-                    is.close();
-                } finally {
-                    if (c != null) c.disconnect();
+                // 复审 P2-9: 分片失败重试 2 次（旧实现任一 5xx/超时就整体失败，
+                // 长视频几乎必然踩到一次抖动）。重试必须先把本片已写入的字节从 total 扣掉。
+                IOException lastErr = null;
+                for (int attempt = 0; attempt <= 2; attempt++) {
+                    long before = total;
+                    try {
+                        c = (HttpURLConnection) new URL(segs.get(i)).openConnection();
+                        c.setConnectTimeout(12000);
+                        c.setReadTimeout(20000);
+                        c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                        int rc = c.getResponseCode();
+                        if (rc >= 400) throw new IOException("分片 " + i + " HTTP " + rc);
+                        // 复审 P2-9: 200 + HTML 错误页会被直接拼进视频，校验类型
+                        String ct = c.getContentType();
+                        if (ct != null) {
+                            String cl = ct.toLowerCase(Locale.US);
+                            int semi = cl.indexOf(';');
+                            if (semi >= 0) cl = cl.substring(0, semi).trim();
+                            if (cl.startsWith("text/") || cl.equals("application/json")
+                                    || cl.endsWith("+xml") || cl.contains("mpegurl")) {
+                                throw new IOException("分片 " + i + " 非媒体内容: " + ct);
+                            }
+                        }
+                        InputStream is = c.getInputStream();
+                        int n;
+                        while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; }
+                        is.close();
+                        lastErr = null;
+                        break;
+                    } catch (IOException e) {
+                        lastErr = e;
+                        // 本片已写入的字节必须物理截断并回退文件指针，否则残片会污染输出、
+                        // 且下一次写入从错误偏移继续。
+                        fos.flush();
+                        fos.getChannel().truncate(before);
+                        fos.getChannel().position(before);
+                        total = before;
+                        if (attempt < 2) {
+                            Log.w("CastList", "HLS 分片 " + i + " 第 " + (attempt + 1) + " 次失败: " + e.getMessage());
+                            try { Thread.sleep(1000); } catch (InterruptedException ie) { break; }
+                        }
+                    } finally {
+                        if (c != null) { c.disconnect(); c = null; }
+                    }
                 }
+                if (lastErr != null) throw lastErr;
             }
         } finally {
             fos.close();
@@ -1189,6 +1263,9 @@ public class WebServer implements Runnable {
             for (File f : fs) {
                 if (!f.isFile() || f.getAbsolutePath().equals(excludePath)) continue;
                 if (favAtList.contains(f.getName())) continue; // 收藏一律不进清理名单
+                // 复审 P1-1: .part.<id> / .restart / .old 是恢复/回滚资产，不是成品；
+                // 活动集合再做一道保险（即便命名规则将来变化也不会误删在途任务）。
+                if (isTransientFile(f.getName()) || activePartFiles.contains(f.getName())) continue;
                 plain.add(f);
             }
             Comparator<File> oldestFirst = new Comparator<File>() {
@@ -1224,6 +1301,8 @@ public class WebServer implements Runnable {
     /** 单个 HTTP 连接的处理器 */
     private class Handler implements Runnable {
         private final Socket socket;
+        /** 复审 P2-1: HEAD 只发响应头，不写正文（serveFile/sendJson/sendBytes 共用） */
+        private boolean headOnly = false;
         Handler(Socket s) { this.socket = s; }
 
         /**
@@ -1259,6 +1338,7 @@ public class WebServer implements Runnable {
                 String[] parts = line.split("\\s+");
                 if (parts.length < 2) { socket.close(); return; }
                 String method = parts[0];
+                headOnly = "HEAD".equals(method);
                 String target = parts[1];
 
                 // 读取请求头，保存 Range / Content-Length 等字段
@@ -1758,6 +1838,9 @@ public class WebServer implements Runnable {
             JSONObject okJs = new JSONObject();
             try { okJs.put("ok", true); okJs.put("msg", "已上传，正在安装 " + name); } catch (Exception ignored) {}
             sendJson(okJs.toString());
+            // 复审 P3-5: installApk 已把字节复制进 PackageInstaller session，
+            // 源缓存 upload.apk（最大 500MB）不再需要，立刻删掉避免长期占用 cache 分区。
+            if (!tmp.delete()) Log.w("CastList", "upload.apk 清理失败，下次启动可再试");
         }
 
         /**
@@ -1997,6 +2080,7 @@ public class WebServer implements Runnable {
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
             os.write(head.toString().getBytes("UTF-8"));
+            if (headOnly) return; // 复审 P2-1: HEAD /file/xxx 返回头（含正确 Content-Length/Range），不传正文
             RandomAccessFile raf = new RandomAccessFile(f, "r");
             raf.seek(start);
             byte[] buf = new byte[262144];
@@ -2034,7 +2118,45 @@ public class WebServer implements Runnable {
          * 「无 Sec-Fetch-Site 且无 Origin」仍然放行，否则手机 App / curl / DLNA /
          * WebDAV 的零配置链路会全断（那是 CR-02 建议里我们明确不采纳的一半）。
          */
+        /**
+         * 复审 P1-3（部分接受）：Host 白名单，挡 DNS Rebinding。
+         * 攻击场景：evil.example 解析到电视果内网 IP，浏览器访问 http://evil.example:18090，
+         * Origin 与 Host 都是 evil.example:18090，旧的 Origin==Host 检查放行，
+         * <img>/<script> 就能触发 GET 写接口。这里要求 Host 必须是本机某个网卡 IP
+         * （或 localhost）且端口为 18090。只在写接口调用，读接口/静态资源/页面照常；
+         * 无 Host（HTTP/1.0 老客户端）仍放行，保持零配置兼容。
+         * 未接受：鉴权/token、写接口改 POST——与既定禁区冲突。
+         */
+        private boolean hostIsForeign() {
+            String host = headers.get("host");
+            if (host == null || host.isEmpty()) return false; // 无 Host 头 → 放行（老客户端）
+            String h = host.trim().toLowerCase(Locale.US);
+            int colon = h.lastIndexOf(':');
+            if (colon > 0) {
+                String portPart = h.substring(colon + 1);
+                try { if (Integer.parseInt(portPart) != PORT) return true; }
+                catch (NumberFormatException nfe) { return true; }
+                h = h.substring(0, colon);
+            }
+            if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1); // IPv6
+            if ("localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h)) return false;
+            try {
+                java.util.Enumeration<java.net.NetworkInterface> ifs =
+                        java.net.NetworkInterface.getNetworkInterfaces();
+                while (ifs.hasMoreElements()) {
+                    java.net.NetworkInterface ni = ifs.nextElement();
+                    java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                    while (addrs.hasMoreElements()) {
+                        java.net.InetAddress a = addrs.nextElement();
+                        if (a.getHostAddress().equals(h)) return false;
+                    }
+                }
+            } catch (Exception ignored) {}
+            return true;
+        }
+
         private boolean csrfBlocked() {
+            if (hostIsForeign()) return true; // P1-3: DNS Rebinding 防线
             String site = headers.get("sec-fetch-site");
             if (site != null && ("cross-site".equalsIgnoreCase(site)
                     || "same-site".equalsIgnoreCase(site))) return true;
@@ -2106,7 +2228,7 @@ public class WebServer implements Runnable {
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
             os.write(head.toString().getBytes("UTF-8"));
-            os.write(data);
+            if (!headOnly) os.write(data); // 复审 P2-1: HEAD 保留 Content-Length，只省正文
             os.flush();
         }
 
@@ -2127,7 +2249,7 @@ public class WebServer implements Runnable {
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
             os.write(head.toString().getBytes("UTF-8"));
-            os.write(data);
+            if (!headOnly) os.write(data); // 复审 P2-1: HEAD /mobile.apk 只发头
             os.flush();
         }
 
@@ -2167,16 +2289,53 @@ public class WebServer implements Runnable {
             return new File(ctx.getFilesDir(), "mobile.apk");
         }
 
-        /** GET /mobile.apk：优先外置覆盖，其次 assets 内置 */
+        /**
+         * GET /mobile.apk：优先外置覆盖，其次 assets 内置。
+         * 复审 P2-5: 旧实现 readAll()/readAsset() 把整个 APK（可达数十 MB）读进 byte[]，
+         * 多台手机同时扫码会各分配一份，电视果内存紧张时 OOM。改成流式复制。
+         */
         private void serveMobileApk() throws IOException {
             File ov = mobileOverride();
-            byte[] data = (ov.isFile() && ov.length() > 0) ? readAll(ov) : readAsset("mobile.apk");
+            final String disp = "Content-Disposition: attachment; filename=\"tvguo-castlist-mobile.apk\"\r\n";
+            final String ctype = "application/vnd.android.package-archive";
+            if (ov.isFile() && ov.length() > 0) {
+                streamFile(ov, ctype, disp);
+                return;
+            }
+            // assets 里的包通常被 aapt 压缩，openFd() 会抛异常（实测 404）；
+            // 内置包只有几十 KB，整包读入内存无 OOM 风险。真正需要流式的是上面的
+            // 外置覆盖包（可达 100MB）。这里保留 readAsset 保证功能正确。
+            byte[] data = readAsset("mobile.apk");
             if (data == null || data.length == 0) {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
-            sendBytes(data, "application/vnd.android.package-archive",
-                    "Content-Disposition: attachment; filename=\"tvguo-castlist-mobile.apk\"\r\n");
+            sendBytes(data, ctype, disp);
+        }
+
+        /** 流式输出一个本地文件（Content-Length 精确，正文边读边写） */
+        private void streamFile(File f, String ctype, String extra) throws IOException {
+            InputStream is = new FileInputStream(f);
+            try { streamBody(is, f.length(), ctype, extra); }
+            finally { is.close(); }
+        }
+
+        /** 流式输出输入流：先写响应头，再按 64KB 缓冲复制；HEAD 只发头 */
+        private void streamBody(InputStream is, long length, String ctype, String extra) throws IOException {
+            StringBuilder head = new StringBuilder();
+            head.append("HTTP/1.1 200 OK\r\n");
+            head.append("Content-Type: ").append(ctype).append("\r\n");
+            head.append("Content-Length: ").append(length).append("\r\n");
+            head.append("Cache-Control: no-cache\r\n");
+            if (extra != null) head.append(extra);
+            head.append("Connection: close\r\n\r\n");
+            OutputStream os = socket.getOutputStream();
+            os.write(head.toString().getBytes("UTF-8"));
+            if (headOnly) return;
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            os.flush();
         }
 
         /** GET /qr.js：返回 assets 里的静态 JS */
@@ -2264,7 +2423,10 @@ public class WebServer implements Runnable {
                     public int compare(File a, File b) { return a.getName().compareToIgnoreCase(b.getName()); }
                 });
                 for (File f : list) {
-                    String enc = urlEncode(f.getName());
+                    // 复审 P2-4: URLEncoder 把空格编成 '+'，但 URL 路径里 '+' 是字面加号；
+                    // 「标题 (2).mp4」会让 Windows 资源管理器请求错误路径。Content-Disposition
+                    // 已做同样替换，这里补上。
+                    String enc = urlEncode(f.getName()).replace("+", "%20");
                     xml.append("<D:response><D:href>").append(xmlEsc(base + "/" + enc))
                        .append("</D:href><D:propstat><D:prop>")
                        .append("<D:displayname>").append(xmlEsc(f.getName())).append("</D:displayname>")
@@ -2625,7 +2787,8 @@ public class WebServer implements Runnable {
         JSONArray out = new JSONArray();
         File[] fs = dlDir.listFiles();
         List<File> list = new ArrayList<File>();
-        if (fs != null) for (File f : fs) if (f.isFile()) list.add(f);
+        // 复审 P2-3: 与 WebDAV 一致过滤 .part/.restart/.old，避免管理页把半成品当视频展示/删除
+        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) list.add(f);
         final String s = (sort == null || sort.isEmpty()) ? "name" : sort.toLowerCase(Locale.US);
         Collections.sort(list, new Comparator<File>() {
             public int compare(File a, File b) {
@@ -2672,7 +2835,7 @@ public class WebServer implements Runnable {
     private long downloadBytes() {
         long sum = 0;
         File[] fs = dlDir.listFiles();
-        if (fs != null) for (File f : fs) if (f.isFile()) sum += f.length();
+        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) sum += f.length();
         return sum;
     }
 
@@ -2680,7 +2843,7 @@ public class WebServer implements Runnable {
     private int fileCount() {
         File[] fs = dlDir.listFiles();
         int n = 0;
-        if (fs != null) for (File f : fs) if (f.isFile()) n++;
+        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) n++;
         return n;
     }
 
