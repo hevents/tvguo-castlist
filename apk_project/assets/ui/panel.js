@@ -86,9 +86,15 @@ if(!window.__softNavInstalled){
 window.__softNavInstalled=true;
 var routes={'/':1,'/favorites':1,'/manage':1,'/status':1},shownPath=location.pathname,busy=false,queued=null,controller=null;
 window.__pageTimers=[];window.__pageControllers=[];window.__pageListeners=[];
-window.pageFetch=function(url){
+// v4 P3-4: 可选 ownList——调用方可登记自己的 controller，停止自己的轮询时只 abort 自己那部分，
+// 不再误伤同页其它在途写请求（如安装/删除）。全局 __pageControllers 仍保留，供软导航离开页面时统一清理。
+window.pageFetch=function(url,ownList){
   var c=new AbortController();window.__pageControllers.push(c);
-  function done(){var i=window.__pageControllers.indexOf(c);if(i>=0)window.__pageControllers.splice(i,1);}
+  if(ownList)ownList.push(c);
+  function done(){
+    var i=window.__pageControllers.indexOf(c);if(i>=0)window.__pageControllers.splice(i,1);
+    if(ownList){var j=ownList.indexOf(c);if(j>=0)ownList.splice(j,1);}
+  }
   return fetch(url,{credentials:'same-origin',cache:'no-store',signal:c.signal})
     .then(function(r){done();return r;},function(e){done();throw e;});
 };

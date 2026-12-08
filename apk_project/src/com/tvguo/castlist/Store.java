@@ -32,15 +32,20 @@ public class Store {
     /** build 50 (R3): 磁盘文件损坏时置 false，保留损坏原件不覆盖，避免二次数据丢失 */
     private volatile boolean writable = true;
     /** A04: 最近一次 save() 是否真正落盘成功。
-     *  CR-08 澄清：**当前全工程没有任何读取点**——所有调用方一律用 save() 的返回值
-     *  判定提交结果、用 lastAddFailed() 区分「重复」与「写盘失败回滚」。
-     *  保留字段与 getter 仅供调试 / logcat 排查，不要再据此写新逻辑。 */
+     *  v5 P2-5: 现由 /api/list 输出 storeWritable/storeError 供前端只读提示使用；
+     *  业务写入判定仍一律用 save() 返回值 + lastAddFailed()，不要据本字段写新逻辑。 */
     private volatile boolean lastSaveOk = true;
+    /** v5 P2-5: 坏文件只读保护的原因摘要，供 /api/list 传给前端显示，便于远程排查 */
+    private volatile String loadError = "";
 
     public long revision() { return rev; }
 
-    /** CR-08: 仅供调试保留，实际无人调用（调用方请用 save() 返回值） */
+    /** v5 P2-5: 供 /api/list 输出只读状态（业务写入判定请用 save() 返回值） */
     public boolean lastSaveOk() { return lastSaveOk; }
+    /** v5 P2-5: 索引文件是否可写（损坏时 false） */
+    public boolean isWritable() { return writable; }
+    /** v5 P2-5: 只读原因摘要（正常为空串） */
+    public String getLoadError() { return loadError; }
 
     /** HHZ.3 S1: 最近一次 add() 是否因**写盘失败**而回滚。
      *  add() 返回 false 有两种含义：① URL 已存在（正常，无需重试）；② 落盘失败已回滚（必须重试）。
@@ -165,6 +170,8 @@ public class Store {
             // build 50 (R3): 坏文件保护——置只读，保留损坏原件供人工恢复，
             // 后续 save() 一律拒绝写入，避免把损坏内容当作最新状态覆盖回去。
             writable = false;
+            // v5 P2-5: 记录错误摘要供前端显示（原文件保留不覆盖）
+            loadError = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             Log.e("CastList", "Store load error (read-only mode): " + e.getMessage());
         } finally {
             if (r != null) try { r.close(); } catch (Exception ignored) {}
@@ -328,27 +335,31 @@ public class Store {
         catch (Exception e) { return new JSONArray(); }
     }
 
-    /** 按 id 查记录。复审 P1-2: 返回深拷贝——synchronized 锁在 return 时释放，
-     *  旧实现把内部活对象交给锁外的调用方，Poller 的 touch/fillMissing 与下载线程
-     *  并发读写同一个 JSONObject（内部普通 LinkedHashMap），可能读到中间态或 CME。
-     *  写回必须走 setFile()/setFiles()/add() 等同步方法。 */
-    public synchronized JSONObject find(String id) {
+    /** P0-1: 按 id 查「活对象」，仅供 Store 内部写路径使用。
+     *  调用方必须已持有 this 锁（本类 public 方法都是 synchronized），
+     *  返回值是 records 里的同一个 JSONObject，put() 会直接改到原件、可被 save() 落盘。
+     *  绝不可把活对象交给锁外的线程——那正是 P1-2 要修的逃逸问题。 */
+    private JSONObject findLive(String id) {
         for (JSONObject o : records) {
-            if (String.valueOf(o.optInt("id")).equals(id)) {
-                try { return new JSONObject(o.toString()); }
-                catch (Exception e) { return null; }
-            }
+            if (String.valueOf(o.optInt("id")).equals(id)) return o;
         }
         return null;
     }
 
-    /** 按 video_url 查记录 */
-    public synchronized JSONObject findByUrl(String url) {
-        for (JSONObject o : records) {
-            if (url.equals(o.optString("video_url", ""))) return o;
-        }
-        return null;
+    /** 按 id 查记录（对外只读）。复审 P1-2: 返回深拷贝——synchronized 锁在 return 时释放，
+     *  旧实现把内部活对象交给锁外的调用方，Poller 的 touch/fillMissing 与下载线程
+     *  并发读写同一个 JSONObject（内部普通 LinkedHashMap），可能读到中间态或 CME。
+     *  外部若需写回，必须走 setFile()/setFiles()/setFavorite() 等同步方法；
+     *   Store 内部写路径则走 findLive()，避免改到副本导致「返回成功但没落盘」。 */
+    public synchronized JSONObject find(String id) {
+        JSONObject live = findLive(id);
+        if (live == null) return null;
+        try { return new JSONObject(live.toString()); }
+        catch (Exception e) { return null; }
     }
+
+    // v4 P3-1: 删除 findByUrl()——它返回内部活对象，与 find() 的深拷贝约定不一致，
+    // 且全工程无调用方；留着只会被未来某处误用、重新引入锁外并发读写。
 
     /**
      * M1: 批量写入「实际落盘文件名 file」与「同名另存标记 conflict」，只落盘一次。
@@ -364,7 +375,8 @@ public class Store {
         List<String> oldFiles = new ArrayList<String>();
         List<Boolean> oldConfs = new ArrayList<Boolean>();
         for (int i = 0; i < ids.size(); i++) {
-            JSONObject o = find(ids.get(i));
+            // P0-1: 必须用活对象——find() 返回深拷贝，改副本 save() 落盘的是原件，写入会静默失效
+            JSONObject o = findLive(ids.get(i));
             if (o == null) {
                 Log.w("CastList", "setFiles: 记录不存在 #" + ids.get(i));
                 return false;
@@ -415,7 +427,8 @@ public class Store {
 
     /** 切换收藏。on=true 时写入当前收藏时间；on=false 时清除时间。返回是否成功（落盘失败也返回 false） */
     public synchronized boolean setFavorite(String id, boolean on) {
-        JSONObject o = find(id);
+        // P0-1: 同上，写 favorite 必须改活对象，否则收藏点了存不上
+        JSONObject o = findLive(id);
         if (o == null) return false;
         boolean oldFav = o.optBoolean("favorite", false);
         String oldDate = o.optString("fav_date", "");

@@ -23,8 +23,9 @@ public class MainService extends Service {
     private Thread pollThread;
     private Thread resumeThread; // CR-03: 保存引用，销毁时一并中断
     private volatile boolean running = false;
-    /** 只做一次自动重播：static 防止 onCreate 多次调用（如广播重复启动）重复切源 */
-    private static boolean resumeDone = false;
+    /** 只做一次自动重播：static 防止 onCreate 多次调用（如广播重复启动）重复切源；
+     *  v5 P2-6: 工作线程写、主线程 onCreate 读，加 volatile 保证可见性（不改静态语义、不持久化） */
+    private static volatile boolean resumeDone = false;
 
     @Override
     public void onCreate() {
@@ -34,8 +35,10 @@ public class MainService extends Service {
         running = true;
 
         // 1) 启动 HTTP 服务线程
+        // 复审 P1-2(v3): 改调 webServer.start()——内部把 running 置位与线程创建放进同步块，
+        // 避免 stop() 先到时 run() 又把 running 重新置 true 导致僵尸 ServerSocket 占住 18090。
         webServer = new WebServer(this);
-        new Thread(webServer, "castlist-http").start();
+        webServer.start();
 
         // 2) 启动 DLNA 轮询线程（传入 webServer，抓到新片时自动触发下载）
         poller = new Poller(this, webServer);
@@ -46,7 +49,9 @@ public class MainService extends Service {
         //    v16: 受网页开关控制（默认开）；关闭时连线程都不起，彻底不打扰。
         //    仅在本次进程内执行一次；若开机后用户已在投新片则跳过，避免打断。
         if (!resumeDone && Store.getInstance(getApplicationContext()).isResumeOnBoot()) {
-            resumeDone = true;
+            // v4 P2-6: 不再在「启动线程之前」就置位。旧实现首轮 ACTIVE 提前返回或
+            // 3 次 UNKNOWN 耗尽时，本进程内再也不会重播；而进程被杀重建后又无条件重播，
+            // 语义取决于进程有没有被杀。改为在「重播成功 / 明确放弃」时才置位。
             resumeThread = new Thread(new Runnable() {
                 @Override public void run() {
                     try {
@@ -56,6 +61,7 @@ public class MainService extends Service {
                             if (!Store.getInstance(getApplicationContext()).isResumeOnBoot()) {
                                 // v16: 20 秒等待期间用户可能已在网页关掉开关，这里再查一次
                                 Log.i("CastList", "auto resume skipped: disabled by setting");
+                                resumeDone = true; // v4 P2-6: 已关闭则明确放弃
                                 return;
                             }
                             // build 49 (R6): 三态守卫。ACTIVE 退出、UNKNOWN 进入下一次
@@ -64,6 +70,7 @@ public class MainService extends Service {
                                 Poller.PlaybackState state = poller.externalPlaybackState();
                                 if (state == Poller.PlaybackState.ACTIVE) {
                                     Log.i("CastList", "auto resume skipped: external cast active");
+                                    resumeDone = true; // v4 P2-6: 明确放弃，避免进程重建后打断用户投屏
                                     return;
                                 }
                                 if (state == Poller.PlaybackState.UNKNOWN) {
@@ -76,10 +83,13 @@ public class MainService extends Service {
                             String fn = webServer.resumeLastPlayed();
                             if (fn != null) {
                                 Log.i("CastList", "auto resume done: " + fn);
+                                resumeDone = true; // v4 P2-6: 真正重播成功后再置位
                                 return;
                             }
                             try { Thread.sleep(10000); } catch (InterruptedException e) { return; }
                         }
+                        // v4 P2-6: 3 次 UNKNOWN/无可播文件后放弃本次开机重播，避免每次重建都重试。
+                        resumeDone = true;
                     } catch (InterruptedException e) {
                         Log.i("CastList", "auto resume interrupted");
                     }

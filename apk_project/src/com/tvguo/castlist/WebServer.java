@@ -56,7 +56,12 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 72";
+    private static final String BUILD_TAG = "build 73";
+    /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
+     *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
+    private static final java.util.Set<String> HOST_ALLOW_NAMES =
+            java.util.Collections.unmodifiableSet(new java.util.HashSet<String>(
+                    java.util.Arrays.asList("localhost", "tvguo.local", "tvguo-6.local")));
     /** UI-4: 模板缓存——assets/ui/ 下文件只读一次；Java8 非静态内部类不能放 static，故放外层类 */
     private static final Map<String, String> UI_CACHE = new ConcurrentHashMap<>();
     /** UI-4: 模板占位符 {{KEY}}，一次性替换，注入内容不再二次解析 */
@@ -81,7 +86,12 @@ public class WebServer implements Runnable {
     private final Context ctx;
     private final Store store;
     private final File dlDir;
-    private final Map<String, JSONObject> jobs = new ConcurrentHashMap<>();
+    // 复审 P2-5(v3): 声明为 ConcurrentHashMap 而非 Map——只有 CHM 重写了 compute() 为原子操作；
+    // Map.compute() 默认实现是 get→apply→put 三步，不保证原子，会让防重入失效。
+    private final ConcurrentHashMap<String, JSONObject> jobs = new ConcurrentHashMap<>();
+    // 复审 P1-1(v3): 手机版 APK 上传校验基线。包名必须匹配，签名摘要须与 assets 内置正版包一致。
+    private static final String MOBILE_PKG = "com.tvguo.castlist.mobile";
+    private static volatile String cachedBuiltinMobileSign = null;
     // 复审 P1-1: 正在下载的临时文件集合。ensureSpace() 绝不能删别人的 .part/.restart/.old，
     // 否则并发下载互杀、甚至把截断文件发布成完成态。文件名在下载线程进入时登记、退出时移除。
     private final Set<String> activePartFiles = Collections.newSetFromMap(
@@ -126,7 +136,9 @@ public class WebServer implements Runnable {
             try { return job.optBoolean("retrying", false); } catch (Exception e) { return false; }
         }
     }
-    private final ExecutorService pool = Executors.newCachedThreadPool();
+    // v4 P3-13: 去掉 final——stop() 会 shutdownNow，若同一实例再 start() 需重建线程池，
+    // 否则会出现「端口在监听、所有连接被 RejectedExecutionException 拒绝」的假死。
+    private ExecutorService pool = Executors.newCachedThreadPool();
     /** v17: 同一文件名的下载互斥锁，防止不同 id（同标题/重投屏）并发写坏同一个文件 */
     private final Map<String, Object> fileLocks = new ConcurrentHashMap<>();
 
@@ -146,11 +158,37 @@ public class WebServer implements Runnable {
     private static final String INSTALL_ACTION = "com.tvguo.castlist.APK_INSTALLED";
     private static volatile String lastInstallStatus = "idle";
     private static volatile String lastInstallName = "";
+    // v4 P3-14: 本次上传请求的 id（响应里带回），供调用方区分「我的请求 vs 别人的结果」。
+    // 静态 Receiver 无法回传 id，故只做到「响应带 id + status 查询带 id」的轻量兼容层。
+    private static volatile String lastInstallReqId = "";
+    // v5 P3-1: 按 reqId 隔离安装状态，避免两个客户端先后上传时先上传者看到后者的结果。
+    // Receiver 的广播不带 reqId，回调写到「当前活跃 reqId」这一条；无 reqId 查询仍取全局最新（兼容旧页面）。
+    private static final ConcurrentHashMap<String, JSONObject> installStatusMap =
+            new ConcurrentHashMap<String, JSONObject>();
+    private static volatile String activeInstallReqId = "";
+    // v5 P3-1: 手机版 APK 上传失败单独记录，不再复用安装状态（否则会把手机包失败显示成 APK 安装失败）
+    private static volatile String lastMobileUploadStatus = "idle";
 
     /** v27: 供 InstallResultReceiver（Manifest 静态注册）回写安装结果 */
     public static void setInstallResult(String status, String name) {
         lastInstallStatus = status;
         if (name != null && !name.isEmpty()) lastInstallName = name;
+        // v5 P3-1: 同步写入活跃 reqId 对应条目，让按 reqId 查询的客户端拿到自己的结果
+        String rid = activeInstallReqId;
+        if (rid != null && !rid.isEmpty()) {
+            JSONObject one = new JSONObject();
+            try {
+                one.put("status", status);
+                one.put("name", name == null ? "" : name);
+                one.put("reqId", rid);
+            } catch (Exception ignored) {}
+            installStatusMap.put(rid, one);
+        }
+    }
+
+    /** v5 P3-1: 手机包上传失败单独记录，不污染 APK 安装状态 */
+    private static void setMobileUploadStatus(String status) {
+        lastMobileUploadStatus = status;
     }
 
     public WebServer(Context ctx) {
@@ -161,29 +199,85 @@ public class WebServer implements Runnable {
         if (base == null) base = ctx.getFilesDir();
         this.dlDir = new File(base, "downloads");
         if (!dlDir.exists()) dlDir.mkdirs();
-        // M1: 给旧记录补「实际落盘文件名」，只写字段、不动任何磁盘文件
-        migrateFileFields();
+        // v4 P2-3: 迁移 / .old 恢复移出构造函数——MainService.onCreate() 在主线程，
+        // 全量序列化 + 目录扫描在低配机上可能卡几百毫秒。改到 start() 后的后台线程执行，
+        // /api/list 可先返回（recFileName 有「无 file 字段回退标题」兜底）。
+    }
+
+    /**
+     * v5 P2-7: 启动时清理残留的上传临时文件。
+     * upload-*.apk 在 cache/apk_upload/，mobile-upload-*.apk 在 filesDir/，
+     * 都是 createTempFile 唯一名；异常中断可能遗留，超过 24 小时才删，避免误删在途请求。
+     */
+    private void cleanupStaleUploads() {
+        long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        File[] dirs = { new File(ctx.getCacheDir(), "apk_upload"), ctx.getFilesDir() };
+        String[] prefixes = { "upload-", "mobile-upload-" };
+        for (int d = 0; d < dirs.length; d++) {
+            File dir = dirs[d];
+            if (dir == null || !dir.exists()) continue;
+            File[] fs = dir.listFiles();
+            if (fs == null) continue;
+            for (File f : fs) {
+                if (f.isFile() && f.getName().startsWith(prefixes[d])
+                        && f.getName().toLowerCase(Locale.US).endsWith(".apk")
+                        && f.lastModified() < cutoff) {
+                    if (f.delete()) Log.i("CastList", "stale upload removed: " + f.getName());
+                }
+            }
+        }
+    }
+
+    /**
+     * 复审 P1-2(v3): 把「启动标志 + 线程创建」放进 synchronized，确保 stop() 先到时
+     * run() 不会无条件把 running 重新置 true。MainService 改调本方法而非直接 new Thread。
+     */
+    public synchronized void start() {
+        if (running) return;
+        // v4 P3-13: stop() 之后复用同一实例时重建线程池（当前 MainService 每次 new 实例，
+        // 实际不触发；这里补齐契约，避免未来复用时假死）。
+        if (pool.isShutdown()) pool = Executors.newCachedThreadPool();
+        running = true;
+        new Thread(this, "castlist-http").start();
+        // v4 P2-3: 启动后的后台迁移——不阻塞主线程，Pool 的高索引线程与下载共用同一把 fileAllocLock。
+        pool.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    migrateFileFields();
+                    recoverOldFiles();
+                    // v5 P2-7: 清理上次异常中断残留的上传临时文件（超过 24 小时才删，避免误删在途请求）
+                    cleanupStaleUploads();
+                    Log.i("CastList", "startup migration done (background)");
+                } catch (Exception e) {
+                    Log.w("CastList", "startup migration failed: " + e.getMessage());
+                }
+            }
+        });
     }
 
     @Override
     public void run() {
-        running = true;
+        ServerSocket s = null;
         try {
-            server = new ServerSocket(PORT);
-            // 复审 P2-8: stop() 可能已在此线程尚未绑定时执行过（server 当时为 null）。
-            // 绑定成功后再查一次标志，若已停止立刻关闭并退出，避免旧实例占住 18090。
-            if (!running) {
-                server.close();
-                server = null;
-                Log.w("CastList", "HTTP server stopped during startup, released port");
-                return;
+            // 复审 P1-2(v3): 绑定与 running 检查放进同一把锁——start() 置 true 后才可能走到这里，
+            // 若 stop() 抢先执行，这里直接 return，不再绑定端口。
+            synchronized (this) {
+                if (!running) return;
+                s = new ServerSocket(PORT);
+                server = s;
             }
             Log.i("CastList", "HTTP server listening on 0.0.0.0:" + PORT);
             Log.i("CastList", "download dir: " + dlDir.getAbsolutePath());
             while (running) {
                 try {
-                    Socket s = server.accept();
-                    pool.execute(new Handler(s));
+                    Socket sock = s.accept();
+                    try {
+                        pool.execute(new Handler(sock));
+                    } catch (java.util.concurrent.RejectedExecutionException ree) {
+                        // 复审 P1-2(v3): stop() 已 shutdownNow 时 execute 会抛，关掉 socket 后退出。
+                        try { sock.close(); } catch (Exception ignored) {}
+                        if (!running) break;
+                    }
                 } catch (SocketException e) {
                     if (running) Log.w("CastList", "accept: " + e.getMessage());
                     break;
@@ -191,15 +285,20 @@ public class WebServer implements Runnable {
             }
         } catch (Exception e) {
             Log.e("CastList", "HTTP server fatal: " + e.getMessage());
+        } finally {
+            // 复审 P1-2(v3): 无论正常退出还是异常，都必须关闭 ServerSocket 释放 18090，
+            // 否则 START_STICKY 重建的新实例会 Address already in use。
+            try { if (s != null) s.close(); } catch (Exception ignored) {}
+            synchronized (this) { if (server == s) server = null; }
         }
     }
 
-    public void stop() {
+    public synchronized void stop() {
         running = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         pool.shutdownNow();
-        // 复审 P2-8: stop() 在 run() 之前执行时 server 为 null，run() 里的二次检查
-        // 会自行 close 并退出；这里不 join（MainService.onDestroy 在主线程，join 会阻塞 ANR）。
+        // 复审 P1-2(v3): stop 置 false + close 后，run() 的 accept 会被 SocketException 唤醒退出，
+        // finally 再兜底关闭一次；这里不 join（MainService.onDestroy 在主线程，join 会阻塞 ANR）。
     }
 
     /**
@@ -291,12 +390,37 @@ public class WebServer implements Runnable {
         }
     }
 
+    /** 复审 P2-3(v3): 指数退避 1.5s→3s→6s→…上限 15s，避免失败直链等待过久又不丢失大文件续传能力。 */
+    private static long retryDelayMs(int retry) {
+        long ms = 1500L << (retry - 1); // retry=1→1.5s, 2→3s, 3→6s, 4→12s, 5+→24s(封顶15s)
+        return Math.min(ms, 15000L);
+    }
+
+    /**
+     * 复审 P2-3(v3): 不可重试的下载错误（4xx 直链失效、非媒体内容等）。
+     * 这类错误重试 30 次只会让用户白等 45 秒，遇到应立即失败。
+     */
+    private static class PermanentDownloadException extends IOException {
+        PermanentDownloadException(String msg) { super(msg); }
+    }
+
+    /** 复审 P2-2(v3): 深拷贝记录快照，供下载线程在锁外安全读取；异常时退回原对象不阻断下载。 */
+    private static JSONObject snapshotOf(JSONObject rec) {
+        try { return new JSONObject(rec.toString()); }
+        catch (Exception e) { return rec; }
+    }
+
     /**
      * 后台下载指定 id（支持断点续传：已存在文件则续写）。
      * 公开方法：Web 手动下载 与 Poller 自动下载 共用同一套逻辑。
      * v12：HEAD 探测真实长度避免 HTTP 416；416 自动删残片重下；HLS(m3u8) 走分片合并。
      */
     public void startDownload(final String id, final JSONObject rec) {
+        // 复审 P2-2(v3): Poller 的 store.add() 成功后把已进入 records 的活对象传进来，
+        // 下载线程读取期间轮询线程可能 touch()/fillMissing() 并发 put()（org.json 内部是
+        // 普通 LinkedHashMap，无同步保证）。入口先做深拷贝快照，后续只用快照。
+        // /api/download 传来的 store.find() 已是副本，重复拷贝无害。
+        final JSONObject snap = snapshotOf(rec);
         // 复审 P2-2: 原实现是 check-then-act（jobs.get → jobs.put），Poller 自动下载
         // 与用户手点并发时两个线程都可能看到 null 而各自启动，写同一个 .part 并把 job 互相覆盖。
         JSONObject j = new JSONObject();
@@ -312,13 +436,23 @@ public class WebServer implements Runnable {
             j.put("retry", 0);
             j.put("retrying", false);
         } catch (Exception ignored) {}
-        // putIfAbsent 原子占位：只有一个线程能成功发布 job，另一个立即返回。
-        // 已 done/error 的旧任务允许被新任务替换（用户主动重试语义）。
-        JSONObject prev = jobs.putIfAbsent(id, j);
-        if (prev != null) {
-            if ("downloading".equals(jobStatus(prev))) return;
-            jobs.put(id, j); // 旧任务已结束 → 替换
+        // 复审 P2-5(v3): putIfAbsent 后再 jobs.put 仍是 check-then-act——旧 job 为 done/error 时，
+        // 两个并发请求可能都走到 jobs.put，各自提交下载任务（remoteLen<=0 时会完整重下并互相覆盖状态）。
+        // 把「检查旧状态 + 决定替换」放进同一把锁里原子完成。
+        // v5 P2-8: 原用 Map.compute()/BiFunction（API 24 起），但工程 minSdk=21，
+        // Android 5.x/6.x 上会在运行期抛 NoSuchMethodError。改用 synchronized(jobs) 小锁，
+        // 语义与 compute 完全一致，且 API 21 可用。
+        final boolean[] shouldStart = new boolean[1];
+        synchronized (jobs) {
+            JSONObject prev = jobs.get(id);
+            if (prev != null && "downloading".equals(jobStatus(prev))) {
+                shouldStart[0] = false; // 有正在下载的任务，本次不启动，保留原 job
+            } else {
+                shouldStart[0] = true;  // 无任务或旧任务已结束 → 替换为新 job
+                jobs.put(id, j);
+            }
         }
+        if (!shouldStart[0]) return;
 
         // CR-07: pool.execute 在 try 之外，服务 stop()（pool.shutdownNow()）与重建竞态时
         // 会抛 RejectedExecutionException 且无人捕获 → job 永远停在 "downloading"，
@@ -328,11 +462,11 @@ public class WebServer implements Runnable {
             pool.execute(new Runnable() {
             @Override
             public void run() {
-                String fname = rec.optString("title", "video");
+                String fname = snap.optString("title", "video");
                 try {
-                    String url = rec.optString("video_url", "");
+                    String url = snap.optString("video_url", "");
                     // M1: 按「实际文件名」下载。同名不同片自动另存为「标题 (2).mp4」，永不覆盖旧片。
-                    fname = allocFileName(id, rec);
+                    fname = allocFileName(id, snap);
                     // v17: 同文件名串行化。两个 id 指向同一视频时，后一个等前一个完成后
                     //      走 downloadProgressive 的 "already complete" 快路径，不再重写文件。
                     synchronized (lockFor(fname)) {
@@ -453,6 +587,15 @@ public class WebServer implements Runnable {
                 t = doHttpDownload(url, out, 0, job);
                 if (t < 0) throw new IOException("HTTP 416（长度未知，整文件重试仍失败）");
             }
+            // v4 P2-7: HEAD 失败但 job 里保留着上一次探测到的 total 时，必须比对最终字节数，
+            // 短读不能再当成功发布。没有 total 时维持原行为（仅 requireNonEmpty 兜底），
+            // 不引入 UI 标注——那需要改前端契约，留作后续。
+            if (job != null) {
+                long known = job.optLong("total", -1);
+                if (known > 0 && t < known) {
+                    throw new IOException("下载不完整(" + t + "/" + known + ")，长度探测失败但已知期望长度");
+                }
+            }
             return t;
         }
 
@@ -466,6 +609,11 @@ public class WebServer implements Runnable {
             try {
                 total = doHttpDownload(url, out, total, job);
             } catch (Exception e) {
+                // 复审 P2-3(v3): 不可重试错误（4xx/非媒体）立即失败，不写 retrying、不等 45 秒。
+                if (e instanceof PermanentDownloadException) {
+                    if (job != null) jobPut(job, "retrying", false);
+                    throw new IOException(e.getMessage());
+                }
                 long disk = out.exists() ? out.length() : 0;
                 retry++;
                 // v18: 重试状态写进 job，「设备状态」页能看到"正在重试第 N 次"
@@ -485,7 +633,7 @@ public class WebServer implements Runnable {
                     throw new IOException("下载失败(重试" + retry + "次, " + total + "/"
                             + remoteLen + "): " + e.getMessage());
                 }
-            try { Thread.sleep(1500); } catch (InterruptedException ignored) { break; }
+            try { Thread.sleep(retryDelayMs(retry)); } catch (InterruptedException ignored) { break; }
             if (job != null) { jobPut(job, "retrying", false); }
             continue;
         }
@@ -511,7 +659,7 @@ public class WebServer implements Runnable {
             if (retry >= MAX_RETRY) {
                 throw new IOException("下载不完整(" + total + "/" + remoteLen + "), 重试仍失败");
             }
-            try { Thread.sleep(1500); } catch (InterruptedException ignored) { break; }
+            try { Thread.sleep(retryDelayMs(retry)); } catch (InterruptedException ignored) { break; }
         }
 
         // v17: 完成校验 —— 实际大小必须等于远端长度，否则绝不报"完成"
@@ -587,7 +735,14 @@ public class WebServer implements Runnable {
 
             int code = conn.getResponseCode();
             if (code == 416) return -1; // 交给调用方删残片重下
-            if (code >= 400) throw new IOException("HTTP " + code);
+            // 复审 P2-3(v3): 4xx 直链失效（403/404/410 等）属永久错误，重试无意义。
+            // 408(超时)/429(限流) 例外，仍按可重试处理。
+            if (code >= 400) {
+                if (code >= 400 && code < 500 && code != 408 && code != 429) {
+                    throw new PermanentDownloadException("HTTP " + code);
+                }
+                throw new IOException("HTTP " + code);
+            }
             // HHZ.3 M2: 204/205 是「无正文」响应。旧实现放行，会把 0 字节当成
             // 完整视频发布，直接把已有的有效成品替换成空文件（实测 empty:
             // job=done / served_bytes=0）。这里一律拒绝。
@@ -642,7 +797,8 @@ public class WebServer implements Runnable {
                 if (ct.startsWith("text/") || ct.equals("application/json")
                         || ct.equals("application/xml") || ct.endsWith("+xml")
                         || ct.contains("mpegurl")) {
-                    throw new IOException("响应非媒体内容: " + ctype);
+                    // 复审 P2-3(v3): 非媒体内容（失效直链返回 HTML 错误页）属永久错误，立即失败。
+                    throw new PermanentDownloadException("响应非媒体内容: " + ctype);
                 }
             }
 
@@ -810,6 +966,40 @@ public class WebServer implements Runnable {
             }
         }
         return cand;
+    }
+
+    /**
+     * 复审 P2-4(v3): 启动时恢复中断发布的 .old 备份。
+     * publishFile() 先把旧成品改名 .old 再写新文件；若中途崩溃，旧片只剩 .old，
+     * 而 isTransientFile() 会把 .old 从所有列表/统计里过滤 → 文件"消失"且空间无法回收。
+     * 这里只做"正式文件不存在则把 .old 改回"的中断恢复，不主动删除任何 .old。
+     */
+    private void recoverOldFiles() {
+        try {
+            // v4 P2-3: 与下载线程共用 fileAllocLock——避免「恢复 .old → 正式文件名」
+            // 与下载进程的 allocFileName/publishFile 竞争同一路径。
+            synchronized (fileAllocLock) {
+                File[] fs = dlDir.listFiles();
+                if (fs == null) return;
+                int recovered = 0;
+                for (File f : fs) {
+                    String n = f.getName();
+                    if (!n.endsWith(".old") || !f.isFile()) continue;
+                    String orig = n.substring(0, n.length() - 4); // 去掉 .old
+                    File target = new File(dlDir, orig);
+                    if (target.exists()) continue; // 正式文件在，说明 .old 是过期备份，保持不动
+                    if (f.renameTo(target)) {
+                        recovered++;
+                        Log.i("CastList", "recovered .old -> " + orig);
+                    } else {
+                        Log.w("CastList", "recover .old failed: " + n);
+                    }
+                }
+                if (recovered > 0) Log.i("CastList", "recovered " + recovered + " .old file(s) on startup");
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "recoverOldFiles: " + e.getMessage());
+        }
     }
 
     /**
@@ -1191,7 +1381,9 @@ public class WebServer implements Runnable {
         // A06: 旧实现「首次改名失败 → 删旧成品 → 二次改名不检查结果就 return total」，
         // 会造成旧片已删、新片没到位却仍报「完成」。改用 publishFile：
         // 失败时抛异常（任务标记 error），且旧成品要么完整保留、要么被完整替换。
-        publishFile(tmp, out);
+        // 复审 P3-6(v3): HLS 合并时 tmp 与 out 同路径，Android/Linux 上 rename("a","a") 返回成功，
+        // 但语义冗余；若换到不支持同路径 rename 的文件系统会误报「发布下载文件失败」。跳过即可。
+        if (!tmp.equals(out)) publishFile(tmp, out);
         return total;
     }
 
@@ -1351,7 +1543,9 @@ public class WebServer implements Runnable {
                 boolean headerTooMany = false;
                 while ((line = readLineBytes(in)) != null && !line.isEmpty()) {
                     headerLines++;
-                    headerBytes += line.length();
+                    // 复审 P3-4(v3): 原按 Java 字符数统计，UTF-8 多字节头部会低估实际字节数。
+                    // 单行仍受 readLineBytes 的 MAX_LINE_BYTES 字节上限保护，这里修正累计值。
+                    headerBytes += line.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
                     if (headerLines > MAX_HEADER_LINES || headerBytes > MAX_HEADER_BYTES) {
                         headerTooMany = true;
                         break;
@@ -1450,6 +1644,11 @@ public class WebServer implements Runnable {
                     // v34: 移除 aliasHost（tvguo.com 别名不可访问，只保留真实地址）
                     js.put("realUrl", "http://" + localIp() + ":" + PORT);
                     js.put("resumeOnBoot", store.isResumeOnBoot()); // v16: 开机自动重播开关状态
+                    // v5 P2-5: 只读保护可观测性——前端据此显示横幅，避免"0 条=数据丢了"的误判
+                    js.put("storeWritable", store.isWritable());
+                    js.put("storeLoadedCount", store.size());
+                    String err = store.getLoadError();
+                    js.put("storeError", err == null ? "" : err);
                 } catch (Exception ignored) {}
                 sendJson(js.toString());
 
@@ -1640,11 +1839,30 @@ public class WebServer implements Runnable {
                 sendJson(sysInfoJson().toString());
 
             } else if (path.equals("/api/installstatus")) {
-                // v27: 查询最近一次 APK 安装结果
-                JSONObject js = new JSONObject();
+                // v27: 查询 APK 安装结果；v5 P3-1: 带 reqId 时返回对应请求，避免多客户端串线
+                String wantReq = param(query, "reqId");
+                JSONObject js;
+                JSONObject hit = wantReq.isEmpty() ? null : installStatusMap.get(wantReq);
+                if (hit != null) {
+                    // v5 P3-1: 复制一份再附加字段——直接改 map 内的 JSONObject 是共享可变状态，
+                    // 并发查询 + Receiver 回写时 JSONObject 内部 HashMap 并非线程安全。
+                    js = new JSONObject();
+                    try {
+                        js.put("status", hit.optString("status"));
+                        js.put("name", hit.optString("name"));
+                        js.put("reqId", hit.optString("reqId"));
+                    } catch (Exception ignored) {}
+                } else {
+                    js = new JSONObject();
+                    try {
+                        js.put("status", lastInstallStatus);
+                        js.put("name", lastInstallName);
+                        js.put("reqId", lastInstallReqId); // v4 P3-14
+                    } catch (Exception ignored) {}
+                }
                 try {
-                    js.put("status", lastInstallStatus);
-                    js.put("name", lastInstallName);
+                    // 附加手机包上传状态供前端区分两类失败（不覆盖 status 字段，保持兼容）
+                    js.put("mobileUploadStatus", lastMobileUploadStatus);
                 } catch (Exception ignored) {}
                 sendJson(js.toString());
 
@@ -1658,7 +1876,9 @@ public class WebServer implements Runnable {
                 // v28: 有 WRITE_SECURE_SETTINGS 时直接写 ADB_ENABLED，
                 //      省掉每次重启进「开发者选项」手动开 USB 调试。
                 String on = param(query, "on");
-                boolean enable = !"0".equals(on);
+                // 复审 P3-10(v3): 原实现只要 on 不是 "0" 就开 ADB（?on= / ?on=abc 都会开）。
+                // 收紧为只接受明确的开启值；其余一律视为关闭，避免误触/畸形请求开 ADB。
+                boolean enable = "1".equals(on) || "true".equalsIgnoreCase(on);
                 String err = null;
                 try {
                     Settings.Global.putInt(ctx.getContentResolver(),
@@ -1720,11 +1940,11 @@ public class WebServer implements Runnable {
                 serveMobileApk();
 
             } else if (path.equals("/ui/panel.css")) {
-                // UI-4: 公共样式表
-                serveAsset("ui/panel.css", "text/css; charset=utf-8");
+                // UI-4: 公共样式表；v4 P3-7 静态资源短缓存
+                serveAsset("ui/panel.css", "text/css; charset=utf-8", true);
             } else if (path.equals("/ui/panel.js")) {
-                // UI-4: 公共 JS（GET 协议函数体）
-                serveAsset("ui/panel.js", "application/javascript; charset=utf-8");
+                // UI-4: 公共 JS（GET 协议函数体）；v4 P3-7 静态资源短缓存
+                serveAsset("ui/panel.js", "application/javascript; charset=utf-8", true);
             } else if (path.equals("/api/theme")) {
                 sendJson("{\"ok\":true,\"vars\":" + themeVarsJson() + "}");
             } else if (path.equals("/api/settheme")) {
@@ -1788,7 +2008,9 @@ public class WebServer implements Runnable {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
-            String name = urlDecode(param(query, "name"));
+            // 复审 P2-12(v3): param() 内部已 urlDecode 一次，这里再解会造成文件名含字面 %xx 时二次解码。
+            // 改用 rawParam() 取原始值后只解一次，与 /api/deletebatch 一致。
+            String name = urlDecode(rawParam(query, "name"));
             if (name.isEmpty()) name = "upload.apk";
             // 只取安全文件名，防路径穿越
             name = new File(name).getName();
@@ -1806,11 +2028,13 @@ public class WebServer implements Runnable {
             // 上传到 cache 目录（不占下载目录、不触发空间清理）
             File tmpDir = new File(ctx.getCacheDir(), "apk_upload");
             if (!tmpDir.exists()) tmpDir.mkdirs();
-            File tmp = new File(tmpDir, "upload.apk");
+            // v4 P2-4: 唯一临时名——并发上传时各自独立，避免 A 校验/安装的是 B 的内容。
+            File tmp = File.createTempFile("upload-", ".apk", tmpDir);
             socket.setSoTimeout(60000); // 上传大文件放宽读超时
             long remain = total;
             FileOutputStream fos = new FileOutputStream(tmp);
             byte[] buf = new byte[64 * 1024];
+            // v5 P2-7: 读循环/写盘异常时删除本次临时文件，避免 cache/apk_upload 残留大文件
             try {
                 while (remain > 0) {
                     int n = in.read(buf, 0, (int) Math.min(buf.length, remain));
@@ -1818,25 +2042,75 @@ public class WebServer implements Runnable {
                     fos.write(buf, 0, n);
                     remain -= n;
                 }
-            } finally {
+            } catch (IOException e) {
                 fos.close();
+                tmp.delete();
+                throw e;
             }
+            fos.close();
             if (tmp.length() != total) {
                 tmp.delete();
                 sendJson("{\"ok\":false,\"msg\":\"上传不完整，期望 " + total + " 实际 " + tmp.length() + "\"}");
                 return;
             }
+            // v4 P1-2: 若上传的是本应用包名，必须与当前运行 APK 同签名，否则拒绝。
+            // 其它包名保持原行为（PackageInstaller 会弹系统确认框，由用户在 TV 上确认）。
+            String upPkg = apkPackageName(tmp);
+            // v5 P1-3: 包名解析失败不再静默跳过自包名校验——与手机包链路「读不到就拒绝」一致
+            if (upPkg == null) {
+                tmp.delete();
+                setInstallResult("harden_install:package_unreadable", name);
+                Log.w("CastList", "installapk: package unreadable, refuse");
+                sendJson("{\"ok\":false,\"msg\":\"无法解析 APK 包名，拒绝安装\"}");
+                return;
+            }
+            if (ctx.getPackageName().equals(upPkg)) {
+                String selfSign = selfSignSha256();
+                String upSign = apkSignSha256(tmp);
+                if (selfSign == null || upSign == null || !selfSign.equals(upSign)) {
+                    tmp.delete();
+                    String reason = (selfSign == null || upSign == null)
+                            ? "harden_install:sign_unreadable" : "harden_install:sign_mismatch";
+                    setInstallResult(reason, name);
+                    Log.w("CastList", "installapk: " + reason + " for self package");
+                    sendJson("{\"ok\":false,\"msg\":\"本应用升级包签名校验失败，拒绝安装\"}");
+                    return;
+                }
+            }
             lastInstallName = name;
+            lastInstallReqId = java.util.UUID.randomUUID().toString();
             lastInstallStatus = "installing";
+            // v5 P3-1: 登记活跃 reqId，Receiver 回调把结果写到对应条目
+            activeInstallReqId = lastInstallReqId;
+            JSONObject installing = new JSONObject();
+            try {
+                installing.put("status", "installing");
+                installing.put("name", name);
+                installing.put("reqId", lastInstallReqId);
+            } catch (Exception ignored) {}
+            installStatusMap.put(lastInstallReqId, installing);
+            // v5 P3-1: 条目永不主动删除，长跑会无限增长。超过 32 条时只保留当前活跃条目（粗暴但无泄漏）。
+            if (installStatusMap.size() > 32) {
+                JSONObject keep = installStatusMap.get(activeInstallReqId);
+                installStatusMap.clear();
+                if (keep != null) installStatusMap.put(activeInstallReqId, keep);
+            }
             // 交给 PackageInstaller，异步回调写 lastInstallStatus
             String err = installApk(tmp);
             if (err != null) {
+                tmp.delete(); // v5 P2-7: 提交失败也删除临时文件
                 lastInstallStatus = "fail:" + err;
+                setInstallResult(lastInstallStatus, name); // 同步更新 reqId 条目
+                activeInstallReqId = "";
                 sendJson("{\"ok\":false,\"msg\":" + JSONObject.quote(String.valueOf(err)) + "}");
                 return;
             }
             JSONObject okJs = new JSONObject();
-            try { okJs.put("ok", true); okJs.put("msg", "已上传，正在安装 " + name); } catch (Exception ignored) {}
+            try {
+                okJs.put("ok", true);
+                okJs.put("msg", "已上传，正在安装 " + name);
+                okJs.put("reqId", lastInstallReqId); // v4 P3-14
+            } catch (Exception ignored) {}
             sendJson(okJs.toString());
             // 复审 P3-5: installApk 已把字节复制进 PackageInstaller session，
             // 源缓存 upload.apk（最大 500MB）不再需要，立刻删掉避免长期占用 cache 分区。
@@ -1853,15 +2127,18 @@ public class WebServer implements Runnable {
             long total = -1;
             try { if (cl != null) total = Long.parseLong(cl); } catch (Exception ignored) {}
             if (total <= 0 || total > 100L * 1024 * 1024) {
+                setMobileUploadStatus("fail:size"); // v5 P3-1: 早期拒绝也上报状态，保持通道对称
                 sendJson("{\"ok\":false,\"msg\":\"文件大小无效或超过 100MB\"}");
                 return;
             }
             File out = mobileOverride();
-            File tmp = new File(ctx.getFilesDir(), "mobile.apk.tmp");
+            // v4 P2-4: 唯一临时名，并发上传各自独立；校验与发布都针对本次请求的 tmp。
+            File tmp = File.createTempFile("mobile-upload-", ".apk", ctx.getFilesDir());
             socket.setSoTimeout(60000); // 上传放宽读超时
             FileOutputStream fos = new FileOutputStream(tmp);
             byte[] buf = new byte[64 * 1024];
             long remain = total;
+            // v5 P2-7: 读循环/写盘异常时删除本次临时文件
             try {
                 while (remain > 0) {
                     int n = in.read(buf, 0, (int) Math.min(buf.length, remain));
@@ -1869,11 +2146,15 @@ public class WebServer implements Runnable {
                     fos.write(buf, 0, n);
                     remain -= n;
                 }
-            } finally {
+            } catch (IOException e) {
                 fos.close();
+                tmp.delete();
+                throw e;
             }
+            fos.close();
             if (tmp.length() != total) {
                 tmp.delete();
+                setMobileUploadStatus("fail:incomplete"); // v5 P3-1
                 sendJson("{\"ok\":false,\"msg\":\"上传不完整，期望 " + total + " 实际 " + tmp.length() + "\"}");
                 return;
             }
@@ -1884,21 +2165,176 @@ public class WebServer implements Runnable {
             chk.close();
             if (got < 4 || magic[0] != 'P' || magic[1] != 'K') {
                 tmp.delete();
+                setMobileUploadStatus("fail:not_apk"); // v5 P3-1
                 sendJson("{\"ok\":false,\"msg\":\"不是有效的 APK（缺少 PK 文件头）\"}");
                 return;
             }
-            if (out.exists() && !out.delete()) {
+            // 复审 P1-1(v3) + v4 P1-2: 硬校验包名 + 签名摘要；签名任一读不到直接拒绝，
+            // 不再降级为「只校包名」（v4 认为同包名任意 APK 仍可让扫码用户装到假包）。
+            String upPkg = apkPackageName(tmp);
+            if (!MOBILE_PKG.equals(upPkg)) {
                 tmp.delete();
-                sendJson("{\"ok\":false,\"msg\":\"无法删除旧覆盖包\"}");
+                setMobileUploadStatus("fail:pkg_mismatch"); // v5 P3-1
+                sendJson("{\"ok\":false,\"msg\":\"APK 包名不匹配，拒绝覆盖手机版\"}");
                 return;
             }
+            String baseSign = builtinMobileSign();
+            String upSign = apkSignSha256(tmp);
+            // v4 P1-2: 不再静默降级为「只校包名」。签名基线/上传签名任一读不到即拒绝，
+            // 并在 installstatus 暴露明确错误码（harden_sign:<哪一侧>），方便远程定位。
+            if (baseSign == null || upSign == null) {
+                tmp.delete();
+                String which = (baseSign == null ? "baseline" : "upload");
+                String err = "harden_sign:" + which;
+                setMobileUploadStatus(err); // v5 P3-1: 手机包失败不再污染 APK 安装状态
+                Log.w("CastList", "uploadmobile: " + err + " (refuse, no downgrade)");
+                sendJson("{\"ok\":false,\"msg\":\"无法校验 APK 签名（" + which + "），拒绝覆盖；请用内置包或升级 TV 端\"}");
+                return;
+            }
+            if (!baseSign.equals(upSign)) {
+                tmp.delete();
+                setMobileUploadStatus("harden_sign:mismatch"); // v5 P3-1
+                sendJson("{\"ok\":false,\"msg\":\"APK 签名与内置手机版不一致，拒绝覆盖\"}");
+                return;
+            }
+            // v5 P1-3: versionCode 单调校验，拒绝降级（合法签名 + 旧版本 = 降级攻击面）。
+            // 基线取当前覆盖包（若存在），否则取 assets 内置包；读不到基线时放行（避免误伤合法升级，签名已硬校验兜底）。
+            int upVc = apkVersionCode(tmp);
+            int baseVc = -1;
+            File ovNow = mobileOverride();
+            if (ovNow != null && ovNow.exists()) baseVc = apkVersionCode(ovNow);
+            if (baseVc < 0) {
+                File bi = null;
+                try {
+                    byte[] data = readAsset("mobile.apk");
+                    if (data != null && data.length > 0) {
+                        bi = File.createTempFile("mobile_builtin_vc", ".apk", ctx.getCacheDir());
+                        FileOutputStream fo = new FileOutputStream(bi);
+                        fo.write(data); fo.close();
+                        baseVc = apkVersionCode(bi);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (bi != null) try { bi.delete(); } catch (Exception ignored) {}
+                }
+            }
+            if (upVc >= 0 && baseVc >= 0 && upVc < baseVc) {
+                tmp.delete();
+                setMobileUploadStatus("harden_version:downgrade");
+                Log.w("CastList", "uploadmobile: reject downgrade " + upVc + " < " + baseVc);
+                sendJson("{\"ok\":false,\"msg\":\"拒绝降级：上传包 versionCode " + upVc
+                        + " 小于当前 " + baseVc + "\"}");
+                return;
+            }
+            setMobileUploadStatus("ok");
+            // v4 P2-4: 不再先删旧包——Android/Linux 的 renameTo 覆盖是原子的，
+            // 先删失败会让用户「刚上传的包没了」，还退回内置包。
             if (!tmp.renameTo(out)) {
                 tmp.delete();
-                sendJson("{\"ok\":false,\"msg\":\"写入覆盖包失败\"}");
+                sendJson("{\"ok\":false,\"msg\":\"写入覆盖包失败，旧包保持不变\"}");
                 return;
             }
             Log.i("CastList", "mobile APK overridden: " + total + " bytes");
             sendJson("{\"ok\":true,\"msg\":\"已更新手机版 APK（" + total + " 字节）\",\"size\":" + total + "}");
+        }
+
+        /** 复审 P1-1(v3): 读 APK 包名；失败返回 null。 */
+        private String apkPackageName(File apk) {
+            try {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                return pi == null ? null : pi.packageName;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        /** v5 P1-3: 读 APK versionCode；失败返回 -1（调用方据此决定放行还是拒绝）。 */
+        private int apkVersionCode(File apk) {
+            try {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                if (pi == null) return -1;
+                return pi.versionCode; // API 28 起 deprecated，但仍可读且 minSdk 21 兼容
+            } catch (Exception e) {
+                return -1;
+            }
+        }
+
+        /** 复审 P1-1(v3): 读 APK 签名证书 SHA-256（首个签名），失败返回 null。 */
+        private String apkSignSha256(File apk) {
+            try {
+                int flag = android.os.Build.VERSION.SDK_INT >= 28
+                        ? android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                        : android.content.pm.PackageManager.GET_SIGNATURES;
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageArchiveInfo(apk.getAbsolutePath(), flag);
+                if (pi == null) return null;
+                android.content.pm.Signature[] sigs;
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    if (pi.signingInfo == null) return null;
+                    sigs = pi.signingInfo.getApkContentsSigners();
+                } else {
+                    sigs = pi.signatures;
+                }
+                if (sigs == null || sigs.length == 0) return null;
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                md.update(sigs[0].toByteArray());
+                byte[] digest = md.digest();
+                StringBuilder sb = new StringBuilder();
+                for (byte b : digest) sb.append(String.format("%02X", b & 0xff));
+                return sb.toString();
+            } catch (Exception e) {
+                Log.w("CastList", "apkSignSha256: " + e.getMessage());
+                return null;
+            }
+        }
+
+        /** v4 P1-2: 当前运行 TV 端 APK 的签名摘要——installapk 装本包名时用它比对。 */
+        private String selfSignSha256() {
+            try {
+                int flag = android.os.Build.VERSION.SDK_INT >= 28
+                        ? android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                        : android.content.pm.PackageManager.GET_SIGNATURES;
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageInfo(ctx.getPackageName(), flag);
+                android.content.pm.Signature[] sigs;
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    if (pi.signingInfo == null) return null;
+                    sigs = pi.signingInfo.getSigningCertificateHistory();
+                } else {
+                    sigs = pi.signatures;
+                }
+                if (sigs == null || sigs.length == 0) return null;
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                md.update(sigs[0].toByteArray());
+                StringBuilder sb = new StringBuilder();
+                for (byte b : md.digest()) sb.append(String.format("%02X", b & 0xff));
+                return sb.toString();
+            } catch (Exception e) {
+                Log.w("CastList", "selfSignSha256: " + e.getMessage());
+                return null;
+            }
+        }
+
+        /** 复审 P1-1(v3): 基线签名——从 assets 内置正版 mobile.apk 读取一次并缓存。 */
+        private String builtinMobileSign() {
+            if (cachedBuiltinMobileSign != null) return cachedBuiltinMobileSign;
+            File tmp = null;
+            try {
+                byte[] data = readAsset("mobile.apk");
+                if (data == null || data.length == 0) return null;
+                tmp = File.createTempFile("mobile_builtin", ".apk", ctx.getCacheDir());
+                FileOutputStream fo = new FileOutputStream(tmp);
+                fo.write(data);
+                fo.close();
+                cachedBuiltinMobileSign = apkSignSha256(tmp);
+            } catch (Exception e) {
+                Log.w("CastList", "builtinMobileSign: " + e.getMessage());
+            } finally {
+                if (tmp != null) try { tmp.delete(); } catch (Exception ignored) {}
+            }
+            return cachedBuiltinMobileSign;
         }
 
         /**
@@ -1949,6 +2385,17 @@ public class WebServer implements Runnable {
          * 每 15 秒发一次心跳注释，防止中间设备断开空闲连接。
          */
         private void serveEvents(boolean light) throws IOException {
+            // v4 P3-6: HEAD 不进 SSE 长循环——只返回头、正文 0 字节，立即关闭。
+            // 否则 curl -I / 链接检查器会挂到首次心跳，还白占一个 Handler 线程。
+            if (headOnly) {
+                socket.getOutputStream().write(("HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                        + "Cache-Control: no-cache\r\n"
+                        + "Content-Length: 0\r\n"
+                        + "Connection: close\r\n\r\n").getBytes("UTF-8"));
+                socket.getOutputStream().flush();
+                return;
+            }
             OutputStream os = socket.getOutputStream();
             os.write(("HTTP/1.1 200 OK\r\n"
                     + "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -2127,28 +2574,74 @@ public class WebServer implements Runnable {
          * 无 Host（HTTP/1.0 老客户端）仍放行，保持零配置兼容。
          * 未接受：鉴权/token、写接口改 POST——与既定禁区冲突。
          */
+        /** v4 P2-2: 粗判是否为 IP 字面量。只有字面量才交给 InetAddress 规范化，
+         *  主机名一律走白名单查表——绝不对其做 DNS 解析（那会重开 DNS Rebinding 口子）。 */
+        private boolean looksLikeIpLiteral(String s) {
+            if (s.indexOf(':') >= 0) return true; // IPv6（含冒号即按字面量处理）
+            String[] parts = s.split("\\.", -1);
+            if (parts.length != 4) return false;
+            for (String p : parts) {
+                if (p.isEmpty() || p.length() > 3) return false;
+                int v = 0;
+                for (int i = 0; i < p.length(); i++) {
+                    char c = p.charAt(i);
+                    if (c < '0' || c > '9') return false;
+                    v = v * 10 + (c - '0');
+                }
+                // v5 P3-2: 严格校验 0-255。旧实现放行 999.999.999.999，
+                // 会被 InetAddress.getByName 当域名做 DNS 解析，与"绝不解析任意 Host"相悖。
+                if (v > 255) return false;
+            }
+            return true;
+        }
+
         private boolean hostIsForeign() {
             String host = headers.get("host");
             if (host == null || host.isEmpty()) return false; // 无 Host 头 → 放行（老客户端）
-            String h = host.trim().toLowerCase(Locale.US);
-            int colon = h.lastIndexOf(':');
-            if (colon > 0) {
-                String portPart = h.substring(colon + 1);
-                try { if (Integer.parseInt(portPart) != PORT) return true; }
-                catch (NumberFormatException nfe) { return true; }
-                h = h.substring(0, colon);
+            String raw = host.trim().toLowerCase(Locale.US);
+            String addr;
+            int port = PORT; // v4 P2-2: Host 不带端口视为 18090
+            if (raw.startsWith("[")) {
+                // IPv6 字面量：[fe80::1%25wlan0]:18090 / [::1]
+                int close = raw.indexOf(']');
+                if (close < 0) return true; // 畸形 → foreign
+                addr = raw.substring(1, close);
+                String rest = raw.substring(close + 1);
+                if (rest.startsWith(":")) {
+                    try { port = Integer.parseInt(rest.substring(1)); }
+                    catch (Exception e) { return true; }
+                } else if (!rest.isEmpty()) return true;
+            } else {
+                // 只有单个冒号才是端口分隔；裸 IPv6（fe80::1%25wlan0）有多个冒号
+                int colon = raw.lastIndexOf(':');
+                if (colon >= 0 && raw.indexOf(':') == colon) {
+                    try { port = Integer.parseInt(raw.substring(colon + 1)); }
+                    catch (Exception e) { return true; }
+                    addr = raw.substring(0, colon);
+                } else {
+                    addr = raw;
+                }
             }
-            if (h.startsWith("[") && h.endsWith("]")) h = h.substring(1, h.length() - 1); // IPv6
-            if ("localhost".equals(h) || "127.0.0.1".equals(h) || "::1".equals(h)) return false;
+            if (port != PORT) return true; // 带端口时必须等于 18090
+            addr = addr.replace("%25", "%"); // 浏览器把 IPv6 scope 的 % 编成 %25
+            int pct = addr.indexOf('%');
+            if (pct > 0) addr = addr.substring(0, pct); // 剥离 scope 再比较
+            if ("localhost".equals(addr) || "127.0.0.1".equals(addr) || "::1".equals(addr)) return false;
+            if (!looksLikeIpLiteral(addr)) {
+                return !HOST_ALLOW_NAMES.contains(addr); // 显式白名单，不解析 DNS
+            }
             try {
+                java.net.InetAddress target = java.net.InetAddress.getByName(addr);
                 java.util.Enumeration<java.net.NetworkInterface> ifs =
                         java.net.NetworkInterface.getNetworkInterfaces();
                 while (ifs.hasMoreElements()) {
-                    java.net.NetworkInterface ni = ifs.nextElement();
-                    java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                    java.util.Enumeration<java.net.InetAddress> addrs =
+                            ifs.nextElement().getInetAddresses();
                     while (addrs.hasMoreElements()) {
-                        java.net.InetAddress a = addrs.nextElement();
-                        if (a.getHostAddress().equals(h)) return false;
+                        String ha = addrs.nextElement().getHostAddress();
+                        int hp = ha.indexOf('%');
+                        if (hp > 0) ha = ha.substring(0, hp); // 本机地址也去 scope
+                        if (target.equals(java.net.InetAddress.getByName(ha))) return false;
                     }
                 }
             } catch (Exception ignored) {}
@@ -2166,25 +2659,53 @@ public class WebServer implements Runnable {
                 try {
                     URL ou = new URL(origin);
                     String oh = ou.getHost().toLowerCase(Locale.US);
-                    // Host 头可能带端口（"192.168.1.5:18090"）也可能不带
-                    String hh = host.split(":")[0].toLowerCase(Locale.US);
+                    // v5 P3-2: 原 host.split(":")[0] 对 IPv6（[::1]:18090）取到 "["，
+                    // 与 Origin 的 [::1] 不匹配而误挡。改用与 hostIsForeign 一致的 IPv6 感知解析。
+                    String rawHost = host.trim().toLowerCase(Locale.US);
+                    String hh;          // Host 的 host 部分
+                    int hp = 80;        // Host 端口，缺省按 80
+                    if (rawHost.startsWith("[")) {
+                        int close = rawHost.indexOf(']');
+                        if (close < 0) return true; // 畸形 → 拦
+                        hh = rawHost.substring(1, close);
+                        String rest = rawHost.substring(close + 1);
+                        if (rest.startsWith(":")) {
+                            try { hp = Integer.parseInt(rest.substring(1).trim()); }
+                            catch (NumberFormatException nfe) { return true; }
+                        } else if (!rest.isEmpty()) return true;
+                    } else {
+                        int colon = rawHost.lastIndexOf(':');
+                        // 只有单个冒号才是端口分隔；裸 IPv6 有多个冒号，整体当 host
+                        if (colon >= 0 && rawHost.indexOf(':') == colon) {
+                            hh = rawHost.substring(0, colon);
+                            try { hp = Integer.parseInt(rawHost.substring(colon + 1).trim()); }
+                            catch (NumberFormatException nfe) { return true; }
+                        } else {
+                            hh = rawHost;
+                        }
+                    }
+                    // IPv6 scope（%25 / %）两边都剥离再比较
+                    hh = stripScope(hh);
+                    oh = stripScope(oh);
                     if (!oh.equals(hh)) return true;
                     // 端口：Origin 缺省按协议默认端口（http=80 / https=443），
                     // Host 缺省端口则视为 80（浏览器访问 18090 时一定带端口）。
                     int op = ou.getPort() != -1 ? ou.getPort()
                             : ("https".equalsIgnoreCase(ou.getProtocol()) ? 443 : 80);
-                    int hp = 80;
-                    int colon = host.lastIndexOf(':');
-                    if (colon > 0) {
-                        try { hp = Integer.parseInt(host.substring(colon + 1).trim()); }
-                        catch (NumberFormatException nfe) { return true; }
-                    }
                     if (op != hp) return true;
                     // 协议：本服务只跑明文 HTTP，https 的同 host 页面也视为跨站
                     if (!"http".equalsIgnoreCase(ou.getProtocol())) return true;
                 } catch (Exception e) { return true; }
             }
             return false;
+        }
+
+        /** v5 P3-2: 剥离 IPv6 scope（%25xxx / %xxx），供 Origin/Host 比对统一口径 */
+        private String stripScope(String addr) {
+            if (addr == null) return "";
+            String s = addr.replace("%25", "%");
+            int pct = s.indexOf('%');
+            return pct > 0 ? s.substring(0, pct) : s;
         }
 
         // 请求头缓存（仅 Range 需要）
@@ -2340,12 +2861,45 @@ public class WebServer implements Runnable {
 
         /** GET /qr.js：返回 assets 里的静态 JS */
         private void serveAsset(String name, String ctype) throws IOException {
+            serveAsset(name, ctype, false);
+        }
+
+        /**
+         * v4 P3-7: cacheable=true 时给静态资源加短时缓存（max-age=300）。
+         * 只用于 /ui/panel.css、/ui/panel.js 这类随 APK 发布、运行中不变的资源；
+         * 页面/接口仍走 no-cache，避免主题等动态内容被缓存。
+         */
+        private void serveAsset(String name, String ctype, boolean cacheable) throws IOException {
             byte[] data = readAsset(name);
             if (data == null) {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
-            sendBytes(data, ctype, null);
+            if (!cacheable) {
+                sendBytes(data, ctype, null);
+                return;
+            }
+            // v5 P3-11: 静态资源加 ETag（构建号 + 长度 + 内容哈希），
+            // 升级 APK 后内容变 → ETag 变 → 浏览器重取，避免"新服务端 + 旧 panel.js"。
+            String etag = "\"" + BUILD_TAG.replace(' ', '-') + "-" + data.length
+                    + "-" + Integer.toHexString(Arrays.hashCode(data)) + "\"";
+            String inm = headers.get("if-none-match");
+            if (inm != null && inm.trim().equals(etag)) {
+                send("HTTP/1.1 304 Not Modified\r\nETag: " + etag
+                        + "\r\nCache-Control: public, max-age=300\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            StringBuilder head = new StringBuilder();
+            head.append("HTTP/1.1 200 OK\r\n");
+            head.append("Content-Type: ").append(ctype).append("\r\n");
+            head.append("Content-Length: ").append(data.length).append("\r\n");
+            head.append("Cache-Control: public, max-age=300\r\n");
+            head.append("ETag: ").append(etag).append("\r\n"); // v5 P3-11
+            head.append("Connection: close\r\n\r\n");
+            OutputStream os = socket.getOutputStream();
+            os.write(head.toString().getBytes("UTF-8"));
+            if (!headOnly) os.write(data);
+            os.flush();
         }
 
         // ===== v22: WebDAV 最小实现（供 Windows 资源管理器映射网络驱动器）=====
@@ -2382,6 +2936,13 @@ public class WebServer implements Runnable {
             if (path.startsWith("/dav")) path = path.substring(4);
             if (path.isEmpty()) path = "/";
 
+            // v4 P2-9: 只支持根目录（扁平下载目录，无子目录）。
+            // 实测 /dav/foo/ 与 /dav/ 都返回 207 + 同一份 98KB 根列表，客户端会缓存错误结果。
+            if (!"/".equals(path)) {
+                send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+
             if ("OPTIONS".equals(method)) {
                 sendRaw(200, "OK", "text/plain",
                         "DAV: 1,2\r\nAllow: OPTIONS, PROPFIND, GET, HEAD\r\n", new byte[0]);
@@ -2391,7 +2952,12 @@ public class WebServer implements Runnable {
             // PROPFIND：列出根目录（downloads）下的文件
             String depth = headers.get("depth");
             if (depth == null || depth.isEmpty()) depth = "1";
-            int dep = "0".equals(depth) ? 0 : 1; // 只支持 0/1，无穷大降级为 1
+            // v4 P2-9: 不再静默把 infinity 降级为 1——明确 403，避免客户端误以为支持递归。
+            if ("infinity".equalsIgnoreCase(depth.trim())) {
+                send("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            int dep = "0".equals(depth) ? 0 : 1;
 
             // 构造 href 前缀：Windows 访问 \\IP@18090\DavWWWRoot，PROPFIND 目标是 "/"
             String host = headers.get("host");
@@ -2548,7 +3114,18 @@ public class WebServer implements Runnable {
         private String listHtml() {
             String mobileCard = render("ui/mobile.html", uiMap(
                     "MOBILE_URL", esc("http://" + localIp() + ":" + PORT + "/mobile.apk")));
+            // v5 P2-5: 只读横幅放 #dyn 外（SSE 只更新 dyn，横幅不会被冲掉）。
+            // 提示先导出备份，不显示"0 条=数据丢了"的误判。
+            String roBanner = "";
+            if (!store.isWritable()) {
+                String err = store.getLoadError();
+                roBanner = "<div class=\"bar2\" style=\"background:#fff3cd;color:#7a5b00;border:1px solid #ffcc80\">"
+                        + "<strong>⚠ 记录文件损坏，已进入只读保护</strong>：原文件已保留未覆盖，"
+                        + "请先在下方工具行导出备份再处理。加载错误：" + esc(err == null ? "" : err)
+                        + "（已载入 " + store.size() + " 条）</div>";
+            }
             return render("ui/index.html", uiMap(
+                    "RO_BANNER", roBanner,
                     "LIST_BODY", listBodyHtml(),
                     "MOBILE_CARD", mobileCard,
                     "DL_DIR", esc(dlDir.getAbsolutePath())));
@@ -2618,7 +3195,9 @@ public class WebServer implements Runnable {
                 if (!dur.isEmpty()) state += " · " + dur;
                 // M1: 同名不同片被另存时明确标出，文件名旁可见，不靠通知
                 if (r.optBoolean("conflict", false)) {
-                    state = "⚠️ 同名另存为 " + esc(recFileName(r)) + " · " + state;
+                    // v4 P3-2: 不在这里 esc——下方 clip-state 已经对 state 统一转义一次，
+                    // 内层再 esc 会让文件名里的 & 变成 &amp; 二次转义。
+                    state = "⚠️ 同名另存为 " + recFileName(r) + " · " + state;
                 }
                 boolean faved = r.optBoolean("favorite", false);
                 String favBtn = "<a class=\"btn fav" + (faved ? " on" : "") + "\" "
@@ -2861,23 +3440,27 @@ public class WebServer implements Runnable {
         }
     }
 
-    /** CPU 型号：优先 Hardware（Amlogic），再试 model name */
+    /** CPU 型号：优先 Hardware（Amlogic），再试 model name。复审 P3-8(v3): 型号运行时不变，缓存结果。 */
+    private static volatile String cachedCpuModel = null;
     private static String readCpuModel() {
+        if (cachedCpuModel != null) return cachedCpuModel;
         BufferedReader br = null;
+        String result = "未知";
         try {
             br = new BufferedReader(new FileReader("/proc/cpuinfo"));
             String line;
             while ((line = br.readLine()) != null) {
                 if (line.startsWith("Hardware") || line.startsWith("model name")) {
                     int p = line.indexOf(':');
-                    if (p > 0) return line.substring(p + 1).trim();
+                    if (p > 0) { result = line.substring(p + 1).trim(); break; }
                 }
             }
         } catch (Exception ignored) {
         } finally {
             if (br != null) try { br.close(); } catch (Exception ignored) {}
         }
-        return "未知";
+        cachedCpuModel = result;
+        return result;
     }
 
     /** /proc/stat 首行采样：{总时间, 用户态, 系统态, 空闲态}，单位 jiffies（累计值） */

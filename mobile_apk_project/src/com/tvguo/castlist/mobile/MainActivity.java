@@ -44,6 +44,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -109,10 +111,16 @@ public class MainActivity extends Activity {
     // （下载本身互不影响，只是提示错乱）。改为线程安全的文件名集合。
     // 复审 P1-4: Android 6-9 写公共目录需运行时授权；申请期间暂存待下载文件名
     private static final int REQ_STORAGE = 1001;
-    private static volatile String sPendingSave = null;
-    private static final Set<String> sSavingFiles =
-            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    // v4 P2-8: 待保存队列化——Android 6-9 授权对话框出现前连点两个下载，
+    // 旧的单槽 String 会让第二个覆盖第一个，授权后只有最后一个开始。
+    private static final ConcurrentLinkedQueue<String> sPendingSave =
+            new ConcurrentLinkedQueue<String>();
+    // v4 P2-8: 改成引用计数——同一文件名两个任务时，先完成的 remove 不会让仍在跑的后一个图标提前消失。
+    private static final ConcurrentHashMap<String, AtomicInteger> sSavingFiles =
+            new ConcurrentHashMap<String, AtomicInteger>();
 
+    // v5 P2-5: 只读保护提示只弹一次，避免每次下拉刷新都打扰用户
+    private static boolean sRoWarned = false;
     private List<JSONObject> records = new ArrayList<JSONObject>();
     private List<JSONObject> favRecords = new ArrayList<JSONObject>();
     // v1.3: 已下载文件 文件名→字节数（既用于判断"已下载"，也用于列表项显示文件体积）
@@ -133,6 +141,10 @@ public class MainActivity extends Activity {
     private int pendingTab = -1;   // -1 = 首次启动，无需恢复
     private int pendingListPos = -1, pendingListTop = 0, pendingListId = -1;
     private int pendingFavPos  = -1, pendingFavTop  = 0, pendingFavId  = -1;
+
+    // 从后台切回前台时刷新用：onCreate 之后的第一次 onResume 不刷新
+    //（冷启动 / 旋转重建已由 onCreate → startDiscover() 负责加载）
+    private boolean resumedOnce = false;
 
     // 下拉刷新手势状态
     private float touchStartY = 0f;
@@ -269,6 +281,60 @@ public class MainActivity extends Activity {
         if (!sSavingFiles.isEmpty()) updateStatus();
     }
 
+    /**
+     * 从后台切回前台时按当前页签刷新。
+     * App 切走再切回不会重建 Activity，onCreate 不会再跑，界面会停在切走那一刻的旧快照；
+     * 手机端没有 SSE 订阅，所以这里补一次主动拉取（服务端仍是唯一真相源）。
+     *
+     * onCreate 之后的第一次 onResume 直接跳过：冷启动与旋转重建已由
+     * onCreate → startDiscover() 负责加载，重复拉取没有意义。
+     */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!resumedOnce) {
+            resumedOnce = true;
+            return;
+        }
+        if (api == null || tvIp == null) return; // 未连接：无数据可刷新
+        // 记住当前位置，刷新后滚回原来那条（与旋转恢复共用同一套 pending* 字段）
+        // 顶端（第 0 条可见）不需要记：刷新后本来就该停在最新一条
+        if (currentTab == TAB_LIST) {
+            rememberScroll(listView, adapter, false);
+            loadData();
+        } else if (currentTab == TAB_FAV) {
+            rememberScroll(favListView, favAdapter, true);
+            loadFavs();
+        } else {
+            updateStatus(); // 关于页无列表数据，只刷新状态与剩余空间
+        }
+    }
+
+    /**
+     * 刷新前记住「看到哪儿了」，写入 pending* 字段，供 loadData()/loadFavs() 回来后恢复。
+     * 顶端（firstVisiblePosition == 0）不记：置 -1 表示无需恢复，刷新后停在最新一条。
+     * 非顶端按 id 优先恢复——刷新期间若电视果新增/删除记录，仍停在原来那条而不是整体偏移。
+     */
+    private void rememberScroll(ListView lv, RecordAdapter ad, boolean fav) {
+        int pos = lv.getFirstVisiblePosition();
+        View first = lv.getChildAt(0);
+        int top = first == null ? 0 : first.getTop();
+        int id = -1;
+        if (pos > 0 && pos < ad.getCount()) {
+            try { id = ((JSONObject) ad.getItem(pos)).optInt("id", -1); }
+            catch (Exception ignored) { }
+        }
+        if (fav) {
+            pendingFavPos = pos > 0 ? pos : -1;
+            pendingFavTop = top;
+            pendingFavId  = id;
+        } else {
+            pendingListPos = pos > 0 ? pos : -1;
+            pendingListTop = top;
+            pendingListId  = id;
+        }
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -374,7 +440,9 @@ public class MainActivity extends Activity {
         favListView.setVisibility(tab == TAB_FAV ? View.VISIBLE : View.GONE);
         aboutView.setVisibility(tab == TAB_ABOUT ? View.VISIBLE : View.GONE);
         paintTabs();
-        if (tab == TAB_FAV && api != null && favRecords.isEmpty()) loadFavs();
+        // 每次进入收藏页都重新拉取：服务端是收藏数据的唯一真相源，
+        // 原来的 favRecords.isEmpty() 判断会让新增收藏在切页时看不到
+        if (tab == TAB_FAV && api != null) loadFavs();
         updateStatus();
     }
 
@@ -458,7 +526,7 @@ public class MainActivity extends Activity {
         if (!sSavingFiles.isEmpty()) {
             StringBuilder names = new StringBuilder();
             int n = 0;
-            for (String f : sSavingFiles) {
+            for (String f : sSavingFiles.keySet()) {
                 if (n == 2) { names.append(" 等 ").append(sSavingFiles.size()).append(" 个文件"); break; }
                 if (n > 0) names.append("、");
                 names.append(f);
@@ -661,7 +729,11 @@ public class MainActivity extends Activity {
                     if (c == null) return;
                     // 方案 A：TV 是唯一权威，启动 / 下拉刷新时查询一次主题（失败回退默认色）
                     final Theme t = fetchTheme(c);
-                    final JSONArray recs = c.json("/api/list").getJSONArray("records");
+                    JSONObject listObj = c.json("/api/list");
+                    final JSONArray recs = listObj.getJSONArray("records");
+                    // v5 P2-5: TV 索引损坏进入只读时提示用户，避免"0 条=数据丢了"的误判
+                    final boolean storeWritable = listObj.optBoolean("storeWritable", true);
+                    final String storeError = listObj.optString("storeError", "");
                     JSONArray fs = c.array("/api/files");
                     // v1.3: 同时记录文件体积（字节），供列表项「已下载 xx MB」显示
                     final Map<String, Long> fileMap = new HashMap<String, Long>();
@@ -696,6 +768,15 @@ public class MainActivity extends Activity {
                                 pendingListPos = -1;
                             }
                             pullHint.setVisibility(View.GONE);
+                            // v5 P2-5: TV 索引损坏只读时提示一次，避免"0 条=数据丢了"的误判
+                            if (!storeWritable && !sRoWarned) {
+                                sRoWarned = true;
+                                toast("电视果记录文件损坏，已进入只读保护；原文件保留，请先导出备份");
+                                if (storeError != null && !storeError.isEmpty())
+                                    Log.w("CastMobile", "TV store read-only: " + storeError);
+                            } else if (storeWritable) {
+                                sRoWarned = false; // 恢复正常后允许下次再提示
+                            }
                             updateStatus();
                         }
                     });
@@ -899,7 +980,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28
                 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
                         != PackageManager.PERMISSION_GRANTED) {
-            sPendingSave = fn;
+            sPendingSave.add(fn); // v4 P2-8: 入队，多次点击都保留
             requestPermissions(
                     new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
             return;
@@ -914,12 +995,14 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_STORAGE) return;
-        String fn = sPendingSave;
-        sPendingSave = null;
-        if (fn == null) return;
+        // v4 P2-8: 依次处理队列里所有待保存文件；未授权时同样要清空队列，避免下次授权重复下载。
+        java.util.List<String> pending = new java.util.ArrayList<String>();
+        String fn;
+        while ((fn = sPendingSave.poll()) != null) pending.add(fn);
+        if (pending.isEmpty()) return;
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            toast("已获得存储权限，开始下载：" + fn);
-            startSaveToPhone(fn);
+            for (String p : pending) startSaveToPhone(p);
+            toast("已获得存储权限，开始下载 " + pending.size() + " 个文件");
         } else {
             toast("未授权存储权限，无法保存到手机（Android 9 及以下需要）");
         }
@@ -927,21 +1010,36 @@ public class MainActivity extends Activity {
 
     /** 把真正的下载任务投递到线程池（供正常入口与权限回调共用） */
     private void startSaveToPhone(final String fn) {
-        sSavingFiles.add(fn); // CR-17: 多槽位
+        // 复审 P3-3(v3): 授权回调期间若已断开连接，api 为 null；原实现直接传给下载线程
+        // 抛 NPE 最终提示「下载失败：null」。入口统一拦截，正常入口与权限回调都覆盖。
+        if (api == null) {
+            toast("连接已断开，请重新发现电视后重试");
+            return;
+        }
+        // v4 P2-8: 引用计数 +1；多次同名下载不会互相提前清状态
+        AtomicInteger cnt = sSavingFiles.get(fn);
+        if (cnt == null) {
+            AtomicInteger fresh = new AtomicInteger(0);
+            cnt = sSavingFiles.putIfAbsent(fn, fresh);
+            if (cnt == null) cnt = fresh;
+        }
+        cnt.incrementAndGet();
         updateStatus();
+        // v4 P2-8: 快照提到 execute 之前——任务真正执行时 api 可能已被重新探测替换，
+        // 原实现在 Runnable 内部才取 api，会用旧设备的文件名打到新设备。
+        final ApiClient c = api;
         pool().execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    // 复审 P2-10: 固定快照，避免下载途中 api 被重新探测替换、
-                    // 请求打到另一台设备而文件名来自旧设备。
-                    final ApiClient c = api;
                     if (Build.VERSION.SDK_INT >= 29) downloadViaMediaStore(fn, c);
                     else downloadLegacy(fn, c);
                 } catch (Exception e) {
                     toast("下载失败：" + e.getMessage());
                 } finally {
-                    sSavingFiles.remove(fn); // CR-17: 只清自己这一条，不影响其它在途任务
+                    // v4 P2-8: 引用计数 -1，归零才从集合移除
+                    AtomicInteger cur = sSavingFiles.get(fn);
+                    if (cur != null && cur.decrementAndGet() <= 0) sSavingFiles.remove(fn, cur);
                     runOnUiThread(new Runnable() {
                         @Override public void run() { updateStatus(); }
                     });
@@ -1049,7 +1147,8 @@ public class MainActivity extends Activity {
         try {
             written = c.download(fn, fos, null);
         } catch (Exception e) {
-            try { fos.close(); } catch (Exception ignored) { }
+            // 复审 P3-9(v3): 原实现 catch 与 finally 各 close 一次 fos，第二次抛异常虽被吞掉但多余。
+            // 统一由 finally 关闭，这里只负责清理临时文件并抛出。
             try { if (part.exists() && !part.delete()) Log.w("CastMobile", "part cleanup failed"); }
             catch (Exception ignored) { }
             throw e; // 旧片保持原样

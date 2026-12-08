@@ -17,7 +17,7 @@ import android.util.Log;
 public class InstallResultReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context ctx, Intent intent) {
-        android.content.pm.PackageInstaller pi = null;
+        // 复审 P3-11(v3): 删除未使用的局部变量 pi（原仅为编译警告）。
         int status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS,
                 android.content.pm.PackageInstaller.STATUS_FAILURE);
         String msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);

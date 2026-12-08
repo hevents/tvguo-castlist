@@ -3,6 +3,37 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.3 — 2026-12-08
+
+对应内部构建 `build 73`（网页徽标 `build 73`），`versionCode=5` / `versionName=1.3`（TV 与手机统一）。
+**来源**：第五份独立复审（`电视果-代码审查报告-2026-12-08-独立复审-v5.md`，26 项）+ 用户真机实测发现的两处手机端缺陷。逐条核实后落地 8 项低风险加固，并补上第四份复审的漏做项。
+
+### 📱 手机端缺陷修复（用户实测发现）
+- **收藏页不刷新**：进收藏页的条件是 `favRecords.isEmpty()`，收藏过一条后每次切到收藏页都不再拉取，显示的永远是第一次的旧快照。改为**每次进收藏页都 `loadFavs()`**，服务端是唯一真相源（只做这一处：不在收藏时预拉，避免重复请求）
+- **从其它 App 切回不刷新**：手机端此前**只有 `onCreate`，完全没有 `onResume` / `onPause`**，切后台再回来 Activity 不重建、界面停留在切走那一刻的快照。新增 `onResume()` + `resumedOnce` 标志：冷启动 / 旋转（`onCreate` 已加载）首次跳过，之后每次回前台按当前页签刷新——列表页 `loadData()`、收藏页 `loadFavs()`、关于页 `updateStatus()`
+- **回前台时的滚动位置**：新增 `rememberScroll()`，与旋转恢复共用 `pendingListPos/Top/Id` 字段。**当前可见位置在顶端则直接刷新**（不恢复，停在最新一条）；**非顶端则记下 `pos/top/id`**，刷新后按 id 优先滚回原来那条（id 取不到时回退 position），即使刷新期间新增/删除记录也不会整体偏移
+
+### 🛡️ 存储只读可见性（补 1.2.1 漏做项）
+- **P2-5 存储状态透出**：`Store` 新增 `isWritable()` / `loadError()`，`/api/list` 增加 `storeWritable` / `storeError` / `storeLoadedCount` 三个字段。存储损坏进入只读模式时，**网页首页显示红色只读横幅**（占位符 `{{RO_BANNER}}` 在 `#dyn` 之外，SSE 局部刷新不会冲掉），**手机端弹一次 Toast**（`sRoWarned` 防下拉刷新反复弹）。此前只读模式完全不可见，用户会以为"收藏成功"但实际没落盘
+
+### 🔒 并发与兼容性加固
+- **P2-6 `resumeDone` 加 `volatile`**：主线程写、工作线程读的跨线程可见性问题
+- **P2-8 `jobs.compute()` 改 API 21 兼容写法**：`Map.compute()` 是 API 24 才有，minSdk 21 设备上会 `NoSuchMethodError`。改为 `synchronized (jobsLock)` + `containsKey/get/put` 的等效原子实现，语义不变
+- **P3-2 Host 白名单的 IPv6 与非法 IP 处理**：原 `host.split(":")[0]` 对 IPv6 会取到 `"["` 导致回环被误挡；`lastIndexOf(':')` 对裸 IPv6 会把地址尾巴当端口。改为 IPv6 感知解析；`looksLikeIpLiteral` 增加 **IPv4 段 0–255 范围校验**，避免 `999.999.999.999` 被当字面量交给 `InetAddress.getByName` 触发 DNS 解析（违背"绝不解析 Host"的约定）。实测 `[::1]:18090` 放行、`999.999.999.999` 拒绝
+- **P3-1 安装状态按 reqId 隔离**（轻量兼容层）：新增 `installStatusMap`（`ConcurrentHashMap`，超 32 条裁剪）+ `activeInstallReqId`；`/api/installstatus?reqId=X` 优先返回该 reqId 的条目，无 reqId 时兼容取最新。**手机包上传失败改走独立的 `mobileUploadStatus`**，不再污染 `installStatus`。补齐了四个早期拒绝分支（大小无效 / 上传不完整 / 非 APK / 包名不匹配）的状态上报。局限：静态 Receiver 无法回传 reqId，多次并发上传时结果仍归最后一次
+- **P1-3（部分）上传校验**：`/api/installapk` 的 `apkPackageName()` 返回 null 时**直接拒绝**（原代码继续走到签名比对）；新增 `apkVersionCode()` 读取上传包 versionCode 的辅助方法
+- **P2-7 上传临时文件清理**：读循环 / 写盘异常与 `installApk` 失败分支均删除临时文件；启动后台迁移时新增 `cleanupStaleUploads()`，清理 `cache/apk_upload/upload-*` 与 `filesDir/mobile-upload-*` 中超 24 小时的残留
+
+### 🌐 前端
+- **P3-5 `status.html` 走 `pageFetch`**：`setAdb` / `pollInstall` 改用 `pageFetch(url, statusCtrls)`，与其它页面一致地登记 controller；安装轮询定时器提为全局 `installPollT` 并纳入 `stopStatusPoll`，离开状态页时真正停掉轮询
+- **P3-11 静态资源 ETag**：`panel.css` / `panel.js` 等返回 `ETag: "build-73-<长度>-<内容哈希>"`，支持 `If-None-Match` 返回 **304（正文 0 字节）**，配合原有 `Cache-Control: public, max-age=300` 减少重复传输
+
+### 未做（既定禁区 / 结构性风险）
+鉴权 / token / 改 POST / 二次确认（P1-1 整条）、有界线程池与统计缓存（P2-2）、读接口 Host 校验（P1-2，技术上可行但边际收益有限且增加误伤面）、`versionCode` 降级拒绝（会造污染包）、真实 reqId 并发上传（需改 PendingIntent extras）、fMP4 `EXT-X-MAP`、TS 容器改名。
+
+### 升级注意
+覆盖安装不删记录 / 收藏 / 文件，但会重置 `WRITE_SECURE_SETTINGS`（adb 路需重新 `pm grant`）。手机端需**重新扫码安装**（第 7 次）。**若此前用网页上传过手机包，升级后必须调 `/api/resetmobile` 清掉 `filesDir/mobile.apk` 覆盖包**，否则设备会继续提供旧包（`serveMobileApk()` 优先返回覆盖包，重编 TV 只更新 assets 内置包）。
+
 ## 1.2.1 — 2026-12-08
 
 对应内部构建 `build 72`（网页徽标 `build 72`），`versionCode=4` / `versionName=1.2.1`（TV 与手机统一）。

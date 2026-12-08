@@ -34,6 +34,9 @@ public class Poller implements Runnable {
     private String lastUri = "";
     private int lastPosSec = -1;
     private long lastFallbackTouch = 0;
+    // 复审 P2-1(v3): 同一会话里元数据（标题/时长）可能首轮拿不到。记录本会话已尝试补全次数，
+    // 允许有限次（2 次）补全，避免"永久 return 导致记录停在 (无标题)"。换 URI 时重置。
+    private int fillAttempts = 0;
 
     public Poller(Context ctx, WebServer webServer) {
         this.ctx = ctx;
@@ -90,15 +93,29 @@ public class Poller implements Runnable {
         // 下次同 URI 同进度会被判成「同一段播放」直接 return，这条投屏永远不再入库
         // （实测：移除写入障碍后连轮询六次仍零记录，直到进度推进到第 30 秒才入库）。
         long nowMs = System.currentTimeMillis();
+        // v4 P3-8: URI 变化即重置元数据补全计数——不论是否新增记录。
+        // 旧实现只在 isNew 分支重置：用户重新投一个「已存在」的 URL 时 isNew=false，
+        // fillAttempts 沿用上一次会话耗尽的 2，导致本次会话标题/时长永久补全不了。
+        if (!uri.equals(lastUri)) fillAttempts = 0;
+        boolean quietFill = false; // 复审 P2-1(v3): 本轮是否为「同会话仅补全元数据」
         if (uri.equals(lastUri)) {
             boolean sameSession = posSec >= 0 && lastPosSec >= 0
                     && posSec >= lastPosSec && posSec - lastPosSec <= 20;
             boolean fallbackQuiet = posSec < 0 && nowMs - lastFallbackTouch < 60000L;
-            // 复审 P2-7: 旧实现还要求 title/duration 都非空才 return；部分源（开机早期、
-            // 某些直播）常年拿不到这两个字段 → 每 10 秒一次 add→touch→save→fsync，
-            // 白白磨损 eMMC 且让 SSE 版本号不停跳。同一 URI 且进度连续本身就足以判定同一会话，
-            // 元数据缺失不再作为"必须重复 touch"的理由（首次入库仍由 uri.equals(lastUri) 为假保证）。
-            if (sameSession || fallbackQuiet) return;
+            // 复审 P2-7: 同一 URI 且进度连续本身足以判定同一会话，元数据缺失不再作为"必须重复 touch"的理由。
+            // 复审 P2-1(v3): 但首轮元数据（标题/时长）可能尚未就绪，永久 return 会让记录停在 (无标题)、
+            // 影响下载文件名并互相冲突。这里允许每会话最多 2 次"仅补全元数据"的 add()
+            // （重复 URL 走 fillMissing，不新增、不触发下载），之后仍按 quiet 处理。
+            if (sameSession || fallbackQuiet) {
+                boolean metaMissing = title.isEmpty() || duration.isEmpty()
+                        || "(无标题)".equals(title);
+                if (metaMissing && fillAttempts < 2) {
+                    fillAttempts++;
+                    quietFill = true; // 继续往下补全，但不更新进度基线、不触发下载
+                } else {
+                    return;
+                }
+            }
         }
 
         JSONObject info = new JSONObject();
@@ -121,14 +138,25 @@ public class Poller implements Runnable {
             Log.w("CastList", "poll: 入库写盘失败，保留去重状态待重试: " + uri);
             return;
         }
-        lastUri = uri;
-        lastPosSec = posSec;
-        lastFallbackTouch = nowMs;
-        if (isNew && webServer != null) {
-            String newId = String.valueOf(info.optInt("id"));
-            Log.i("CastList", "auto download triggered for #" + newId);
-            webServer.startDownload(newId, info);
+        if (isNew) {
+            // 新 URI：换会话，重置补全计数并更新进度基线
+            fillAttempts = 0;
+            lastUri = uri;
+            lastPosSec = posSec;
+            lastFallbackTouch = nowMs;
+            if (webServer != null) {
+                String newId = String.valueOf(info.optInt("id"));
+                Log.i("CastList", "auto download triggered for #" + newId);
+                webServer.startDownload(newId, info);
+            }
+        } else if (!quietFill) {
+            // 同 URI 但进度跳变（重新播放/拖动）：更新基线，避免下一轮反复 touch（原行为）。
+            lastUri = uri;
+            lastPosSec = posSec;
+            lastFallbackTouch = nowMs;
         }
+        // 复审 P2-1(v3): quietFill 分支——fillMissing 已在 add() 内完成，
+        // 不更新进度基线、不触发下载，避免每 10 秒重复 touch。
     }
 
     /**

@@ -2,8 +2,8 @@
 <!-- 电视果投屏列表 APK 清单：开机自启 + 前台服务 + 局域网 HTTP 服务 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tvguo.castlist"
-    android:versionCode="4"
-    android:versionName="1.2.1">
+    android:versionCode="5"
+    android:versionName="1.3">
 
     <!-- 局域网 HTTP + 访问本机 DLNA(127.0.0.1:39620) + 下载视频 -->
     <uses-permission android:name="android.permission.INTERNET" />
