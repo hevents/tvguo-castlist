@@ -44,29 +44,47 @@ var xhr=new XMLHttpRequest();xhr.open('POST','/api/installapk?name='+encodeURICo
 xhr.upload.onprogress=function(e){if(e.lengthComputable)pg.textContent='已上传 '+Math.round(e.loaded*100/e.total)+'%';};
 xhr.onload=function(){var j={};try{j=JSON.parse(xhr.responseText)}catch(err){}
 if(!j.ok){msg.textContent='✗ '+(j.msg||'上传失败');pg.textContent='';return;}
+// v6 P2-3: 保存上传响应里的 reqId，供 pollInstall 带上——服务端已按 reqId 隔离，
+// 不接线则两个客户端先后上传时会串线（v5 服务端做完、前端漏做的补漏）。
+installReqId=j.reqId||'';
 msg.textContent='✓ 已上传 '+f.name+'，等待电视果安装…';pg.textContent='';pollInstall();};
 xhr.onerror=function(){msg.textContent='✗ 上传失败';pg.textContent='';};
 xhr.send(f);}
 function pollInstall(){var n=0;
+// v7 P2-4: qs 改为每次请求现算——页面恢复可见时 reqId 可能已更新，不能用闭包旧值。
+function buildQs(){return installReqId?('?reqId='+encodeURIComponent(installReqId)):'';}
+if(!installReqId){var mp=document.getElementById('apkMsg');
+if(mp&&mp.textContent.indexOf('最近一次')<0)mp.textContent+='（本 TV 端未返回请求编号，以下显示最近一次安装结果）';}
+// v7 P3-1: 标记在途。stopStatusPoll 只停 timer 不清 reqId；页面恢复可见时据此续轮询。
+installPending=true;
 // v5 P3-5: 安装轮询 timer 提升到模块级 installPollT，纳入 stopStatusPoll 统一清理；
 // 请求改走 pageFetch(statusCtrls)，页面隐藏时立即停止，不再最多空转 60 次。
 if(installPollT!=null)clearInterval(installPollT);
 installPollT=setInterval(function(){
 function stopT(){var me=installPollT;clearInterval(me);installPollT=null;
-if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(x){return x!==me;});}
-pageFetch('/api/installstatus',statusCtrls).then(function(r){return r.json()}).then(function(j){
+if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(x){return x!==me;});
+// v7 P3-1: 只有终态（成功/失败/过期/超时）才清 reqId，页面隐藏不清。
+installPending=false;installReqId='';}
+// v8 P3-2: 超时计数移到 timer 开头（原在 .then 内，请求失败走 catch 时 n 不增长、永不超时）；
+// 60 次 ×2s = 2 分钟，超时给明确提示，与服务端 unknown（结果已过期）区分。
+if(++n>60){stopT();var pgT=document.getElementById('apkProgress');
+if(pgT)pgT.textContent='⏳ 轮询超时（2 分钟未收到结果），请到状态页查看或重新上传';return;}
+pageFetch('/api/installstatus'+buildQs(),statusCtrls).then(function(r){return r.json()}).then(function(j){
 var pg=document.getElementById('apkProgress');
 if(j.status==='installing'){pg.textContent='上传完成，等待电视果响应…';}
 else if(j.status==='confirm'){pg.textContent='⏳ 电视果已弹出安装确认框，请用遥控器点「安装」';}
 else if(j.status==='success'){stopT();pg.textContent='✓ 安装成功';}
 else if(j.status&&j.status.indexOf('fail')===0){stopT();
 pg.textContent='✗ 安装失败：'+j.status.substring(5);}
-if(++n>60)stopT();}).catch(function(){});},2000);
+// v7 P2-4: 服务端按 reqId 未命中（TTL 过期/进程重启）返回 unknown，绝不回退别人的结果。
+else if(j.status==='unknown'){stopT();
+pg.textContent='⏳ 安装结果已过期（本请求编号服务端已清除），请重新上传或到状态页查看';}
+}).catch(function(){});},2000);
 if(window.__pageTimers)window.__pageTimers.push(installPollT);}
 function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return b+'B';
 if(b<1048576)return (b/1024).toFixed(1)+'KB';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
-var statusBusy=false,sysBusy=false,pollT1=null,pollT2=null,installPollT=null;
+var statusBusy=false,sysBusy=false,pollT1=null,pollT2=null,installPollT=null,installReqId='',installPending=false;
 // v4 P3-4: 状态页自己的 controller 列表——隐藏页面时只 abort 自己这两个轮询请求，
 // 不再中断全局在途请求（安装/删除等写请求会被误伤成 AbortError，但服务端可能已执行）。
 var statusCtrls=[];
@@ -124,10 +142,15 @@ window.__pageTimers.push(pollT1,pollT2);}
 function stopStatusPoll(){var a=pollT1,b=pollT2,c=installPollT;
 if(a!=null)clearInterval(a);if(b!=null)clearInterval(b);if(c!=null)clearInterval(c);
 pollT1=pollT2=null;installPollT=null; // v5 P3-5: 安装轮询 timer 一并清理
+// v7 P3-1: 页面隐藏只停 timer，保留 installReqId/installPending——
+// 恢复可见时 startStatusPoll() 会据此续轮询，避免安装中切标签页进度卡死。
+
 if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(t){return t!==a&&t!==b&&t!==c;});
 // v4 P3-4: 只中断自己的轮询请求，不动全局 __pageControllers。
 statusCtrls.forEach(function(c){c.abort();});statusCtrls.length=0;}
-function statusVisibility(){if(document.hidden)stopStatusPoll();else startStatusPoll();}
+function statusVisibility(){if(document.hidden)stopStatusPoll();
+// v7 P3-1: 恢复可见时若安装仍在途且轮询 timer 已停，重启安装轮询（带上保留的 reqId）。
+else{startStatusPoll();if(installPending&&installPollT==null)pollInstall();}}
 document.addEventListener('visibilitychange',statusVisibility);
 window.__pageListeners.push({target:document,type:'visibilitychange',fn:statusVisibility,options:false});
 if(!document.hidden)startStatusPoll();

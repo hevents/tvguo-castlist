@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 73";
+    private static final String BUILD_TAG = "build 78";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -136,6 +136,40 @@ public class WebServer implements Runnable {
             try { return job.optBoolean("retrying", false); } catch (Exception e) { return false; }
         }
     }
+
+    /** v6 P3-2: 只读原因对外只回稳定简短文案，绝不外泄异常摘要（可能含路径/解析位置）。
+     *  详细异常已在 Store.load() 里 Log.e，仅本机日志可见；本方法供 /api/list 与首页横幅共用。 */
+    private static String publicStoreError(String detail) {
+        if (detail == null || detail.isEmpty()) return "";
+        return "索引文件损坏，已进入只读保护（原文件保留，请先导出备份）";
+    }
+
+    /** v1.31: TV 自身 Manifest 版本号。作为手机版版本号的最终回退值。 */
+    private String appVersionName() {
+        try {
+            return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** v8 P3-7: 二维码卡片应显示「当前实际将被下载的手机版」版本号，而不是 TV 自身版本。
+     *  /api/uploadmobile 只校验包名 / 签名 / versionCode，覆盖包完全可以是不同 versionName，
+     *  此时读 TV 自身版本会显示错。优先读外置覆盖包（getFilesDir()/mobile.apk）的版本名，
+     *  读不到（无覆盖包 → 走 assets 内置包，与 TV 双包统一版本）则回退 TV 自身 Manifest。
+     *  用外层 ctx 直接构造路径，避开内部类 mobileOverride() 的可见性限制。 */
+    private String mobileVersionName() {
+        try {
+            File ov = new File(ctx.getFilesDir(), "mobile.apk");
+            if (ov.isFile() && ov.length() > 0) {
+                android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                        .getPackageArchiveInfo(ov.getAbsolutePath(), 0);
+                if (pi != null && pi.versionName != null && !pi.versionName.isEmpty())
+                    return pi.versionName;
+            }
+        } catch (Exception ignored) {}
+        return appVersionName();
+    }
     // v4 P3-13: 去掉 final——stop() 会 shutdownNow，若同一实例再 start() 需重建线程池，
     // 否则会出现「端口在监听、所有连接被 RejectedExecutionException 拒绝」的假死。
     private ExecutorService pool = Executors.newCachedThreadPool();
@@ -181,8 +215,60 @@ public class WebServer implements Runnable {
                 one.put("status", status);
                 one.put("name", name == null ? "" : name);
                 one.put("reqId", rid);
+                one.put("ts", System.currentTimeMillis()); // v6 P3-5: 淘汰用时间戳
             } catch (Exception ignored) {}
             installStatusMap.put(rid, one);
+        }
+        trimInstallStatusMap(); // v6 P3-5: 广播回写后顺带淘汰
+    }
+
+    /** v6 P3-5: 安装状态表淘汰——已完成条目超过 1 小时清掉；仍超 32 条时按 ts 删最旧，
+     *  但保留当前活跃 reqId。替代原「超限 clear() 全部」的粗暴做法（会丢其它客户端尚未轮询到的结果）。 */
+    private static void trimInstallStatusMap() {
+        try {
+            long now = System.currentTimeMillis();
+            long ttl = 60L * 60 * 1000; // 已完成条目保留 1 小时
+            java.util.Iterator<java.util.Map.Entry<String, JSONObject>> it =
+                    installStatusMap.entrySet().iterator();
+            while (it.hasNext()) {
+                java.util.Map.Entry<String, JSONObject> e = it.next();
+                JSONObject v = e.getValue();
+                String st = v == null ? "" : v.optString("status", "");
+                long ts = v == null ? 0 : v.optLong("ts", 0);
+                boolean terminal = st.startsWith("success") || st.startsWith("fail")
+                        || st.startsWith("harden_") || "unknown".equals(st);
+                // v7 P3-2: 非终态（installing/confirm）此前永不超时——客户端上传后进程被杀/
+                // 广播丢失时条目永久占位。给非终态 30 分钟上限，超时标 unknown（保留 reqId
+                // 供前端识别过期），之后按终态 1 小时 TTL 淘汰。活跃 reqId 仍受保护。
+                boolean pending = "installing".equals(st) || "confirm".equals(st);
+                long effTtl = pending ? 30L * 60 * 1000 : ttl;
+                // v8 P3-1: 超时标记不再排除 activeInstallReqId。广播丢失 / 上传后卡在
+                // installing 的条目往往正是活跃条目，此前被整条排除在超时外、永不标过期。
+                // 「按容量淘汰」分支（下方 size>32）仍保留活跃条目保护，不被误删结果。
+                if (ts > 0 && now - ts > effTtl) {
+                    if (terminal) it.remove();
+                    else if (v != null) {
+                        try {
+                            v.put("status", "unknown");
+                            v.put("expired", true);
+                            v.put("ts", now); // 重新计时，1 小时后按终态清掉
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+            while (installStatusMap.size() > 32) {
+                String oldest = null;
+                long minTs = Long.MAX_VALUE;
+                for (java.util.Map.Entry<String, JSONObject> e : installStatusMap.entrySet()) {
+                    if (e.getKey().equals(activeInstallReqId)) continue;
+                    long ts = e.getValue() == null ? 0 : e.getValue().optLong("ts", 0);
+                    if (ts < minTs) { minTs = ts; oldest = e.getKey(); }
+                }
+                if (oldest == null) break;
+                installStatusMap.remove(oldest);
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "trimInstallStatusMap: " + e.getMessage());
         }
     }
 
@@ -229,6 +315,36 @@ public class WebServer implements Runnable {
     }
 
     /**
+     * v6 P2-8: 启动清理孤儿 .part.* / .restart —— 进程崩溃/断电/rename 失败会留下带记录 id 的
+     * 临时文件；recoverOldFiles() 只管 .old、cleanupStaleUploads() 只管 upload-*，.part.* 一直无人回收。
+     * 只删「超过 24h 且不在 activePartFiles（无活跃任务）」的孤儿；判定复用 isTransientFile()
+     * 的精确规则（纯数字后缀），绝不前缀匹配误删「标题.part.extra.mp4」这类合法影片。
+     */
+    private void cleanupStaleParts() {
+        try {
+            long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+            File[] fs = dlDir.listFiles();
+            if (fs == null) return;
+            int removed = 0;
+            for (File f : fs) {
+                if (!f.isFile()) continue;
+                String n = f.getName();
+                if (n.endsWith(".old")) continue; // .old 由 recoverOldFiles() 处理，不在这里删
+                if (!isTransientFile(n)) continue; // 精确匹配 .part.<数字> / .restart
+                if (activePartFiles.contains(n)) continue; // 活跃下载任务，绝不动
+                if (f.lastModified() >= cutoff) continue; // 24h 内的可能是刚失败待重试，保留
+                if (f.delete()) {
+                    removed++;
+                    Log.i("CastList", "stale part removed: " + n);
+                }
+            }
+            if (removed > 0) Log.i("CastList", "cleanupStaleParts removed " + removed + " orphan part file(s)");
+        } catch (Exception e) {
+            Log.w("CastList", "cleanupStaleParts: " + e.getMessage());
+        }
+    }
+
+    /**
      * 复审 P1-2(v3): 把「启动标志 + 线程创建」放进 synchronized，确保 stop() 先到时
      * run() 不会无条件把 running 重新置 true。MainService 改调本方法而非直接 new Thread。
      */
@@ -247,6 +363,8 @@ public class WebServer implements Runnable {
                     recoverOldFiles();
                     // v5 P2-7: 清理上次异常中断残留的上传临时文件（超过 24 小时才删，避免误删在途请求）
                     cleanupStaleUploads();
+                    // v6 P2-8: 清理孤儿 .part.* / .restart（24h + 非活跃任务），回收长期占盘残片
+                    cleanupStaleParts();
                     Log.i("CastList", "startup migration done (background)");
                 } catch (Exception e) {
                     Log.w("CastList", "startup migration failed: " + e.getMessage());
@@ -485,6 +603,20 @@ public class WebServer implements Runnable {
                         if (url.toLowerCase(Locale.US).contains("m3u8")) {
                             long size = downloadHls(url, out, id);
                             requireNonEmpty(out, size);
+                            // v6 P2-6: 服务已停止（force-stop / 重建竞态）时不再发布，
+                            // 避免旧实例线程把半截文件发布到正式名，与新实例并发写同一片。
+                            // 写 error 而非停在 downloading——否则防重入检查会永久拒绝重试（CR-07 教训）。
+                            if (!running) {
+                                JSONObject aborted = new JSONObject();
+                                try {
+                                    aborted.put("status", "error");
+                                    aborted.put("msg", "服务已停止，未完成发布，可重试");
+                                    aborted.put("retrying", false);
+                                } catch (Exception ignored) {}
+                                jobs.put(id, aborted);
+                                Log.w("CastList", "service stopping, skip HLS publish: " + fname);
+                                return;
+                            }
                             publishFile(out, finalOut);
                             JSONObject done = new JSONObject();
                             done.put("status", "done");
@@ -498,19 +630,37 @@ public class WebServer implements Runnable {
 
                         long total = downloadProgressive(url, out, j);
                         requireNonEmpty(out, total);
+                        // v6 P2-6: 服务已停止时绝不发布半截文件到正式名（发布后旧片会被挪成 .old），
+                        // 磁盘正式片保持原样；写 error 态避免防重入检查永久拒绝重试（CR-07 教训）。
+                        if (!running) {
+                            JSONObject aborted = new JSONObject();
+                            try {
+                                aborted.put("status", "error");
+                                aborted.put("msg", "服务已停止，未完成发布，可重试");
+                                aborted.put("retrying", false);
+                            } catch (Exception ignored) {}
+                            jobs.put(id, aborted);
+                            Log.w("CastList", "service stopping, skip publish: " + fname);
+                            return;
+                        }
                         publishFile(out, finalOut);
 
+                        // v6 P2-7: 远端长度未知且无法确认完整性时，只把状态标为 partial，
+                        // 绝不显示「完成」。文件仍已发布（requireNonEmpty 已保证非空），
+                        // 前端据此给出「重试」入口，不改下载/发布判定链路。
+                        JSONObject jsnap = jobSnapshot(j);
+                        boolean lenUnknown = jsnap != null && jsnap.optBoolean("lenUnknown", false);
                         JSONObject done = new JSONObject();
-                        done.put("status", "done");
+                        done.put("status", lenUnknown ? "partial" : "done");
                         done.put("file", fname);
                         done.put("size", total);
                         done.put("total", total);
                         done.put("progress", 100);
                         done.put("speed", 0);
                         done.put("retrying", false);
-                        done.put("msg", "完成");
+                        done.put("msg", lenUnknown ? "已下载，但无法确认完整性（长度未知），建议重试" : "完成");
                         jobs.put(id, done);
-                        Log.i("CastList", "download done: " + fname + " " + total + "B");
+                        Log.i("CastList", "download " + (lenUnknown ? "partial" : "done") + ": " + fname + " " + total + "B");
                     }
                 } catch (final Exception e) {
                     JSONObject err = new JSONObject();
@@ -579,6 +729,9 @@ public class WebServer implements Runnable {
 
         // v17: 长度探测失败时尽力下载一次，不做重试（无从判断是否下满）
         if (remoteLen <= 0) {
+            // v6 P2-7: 长度未知无法核对总长 → 在 job 上打标记，供 startDownload 完成时
+            // 把状态标为 partial（不显示"完成"）。有历史 total 的短读仍走下方 throw 逻辑。
+            if (job != null) jobPut(job, "lenUnknown", true);
             long t = doHttpDownload(url, out, exist, job);
             if (t < 0) {
                 // 416：本地残片与服务端对不上，删掉整文件重下一次（仅此情况才删）
@@ -1647,8 +1800,7 @@ public class WebServer implements Runnable {
                     // v5 P2-5: 只读保护可观测性——前端据此显示横幅，避免"0 条=数据丢了"的误判
                     js.put("storeWritable", store.isWritable());
                     js.put("storeLoadedCount", store.size());
-                    String err = store.getLoadError();
-                    js.put("storeError", err == null ? "" : err);
+                    js.put("storeError", publicStoreError(store.getLoadError()));
                 } catch (Exception ignored) {}
                 sendJson(js.toString());
 
@@ -1841,6 +1993,9 @@ public class WebServer implements Runnable {
             } else if (path.equals("/api/installstatus")) {
                 // v27: 查询 APK 安装结果；v5 P3-1: 带 reqId 时返回对应请求，避免多客户端串线
                 String wantReq = param(query, "reqId");
+                // v7 P3-2: 查询是唯一持续发生的操作——卡在 installing/confirm 且无后续广播的
+                // 条目只能靠这里触发淘汰，否则 30 分钟超时永远不会被执行。
+                trimInstallStatusMap();
                 JSONObject js;
                 JSONObject hit = wantReq.isEmpty() ? null : installStatusMap.get(wantReq);
                 if (hit != null) {
@@ -1855,9 +2010,19 @@ public class WebServer implements Runnable {
                 } else {
                     js = new JSONObject();
                     try {
-                        js.put("status", lastInstallStatus);
-                        js.put("name", lastInstallName);
-                        js.put("reqId", lastInstallReqId); // v4 P3-14
+                        if (!wantReq.isEmpty()) {
+                            // v7 P2-4: 带 reqId 未命中（TTL 过期 / 进程重启 / 旧页面传了过期 id），
+                            // 绝不回退 lastInstallStatus——那是"最近一次"的全局结果，可能是别人的。
+                            // 返回 unknown + 原 reqId，让前端提示"结果已过期"，不串线。
+                            js.put("status", "unknown");
+                            js.put("reqId", wantReq);
+                            js.put("expired", true);
+                        } else {
+                            // 无 reqId：保持老链路兼容，返回最近一次结果。
+                            js.put("status", lastInstallStatus);
+                            js.put("name", lastInstallName);
+                            js.put("reqId", lastInstallReqId); // v4 P3-14
+                        }
                     } catch (Exception ignored) {}
                 }
                 try {
@@ -1999,7 +2164,10 @@ public class WebServer implements Runnable {
          * 文件名放 query 的 name 参数里。上传后写临时文件，交给 PackageInstaller 静默安装。
          */
         private void routePost(String path, String query, InputStream in) throws IOException {
+            // v7 P3-7: 清理从"每次 POST 入口无条件全目录扫描"改为"仅在命中上传分支时清"——
+            // 404 / 其它 POST 不再为每个请求扫 cache/apk_upload + filesDir。24h 阈值保持不变。
             if (path.equals("/api/uploadmobile")) {
+                cleanupStaleUploads();
                 // v33: 电脑端上传新版手机版 APK，覆盖内置包（不用重编 TV 版）
                 handleUploadMobile(in);
                 return;
@@ -2008,6 +2176,7 @@ public class WebServer implements Runnable {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 return;
             }
+            cleanupStaleUploads(); // v7 P3-7: installapk 分支命中才清
             // 复审 P2-12(v3): param() 内部已 urlDecode 一次，这里再解会造成文件名含字面 %xx 时二次解码。
             // 改用 rawParam() 取原始值后只解一次，与 /api/deletebatch 一致。
             String name = urlDecode(rawParam(query, "name"));
@@ -2087,14 +2256,11 @@ public class WebServer implements Runnable {
                 installing.put("status", "installing");
                 installing.put("name", name);
                 installing.put("reqId", lastInstallReqId);
+                installing.put("ts", System.currentTimeMillis()); // v6 P3-5
             } catch (Exception ignored) {}
             installStatusMap.put(lastInstallReqId, installing);
-            // v5 P3-1: 条目永不主动删除，长跑会无限增长。超过 32 条时只保留当前活跃条目（粗暴但无泄漏）。
-            if (installStatusMap.size() > 32) {
-                JSONObject keep = installStatusMap.get(activeInstallReqId);
-                installStatusMap.clear();
-                if (keep != null) installStatusMap.put(activeInstallReqId, keep);
-            }
+            // v6 P3-5: 按时间淘汰最旧 / 已完成条目 TTL，不再 clear() 全部丢掉其它客户端的结果
+            trimInstallStatusMap();
             // 交给 PackageInstaller，异步回调写 lastInstallStatus
             String err = installApk(tmp);
             if (err != null) {
@@ -2226,14 +2392,18 @@ public class WebServer implements Runnable {
                         + " 小于当前 " + baseVc + "\"}");
                 return;
             }
-            setMobileUploadStatus("ok");
+            // v6 P2-4: 状态 ok 必须在 renameTo 成功之后置——原实现先置 ok 再 rename，
+            // rename 失败（跨分区/目标占用/权限）时接口返回失败，但状态通道已是 ok，
+            // 轮询方会误以为覆盖成功。失败改写 fail:rename，旧包保持不变。
             // v4 P2-4: 不再先删旧包——Android/Linux 的 renameTo 覆盖是原子的，
             // 先删失败会让用户「刚上传的包没了」，还退回内置包。
             if (!tmp.renameTo(out)) {
                 tmp.delete();
+                setMobileUploadStatus("fail:rename");
                 sendJson("{\"ok\":false,\"msg\":\"写入覆盖包失败，旧包保持不变\"}");
                 return;
             }
+            setMobileUploadStatus("ok");
             Log.i("CastList", "mobile APK overridden: " + total + " bytes");
             sendJson("{\"ok\":true,\"msg\":\"已更新手机版 APK（" + total + " 字节）\",\"size\":" + total + "}");
         }
@@ -2700,12 +2870,20 @@ public class WebServer implements Runnable {
             return false;
         }
 
-        /** v5 P3-2: 剥离 IPv6 scope（%25xxx / %xxx），供 Origin/Host 比对统一口径 */
+        /** v5 P3-2: 剥离 IPv6 scope（%25xxx / %xxx），供 Origin/Host 比对统一口径。
+         *  v6 P3-1: 同时剥离首尾方括号——URL.getHost() 对 IPv6 字面量返回 "[::1]"，
+         *  而 Host 头解析分支已去括号得 "::1"，不去括号会导致 oh.equals(hh) 失败、
+         *  通过 IPv6 访问管理页时所有写操作被 403。IPv4 / 域名无方括号，不受影响。 */
         private String stripScope(String addr) {
             if (addr == null) return "";
             String s = addr.replace("%25", "%");
+            // 先剥方括号再剥 scope：若反过来，"[fe80::1%eth0]" 会先被截成 "[fe80::1"（首尾括号
+            // 不再成对），方括号剥不掉，与 Host 侧已去括号的 "fe80::1" 仍不相等、写操作误挡 403。
+            if (s.length() >= 2 && s.charAt(0) == '[' && s.charAt(s.length() - 1) == ']')
+                s = s.substring(1, s.length() - 1);
             int pct = s.indexOf('%');
-            return pct > 0 ? s.substring(0, pct) : s;
+            if (pct > 0) s = s.substring(0, pct);
+            return s;
         }
 
         // 请求头缓存（仅 Range 需要）
@@ -3113,15 +3291,16 @@ public class WebServer implements Runnable {
         /** UI-4: 主页提示 bar / 二维码卡片 / 页脚 / 专用脚本在 assets/ui/index.html、mobile.html。 */
         private String listHtml() {
             String mobileCard = render("ui/mobile.html", uiMap(
-                    "MOBILE_URL", esc("http://" + localIp() + ":" + PORT + "/mobile.apk")));
+                    "MOBILE_URL", esc("http://" + localIp() + ":" + PORT + "/mobile.apk"),
+                    "MOBILE_VER", esc(mobileVersionName()))); // v8 P3-7: 取实际下载包版本
             // v5 P2-5: 只读横幅放 #dyn 外（SSE 只更新 dyn，横幅不会被冲掉）。
             // 提示先导出备份，不显示"0 条=数据丢了"的误判。
             String roBanner = "";
             if (!store.isWritable()) {
-                String err = store.getLoadError();
+                // v6 P3-2: 横幅只显示稳定文案，详细异常摘要只在 Store.load() 日志里
                 roBanner = "<div class=\"bar2\" style=\"background:#fff3cd;color:#7a5b00;border:1px solid #ffcc80\">"
                         + "<strong>⚠ 记录文件损坏，已进入只读保护</strong>：原文件已保留未覆盖，"
-                        + "请先在下方工具行导出备份再处理。加载错误：" + esc(err == null ? "" : err)
+                        + "请先在下方工具行导出备份再处理。" + esc(publicStoreError(store.getLoadError()))
                         + "（已载入 " + store.size() + " 条）</div>";
             }
             return render("ui/index.html", uiMap(
@@ -3173,6 +3352,17 @@ public class WebServer implements Runnable {
                 if ("downloading".equals(st)) {
                     actions = downloadProgressHtml(id, job);
                     state = "下载中";
+                } else if ("partial".equals(st)) {
+                    // v6 P2-7: 长度未知无法确认完整性——文件已发布但绝不显示「完成」，
+                    // 给播放 + 重试补全入口，并明确提示完整性未验证（用户可决定是否重下）。
+                    String fn = job.optString("file", "");
+                    long size = job.optLong("size");
+                    actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
+                            + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
+                            + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "
+                            + "<a class=\"btn\" href=\"/api/download?id=" + id + "\">↻ 重试补全</a> "
+                            + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
+                    state = "部分下载 · 完整性未验证 · " + fmtSize(size);
                 } else if ("done".equals(st) || hasFile) {
                     String fn = "done".equals(st) ? job.optString("file", "") : saved.getName();
                     long size = "done".equals(st) ? job.optLong("size") : saved.length();
@@ -3361,6 +3551,21 @@ public class WebServer implements Runnable {
         return set;
     }
 
+    /** v7 P2-3: 完整性未验证（status=partial）的文件名集合，供 /api/files 透出给手机端。
+     *  只读 jobs 快照，不改发布行为、不写 Store 字段——partial 仅在本次进程存活期间可见，
+     *  重启后自然消失（这是复审评估「只透出、不持久化」的既定边界）。 */
+    private Set<String> partialFileNames() {
+        Set<String> names = new HashSet<String>();
+        for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
+            JSONObject snap = jobSnapshot(e.getValue());
+            if (snap != null && "partial".equals(snap.optString("status", ""))) {
+                String f = snap.optString("file", "");
+                if (!f.isEmpty()) names.add(new File(f).getName());
+            }
+        }
+        return names;
+    }
+
     /** 已下载文件清单：sort=name(默认)|size|date，供管理页排序 */
     private JSONArray filesJson(String sort) {
         JSONArray out = new JSONArray();
@@ -3368,6 +3573,7 @@ public class WebServer implements Runnable {
         List<File> list = new ArrayList<File>();
         // 复审 P2-3: 与 WebDAV 一致过滤 .part/.restart/.old，避免管理页把半成品当视频展示/删除
         if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) list.add(f);
+        Set<String> partialNames = partialFileNames(); // v7 P2-3: 只算一次
         final String s = (sort == null || sort.isEmpty()) ? "name" : sort.toLowerCase(Locale.US);
         Collections.sort(list, new Comparator<File>() {
             public int compare(File a, File b) {
@@ -3384,6 +3590,9 @@ public class WebServer implements Runnable {
                 o.put("size", f.length());
                 o.put("date", f.lastModified());
                 o.put("favorite", favNames.contains(f.getName()));
+                // v7 P2-3: 完整性未验证（远端长度未知、标 partial）的文件透出给手机端，
+                // 手机列表据此把「播放 / 下载到手机」置灰；普通文件不带该字段（默认 false）。
+                if (partialNames.contains(f.getName())) o.put("partial", true);
             } catch (Exception ignored) {}
             out.put(o);
         }

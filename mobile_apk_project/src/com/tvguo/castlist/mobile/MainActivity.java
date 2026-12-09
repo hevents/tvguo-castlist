@@ -2,6 +2,7 @@ package com.tvguo.castlist.mobile;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.graphics.Color;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
@@ -39,6 +40,7 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -125,6 +127,9 @@ public class MainActivity extends Activity {
     private List<JSONObject> favRecords = new ArrayList<JSONObject>();
     // v1.3: 已下载文件 文件名→字节数（既用于判断"已下载"，也用于列表项显示文件体积）
     private Map<String, Long> files = new HashMap<String, Long>();
+    // v1.31 P2-3: 完整性未验证（partial）的文件名。/api/files 透出，列表据此把
+    // 「播放 / 下载到手机」置灰，避免把长度未知的截断片当完整片播放或转存。
+    private Set<String> partialFiles = new HashSet<String>();
     private int currentTab = TAB_LIST;
 
     // 横竖屏旋转会销毁重建 Activity：这里只保存「看到哪儿了」，数据不缓存、
@@ -737,9 +742,15 @@ public class MainActivity extends Activity {
                     JSONArray fs = c.array("/api/files");
                     // v1.3: 同时记录文件体积（字节），供列表项「已下载 xx MB」显示
                     final Map<String, Long> fileMap = new HashMap<String, Long>();
+                    // v1.31 P2-3: 收集完整性未验证的文件名（服务端 /api/files 的 partial 字段）
+                    final Set<String> partialSet = new HashSet<String>();
                     for (int i = 0; i < fs.length(); i++) {
                         JSONObject o = fs.optJSONObject(i);
-                        if (o != null) fileMap.put(o.optString("name", ""), o.optLong("size", 0));
+                        if (o != null) {
+                            String name = o.optString("name", "");
+                            fileMap.put(name, o.optLong("size", 0));
+                            if (o.optBoolean("partial", false)) partialSet.add(name);
+                        }
                     }
                     final List<JSONObject> tmp = new ArrayList<JSONObject>();
                     for (int i = recs.length() - 1; i >= 0; i--) {
@@ -760,6 +771,8 @@ public class MainActivity extends Activity {
                             records.addAll(tmp);
                             files.clear();
                             files.putAll(fileMap); // 保持同一 Map 对象，适配器 getView 每次读字段
+                            partialFiles.clear();
+                            partialFiles.addAll(partialSet); // v1.31 P2-3: 同一 Set 引用，保持同步
                             adapter.notifyDataSetChanged();
                             // 旋转重建后滚回原来那条（只恢复一次，下拉刷新不会跳回旧位置）
                             if (pendingListPos >= 0) {
@@ -899,6 +912,11 @@ public class MainActivity extends Activity {
             toast("该视频还没下载到电视果，请先在网页投屏或点「下载」");
             return;
         }
+        // v1.31 P2-3: 完整性未验证的截断片即使列表按钮被绕过也拒绝播放
+        if (partialFiles.contains(fn)) {
+            toast("该文件完整性未验证，请在网页重试下载后再播放");
+            return;
+        }
         // CR-11: 与 loadData()/fetchTheme() 一致，提交前固定 ApiClient 快照。
         // 否则后台任务执行时 api 可能已换成新探测到的设备，界面状态却来自旧设备。
         final ApiClient c = api;
@@ -973,6 +991,11 @@ public class MainActivity extends Activity {
         final String fn = recFileName(rec);
         if (!files.containsKey(fn) && !rec.optBoolean("downloaded", false)) {
             toast("该视频还没下载到电视果，无法转存到手机");
+            return;
+        }
+        // v1.31 P2-3: 完整性未验证的截断片不转存到手机
+        if (partialFiles.contains(fn)) {
+            toast("该文件完整性未验证，请在网页重试下载后再转存");
             return;
         }
         // 复审 P1-4: API 23-28 的 WRITE_EXTERNAL_STORAGE 是危险权限，
@@ -1284,6 +1307,9 @@ public class MainActivity extends Activity {
             String fn = recFileName(rec);
             Long size = files.get(fn); // 有体积记录即表示电视果上确有该文件
             boolean has = size != null || rec.optBoolean("downloaded", false);
+            // v1.31 P2-3: 完整性未验证的文件即使已下载也不可播放 / 转存，避免把截断片当完整片
+            boolean partial = partialFiles.contains(fn);
+            boolean ready = has && !partial;
             TextView meta = new TextView(MainActivity.this);
             String extra = favMode && rec.has("fav_date")
                     ? " · 收藏于 " + rec.optString("fav_date", "") : "";
@@ -1293,6 +1319,8 @@ public class MainActivity extends Activity {
             String dl = has
                     ? (" · 已下载" + (size != null && size > 0 ? " " + formatSize(size) : ""))
                     : " · 未下载";
+            // v1.31 P2-3: 明确提示完整性未验证，解释按钮为何不可用
+            if (partial) dl = dl + " · ⚠️完整性未验证";
             meta.setText(rec.optString("site_id", "") + " · " + rec.optString("record_date", "")
                     + " · " + rec.optString("duration", "") + dl + extra);
             meta.setTextSize(12);
@@ -1300,23 +1328,34 @@ public class MainActivity extends Activity {
 
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
-            btns.addView(mkBtn("📺 播放", new View.OnClickListener() {
+            Button playBtn = mkBtn("📺 播放", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { tvPlay(rec); }
-            }));
+            });
+            btns.addView(playBtn);
             btns.addView(mkBtn(rec.optBoolean("favorite", false) ? "★ 已收藏" : "☆ 收藏",
                     new View.OnClickListener() {
                         @Override
                         public void onClick(View v) { toggleFav(rec); }
                     }));
-            btns.addView(mkBtn("⬇ 下载到手机", new View.OnClickListener() {
+            Button downBtn = mkBtn("⬇ 下载到手机", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { downloadToPhone(rec); }
-            }));
+            });
+            btns.addView(downBtn);
             btns.addView(mkBtn("✕ 删除", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { deleteFull(rec); }
             }));
+            // v1.31 P2-3: 没下载或完整性未验证 → 播放 / 下载到手机两按钮置灰且不可点。
+            // 收藏 / 删除保持可用（与下载完整性无关）。置灰用 Color.GRAY 覆盖主题主色，
+            // setEnabled(false) 让系统不再分发点击，双重保证不可用。
+            if (!ready) {
+                playBtn.setEnabled(false);
+                downBtn.setEnabled(false);
+                playBtn.setTextColor(Color.GRAY);
+                downBtn.setTextColor(Color.GRAY);
+            }
 
             // 横屏：把标题下方的「元信息」和「四个按钮」并成一行（左信息、右按钮），
             // 减少每条占用的高度；竖屏仍保持原来的上下两行，避免窄屏挤压按钮。
