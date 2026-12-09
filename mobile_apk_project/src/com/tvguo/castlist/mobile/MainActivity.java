@@ -15,6 +15,7 @@ import android.content.pm.PackageManager;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.MediaStore;
+import android.text.TextWatcher;
 import android.text.format.Formatter;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -53,7 +54,9 @@ import java.util.concurrent.Executors;
 
 /**
  * 手机版主界面：同网段自动探测电视果 → 原生播放历史列表。
- * 三个页签：列表（全部投屏历史）/ 收藏 / 关于（仅连接成功后显示）。
+ * 四个页签：列表（全部投屏历史）/ 收藏 / 搜索 / 关于（仅连接成功后显示）。
+ * 搜索页在列表数据里按标题、站点、日期、编号本地过滤，不新增服务端接口；
+ * 下拉刷新会重新拉全量列表，回到搜索页时按当前关键词重新过滤。
  * 未连接时只显示「输入 IP / 重新探测」，不显示页签与内容区。
  * 刷新方式为下拉刷新（不依赖 support 库，纯 OnTouch 实现）。
  * 列表与收藏的每条目四个操作：📺 电视播放 / ☆收藏 / ⬇下载到手机 / ✕级联删除（同文件全部记录+文件）。
@@ -61,10 +64,11 @@ import java.util.concurrent.Executors;
  */
 public class MainActivity extends Activity {
 
-    // 页签编号：0=列表 1=收藏 2=关于
+    // 页签编号：0=列表 1=收藏 2=搜索 3=关于
     private static final int TAB_LIST = 0;
     private static final int TAB_FAV = 1;
-    private static final int TAB_ABOUT = 2;
+    private static final int TAB_SEARCH = 2;
+    private static final int TAB_ABOUT = 3;
 
     // 版本号只有一个来源：直接读 Manifest 的 versionName（与 TV 版统一为 1.0）。
     // 手机端不再单独升版；以后改版本号只需改 AndroidManifest.xml。
@@ -86,11 +90,19 @@ public class MainActivity extends Activity {
     private FrameLayout content;              // 内容区（未连接时整体隐藏）
     private ListView listView;                // 列表页：全部投屏历史
     private ListView favListView;             // 收藏页：收藏列表
+    private LinearLayout searchView;          // 搜索页：输入框 + 结果列表
+    private EditText searchInput;             // 搜索关键词输入框
+    private View searchUnderline;             // build 81: 搜索框下划线（与光标分离，避免光标穿线）
+    private ListView searchListView;          // 搜索页：结果列表
     private View aboutView;                   // 关于页：静态说明
-    private Button tabList, tabFav, tabAbout; // 三个页签按钮（连接后才显示）
+    private Button tabList, tabFav, tabSearch, tabAbout; // 四个页签按钮（连接后才显示）
     private Button manualBtn, retryBtn;       // 输入IP / 重新探测（未连接时显示）
     private RecordAdapter adapter;            // 历史列表适配器
     private RecordAdapter favAdapter;         // 收藏列表适配器
+    private RecordAdapter searchAdapter;      // 搜索结果适配器（复用 RecordAdapter）
+    private List<JSONObject> searchRecords = new ArrayList<JSONObject>(); // 搜索结果（同一列表引用）
+    private String searchQuery = "";          // 当前搜索词（旋转后恢复）
+    private static final String K_SEARCH_QUERY = "rot.searchQuery";
     private TextView aboutText;               // 关于页正文（换主题时一并换色）
     private Theme theme = new Theme();        // 方案 A：TV 主题只读镜像，启动/刷新时查询
     /** A09: 请求代次——每次刷新自增，只有最新代次允许更新界面（防旧请求晚到覆盖新结果） */
@@ -142,10 +154,15 @@ public class MainActivity extends Activity {
     private static final String K_FAV_POS  = "rot.fav.pos";
     private static final String K_FAV_TOP  = "rot.fav.top";
     private static final String K_FAV_ID   = "rot.fav.id";
+    // build 81: 搜索页也照列表/收藏保存「看到哪儿了」，横竖屏切换不再回弹到首条
+    private static final String K_SEARCH_POS = "rot.search.pos";
+    private static final String K_SEARCH_TOP = "rot.search.top";
+    private static final String K_SEARCH_ID  = "rot.search.id";
 
     private int pendingTab = -1;   // -1 = 首次启动，无需恢复
     private int pendingListPos = -1, pendingListTop = 0, pendingListId = -1;
     private int pendingFavPos  = -1, pendingFavTop  = 0, pendingFavId  = -1;
+    private int pendingSearchPos = -1, pendingSearchTop = 0, pendingSearchId = -1;
 
     // 从后台切回前台时刷新用：onCreate 之后的第一次 onResume 不刷新
     //（冷启动 / 旋转重建已由 onCreate → startDiscover() 负责加载）
@@ -161,12 +178,18 @@ public class MainActivity extends Activity {
         // 旋转重建：先读出页签与两个列表的第一条可见位置，等数据回来后再滚回去
         if (savedInstanceState != null) {
             pendingTab      = savedInstanceState.getInt(K_TAB, -1);
+            // build 80: 搜索词随旋转恢复；onCreate 末尾写回输入框并重新过滤
+            searchQuery     = savedInstanceState.getString(K_SEARCH_QUERY, "");
             pendingListPos  = savedInstanceState.getInt(K_LIST_POS, -1);
             pendingListTop  = savedInstanceState.getInt(K_LIST_TOP, 0);
             pendingListId   = savedInstanceState.getInt(K_LIST_ID, -1);
             pendingFavPos   = savedInstanceState.getInt(K_FAV_POS, -1);
             pendingFavTop   = savedInstanceState.getInt(K_FAV_TOP, 0);
             pendingFavId    = savedInstanceState.getInt(K_FAV_ID, -1);
+            // build 81: 搜索页位置随旋转恢复
+            pendingSearchPos = savedInstanceState.getInt(K_SEARCH_POS, -1);
+            pendingSearchTop = savedInstanceState.getInt(K_SEARCH_TOP, 0);
+            pendingSearchId  = savedInstanceState.getInt(K_SEARCH_ID, -1);
         }
         // v1.4: 窗口标题带版本号，方便一眼确认手机装的是哪一版
         setTitle("电视果投屏列表（手机） v" + ver());
@@ -219,12 +242,13 @@ public class MainActivity extends Activity {
                     LinearLayout.LayoutParams.WRAP_CONTENT));
         }
 
-        // ② 导航行：三个页签（连接后显示）+ 输入IP / 重新探测（未连接时显示）
+        // ② 导航行：四个页签（连接后显示）+ 输入IP / 重新探测（未连接时显示）
         nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setPadding(6, 0, 6, 6);
         tabList = mkTab("列表", TAB_LIST);
         tabFav = mkTab("收藏", TAB_FAV);
+        tabSearch = mkTab("搜索", TAB_SEARCH);
         tabAbout = mkTab("关于", TAB_ABOUT);
         manualBtn = new Button(this);
         manualBtn.setText("输入IP");
@@ -240,6 +264,7 @@ public class MainActivity extends Activity {
         });
         nav.addView(tabList, navParam());
         nav.addView(tabFav, navParam());
+        nav.addView(tabSearch, navParam());
         nav.addView(tabAbout, navParam());
         nav.addView(manualBtn, navParam());
         nav.addView(retryBtn, navParam());
@@ -258,7 +283,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // ④ 内容区：三个视图叠加，切换时只改可见性
+        // ④ 内容区：四个视图叠加，切换时只改可见性
         content = new FrameLayout(this);
         listView = new ListView(this);
         adapter = new RecordAdapter(records, false);
@@ -271,6 +296,43 @@ public class MainActivity extends Activity {
         favListView.setAdapter(favAdapter);
         attachPullRefresh(favListView);
         content.addView(favListView, fillParam());
+
+        // build 80: 搜索页 = 输入框 + 结果列表，数据从 records 本地过滤，不新增接口
+        searchView = new LinearLayout(this);
+        searchView.setOrientation(LinearLayout.VERTICAL);
+        searchInput = new EditText(this);
+        searchInput.setHint("搜索标题 / 站点 / 日期 / #编号");
+        searchInput.setSingleLine(true);
+        searchInput.setTextSize(15);
+        searchInput.setTextColor(theme.ink);
+        // build 81: 去掉系统默认背景的下划线——它贴着文字底边，光标会穿过去。
+        // 改为输入框透明底 + 独立 2dp 下划线 View，光标完整落在输入区内。
+        searchInput.setBackgroundResource(android.R.color.transparent);
+        searchInput.setMinHeight(dp(48));
+        searchInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        searchView.addView(searchInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        searchUnderline = new View(this);
+        searchUnderline.setBackgroundColor(theme.accent);
+        searchView.addView(searchUnderline, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(2)));
+        searchListView = new ListView(this);
+        searchAdapter = new RecordAdapter(searchRecords, false);
+        searchListView.setAdapter(searchAdapter);
+        attachPullRefresh(searchListView);
+        searchView.addView(searchListView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                searchQuery = s == null ? "" : s.toString();
+                applySearchFilter();
+            }
+        });
+        searchInput.setText(searchQuery); // 旋转恢复：写回词并触发一次过滤
+        content.addView(searchView, fillParam());
 
         aboutView = buildAboutView();
         content.addView(aboutView, fillParam());
@@ -310,6 +372,10 @@ public class MainActivity extends Activity {
         } else if (currentTab == TAB_FAV) {
             rememberScroll(favListView, favAdapter, true);
             loadFavs();
+        } else if (currentTab == TAB_SEARCH) {
+            // build 81: 搜索页与列表/收藏一样，刷新前记住位置，回来后滚回原来那条
+            rememberSearchScroll();
+            loadData();
         } else {
             updateStatus(); // 关于页无列表数据，只刷新状态与剩余空间
         }
@@ -340,6 +406,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** build 81: 搜索页刷新/切换前记住位置，口径与列表/收藏一致（非顶端按 id 优先恢复） */
+    private void rememberSearchScroll() {
+        int pos = searchListView.getFirstVisiblePosition();
+        View first = searchListView.getChildAt(0);
+        int top = first == null ? 0 : first.getTop();
+        int id = -1;
+        if (pos > 0 && pos < searchAdapter.getCount()) {
+            try { id = ((JSONObject) searchAdapter.getItem(pos)).optInt("id", -1); }
+            catch (Exception ignored) { }
+        }
+        pendingSearchPos = pos > 0 ? pos : -1;
+        pendingSearchTop = top;
+        pendingSearchId  = id;
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -361,8 +442,11 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt(K_TAB, currentTab);
+        out.putString(K_SEARCH_QUERY, searchQuery);
         saveScroll(out, listView, adapter, K_LIST_POS, K_LIST_TOP, K_LIST_ID);
         saveScroll(out, favListView, favAdapter, K_FAV_POS, K_FAV_TOP, K_FAV_ID);
+        // build 81: 搜索结果位置也随旋转保存
+        saveScroll(out, searchListView, searchAdapter, K_SEARCH_POS, K_SEARCH_TOP, K_SEARCH_ID);
     }
 
     private void saveScroll(Bundle out, ListView lv, RecordAdapter ad,
@@ -393,6 +477,35 @@ public class MainActivity extends Activity {
         lv.post(new Runnable() {
             @Override public void run() { lv.setSelectionFromTop(target, top); }
         });
+    }
+
+    /**
+     * build 80: 按当前关键词在「列表」全量数据里本地过滤。
+     * 匹配字段：#编号、标题、站点、日期、文件名——与 TV 网页端搜索口径一致。
+     * 直接复用 records 里的 JSONObject 引用，收藏/下载按钮行为与列表页完全相同。
+     */
+    private void applySearchFilter() {
+        if (searchAdapter == null) return;
+        searchRecords.clear();
+        String q = searchQuery == null ? "" : searchQuery.trim().toLowerCase(Locale.ROOT);
+        if (q.length() > 0) {
+            for (int i = 0; i < records.size(); i++) {
+                JSONObject r = records.get(i);
+                StringBuilder hay = new StringBuilder();
+                hay.append("#").append(r.optInt("id")).append(' ')
+                   .append(r.optString("title", "")).append(' ')
+                   .append(r.optString("site", "")).append(' ')
+                   .append(r.optString("date", "")).append(' ')
+                   .append(recFileName(r));
+                if (hay.toString().toLowerCase(Locale.ROOT).contains(q)) searchRecords.add(r);
+            }
+        }
+        searchAdapter.notifyDataSetChanged();
+    }
+
+    /** build 81: dp → px，搜索框高度/下划线用固定 dp，不同屏幕密度下光标都不会贴线 */
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
     /** 导航按钮的等分宽度参数 */
@@ -429,6 +542,7 @@ public class MainActivity extends Activity {
         int connVis = connected ? View.GONE : View.VISIBLE;
         tabList.setVisibility(tabVis);
         tabFav.setVisibility(tabVis);
+        tabSearch.setVisibility(tabVis);
         tabAbout.setVisibility(tabVis);
         manualBtn.setVisibility(connVis);
         retryBtn.setVisibility(connVis);
@@ -437,27 +551,32 @@ public class MainActivity extends Activity {
         pulling = false;
     }
 
-    /** 切换页签：列表 / 收藏 / 关于 */
+    /** 切换页签：列表 / 收藏 / 搜索 / 关于 */
     private void switchTab(int tab) {
         if (tvIp == null) return; // 未连接时不允许切页签
         currentTab = tab;
         listView.setVisibility(tab == TAB_LIST ? View.VISIBLE : View.GONE);
         favListView.setVisibility(tab == TAB_FAV ? View.VISIBLE : View.GONE);
+        searchView.setVisibility(tab == TAB_SEARCH ? View.VISIBLE : View.GONE);
         aboutView.setVisibility(tab == TAB_ABOUT ? View.VISIBLE : View.GONE);
         paintTabs();
         // 每次进入收藏页都重新拉取：服务端是收藏数据的唯一真相源，
         // 原来的 favRecords.isEmpty() 判断会让新增收藏在切页时看不到
         if (tab == TAB_FAV && api != null) loadFavs();
+        // build 80: 每次进入搜索页按当前词重过滤——列表可能刚被下拉刷新过
+        if (tab == TAB_SEARCH) applySearchFilter();
         updateStatus();
     }
 
-    /** 按当前页签与主题重绘三个 tab 的背景 / 文字色（方案 A） */
+    /** 按当前页签与主题重绘四个 tab 的背景 / 文字色（方案 A） */
     private void paintTabs() {
         tabList.setBackgroundColor(currentTab == TAB_LIST  ? theme.accent : theme.brandLight);
         tabFav.setBackgroundColor(currentTab == TAB_FAV   ? theme.accent : theme.brandLight);
+        tabSearch.setBackgroundColor(currentTab == TAB_SEARCH ? theme.accent : theme.brandLight);
         tabAbout.setBackgroundColor(currentTab == TAB_ABOUT ? theme.accent : theme.brandLight);
         tabList.setTextColor(currentTab == TAB_LIST  ? theme.accentInk : theme.ink);
         tabFav.setTextColor(currentTab == TAB_FAV   ? theme.accentInk : theme.ink);
+        tabSearch.setTextColor(currentTab == TAB_SEARCH ? theme.accentInk : theme.ink);
         tabAbout.setTextColor(currentTab == TAB_ABOUT ? theme.accentInk : theme.ink);
     }
 
@@ -471,6 +590,9 @@ public class MainActivity extends Activity {
         paintTabs();
         adapter.notifyDataSetChanged();   // getView 不复用 convertView，重绘即自动读新色
         favAdapter.notifyDataSetChanged();
+        if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
+        if (searchInput != null) searchInput.setTextColor(t.ink);
+        if (searchUnderline != null) searchUnderline.setBackgroundColor(t.accent); // build 81: 下划线跟随主题色
     }
 
     /** 启动 / 下拉刷新时查询一次 TV 主题；旧版 TV 或网络异常回退默认色，不阻塞列表 */
@@ -648,6 +770,7 @@ public class MainActivity extends Activity {
                             pendingTab = -1;
                             pendingListPos = -1;
                             pendingFavPos = -1;
+                            pendingSearchPos = -1; // build 81: 探测失败不留旧搜索位置
                             records.clear();
                             favRecords.clear();
                             files.clear();
@@ -769,6 +892,14 @@ public class MainActivity extends Activity {
                             // clear+addAll 保持同一 List 对象，否则适配器仍持旧引用导致列表空白
                             records.clear();
                             records.addAll(tmp);
+                            // build 80: 全量列表更新后同步刷新搜索结果（搜索页下拉刷新靠这里）
+                            applySearchFilter();
+                            // build 81: 搜索页旋转重建后滚回原来那条；结果与列表/收藏同口径
+                            if (pendingSearchPos >= 0) {
+                                restoreListPos(searchListView, searchRecords,
+                                        pendingSearchPos, pendingSearchTop, pendingSearchId);
+                                pendingSearchPos = -1;
+                            }
                             files.clear();
                             files.putAll(fileMap); // 保持同一 Map 对象，适配器 getView 每次读字段
                             partialFiles.clear();

@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 78";
+    private static final String BUILD_TAG = "build 81";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -2150,8 +2150,10 @@ public class WebServer implements Runnable {
                 boolean ok = !ov.exists() || ov.delete();
                 sendJson("{\"ok\":" + ok + ",\"msg\":\"已恢复使用内置版\"}");
 
-            } else if (path.equals("/favicon.ico")) {
-                send("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+            } else if (path.equals("/favicon.ico") || path.equals("/favicon.png")) {
+                // build 79: 网站图标直接用 APP 图标（assets/favicon.png = res/mipmap-xxxhdpi/ic_launcher.png）。
+                // 浏览器自动请求 /favicon.ico；显式 <link rel="icon"> 走 /favicon.png，两者同一份字节。
+                serveAsset("favicon.png", "image/png", true);
 
             } else {
                 send(page("电视果投屏列表", listHtml()), "text/html; charset=utf-8");
@@ -3410,6 +3412,10 @@ public class WebServer implements Runnable {
             clips += "<section id=\"clipEmpty\" class=\"empty" + (cards.length() > 0 ? " hidden" : "")
                     + "\"><h3>还没有投屏记录</h3><p>从手机向电视果投屏后，片库会在下次轮询时更新。</p></section>";
 
+            // build 79: 列表末尾「回到顶端」。放在 clips 之后（#dyn 内，SSE 重建时内联 onclick 仍有效）。
+            clips += "<div class=\"list-end\"><button type=\"button\" class=\"btn\" id=\"backToTop\""
+                    + " onclick=\"window.scrollTo({top:0,behavior:'smooth'})\">⬆ 回到顶端</button></div>";
+
             long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = downloadBytes();
             int pct = (total > 0 && used >= 0) ? (int) (used * 100 / total) : 0;
             if (pct < 0) pct = 0;
@@ -3433,7 +3439,10 @@ public class WebServer implements Runnable {
                     + "> 重启后自动播放上次视频</label></div>"
                     + "<div id=\"clipPager\" class=\"pager\"><span class=\"page-info\" id=\"pageInfo\"></span>"
                     + "<button type=\"button\" class=\"btn\" id=\"pagePrev\">← 上一页</button>"
-                    + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页 →</button></div>";
+                    + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页 →</button>"
+                    // build 79: 跳到页尾的「连接手机」二维码卡片。#mobileQrCard 在 #dyn 之外，
+                    // 用按钮 + scrollIntoView 而不是 <a href="#...">——panel.js 会拦截同源链接做软导航。
+                    + "<button type=\"button\" class=\"btn\" id=\"pageMobile\" onclick=\"window.scrollToMobile()\">📱 到页尾安装手机端</button></div>";
             return "<div id=\"dyn\">" + metrics + tools + bar + clips + "</div>";
         }
 

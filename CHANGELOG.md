@@ -3,6 +3,25 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.4 — 2026-12-09
+
+对应内部构建 `build 81`（网页徽标 `build 81`），`versionCode=7` / `versionName=1.4`（TV 与手机统一）。
+**来源**：v1.31 之后的三批网页 / 手机端体验改进（build 79 / 80 / 81），不改签名、不加鉴权、写接口仍为 GET + CSRF 拦截，历次复审的硬禁区全部保持。
+
+### 📱 手机端（需重新扫码安装，第 10 次）
+- **新增第 4 页签「搜索」**（列表 / 收藏 / 搜索 / 关于）：按 `#编号 / 标题 / 站点 / 日期 / 文件名` 本地过滤全量记录，不新增服务端接口；边输入边过滤、复用列表条目样式（收藏 / 播放 / 下载 / 删除行为一致）；下拉刷新与后台切回会同步重过滤；横竖屏切换恢复搜索词**与列表滚动位置**（与列表 / 收藏同口径，按 id 优先滚回原来那条）。
+- **搜索框光标穿线修复**：输入框改透明底 + 独立 2dp 下划线 View，光标完整落在输入区内；最小高度 48dp、上下 10dp 内边距，下划线颜色跟随主题。
+
+### 🖥️ TV 端 / 网页
+- **网站图标 = APP 图标**：`res/mipmap-xxxhdpi/ic_launcher.png`（256×256）复制为 `assets/favicon.png`，新增 `/favicon.png` 路由，`/favicon.ico` 由 204 空响应改为返回真实图标；`layout.html` 的 `<link rel="icon">` 覆盖全部 5 页。
+- **分页器「📱 到页尾安装手机端」**：跟在「下一页 →」后，点击平滑滚到页尾二维码卡片；**列表末尾「⬆ 回到顶端」**：点击回到顶部。两按钮均用内联 `onclick`（SSE 会整体重建 `#dyn`，锚点 `<a href="#id">` 会被软导航拦截失效）。
+- **下载速度改 KB**：`dlFmt()` 改为按 1024 分级，`801781B/s` → `783.0KB/s`；体积 MB/GB 显示不变。
+
+### 验证实证（真机 192.168.0.102）
+双包编译 `BUILD_OK` + v1/v2/v3 签名；包内 Manifest 字符串池为 `1.4`、无 `1.31`。TV `投屏列表.apk` 156984 B / md5 `3655e58d012f6188688ad2410021325a`；手机 `手机版.apk` 45542 B / md5 `75a7a13a56614a24b0361886f585c909`（工作区 / TV 包内 / 设备侧 `/mobile.apk` 三处逐字节一致）。发布 zip `tvguo-castlist-tv-v1.4.zip` 154932 B / md5 `1d6a9b0f88a8a9c9c5b71fdecda7ae7d` / sha256 `93104372ad7337243f4ee931a1a70bc958835058ce16a5e430768f991ab52ec2`（扁平 4 文件）。真机徽标 `build 81`；`/api/resetmobile` 已调；14/14 路由 200、CSRF evil Origin 403 / 无 Origin 200、records 301 未丢。dex 特征串 `rot.search.pos/top/id`、`rememberSearchScroll`、`searchUnderline` 各 1 处。
+
+---
+
 ## 1.31 — 2026-12-09
 
 对应内部构建 `build 78`（网页徽标 `build 78`），`versionCode=6` / `versionName=1.31`（TV 与手机统一）。

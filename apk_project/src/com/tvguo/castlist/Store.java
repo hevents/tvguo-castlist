@@ -67,7 +67,12 @@ public class Store {
     private Store(Context ctx) {
         file = new File(ctx.getFilesDir(), "cast_playlist.json");
         prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        // v7 P2-1: 只加耗时打点，不改启动时序（load 仍同步，真机 records 250+ 冷启动未见 ANR）。
+        // 日志供后续判断是否需要把 load() 移后台，避免为未证实的收益改启动状态机。
+        long t0 = System.currentTimeMillis();
         load();
+        Log.i("CastList", "Store.load() cost " + (System.currentTimeMillis() - t0)
+                + "ms, records=" + records.size() + ", writable=" + writable);
     }
 
     /**

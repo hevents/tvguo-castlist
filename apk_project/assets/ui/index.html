@@ -5,6 +5,13 @@
 <p id="foot"><small>服务运行在电视果本机 · 下载文件保存在 {{DL_DIR}} · 订阅模式：数据变化自动更新，页面不刷新</small></p>
 <script>
 var libQuery='',libPage=1,libPaging=true;
+/* build 79: 分页器「到页尾安装手机端」——平滑滚到页尾二维码卡片。
+   #mobileQrCard 在 #dyn 之外，SSE 重建 #dyn 不会影响它；卡片缺失时回退滚到页底。 */
+window.scrollToMobile=function(){
+var c=document.getElementById('mobileQrCard');
+if(c&&c.scrollIntoView){c.scrollIntoView({behavior:'smooth',block:'start'});}
+else{window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'});}
+};
 function initLibrary(){
 var root=document.getElementById('dyn'),list=document.getElementById('clipList');if(!root||!list)return;
 var all=list.querySelectorAll('.clip'),search=document.getElementById('clipSearch');
@@ -36,7 +43,12 @@ if(prev)prev.onclick=function(){if(libPage>1){libPage--;apply();}};
 if(next)next.onclick=function(){var q=libQuery.trim().toLowerCase(),n=0;
 for(var i=0;i<all.length;i++)if(!q||all[i].getAttribute('data-search').toLowerCase().indexOf(q)>=0)n++;
 if(libPage<Math.ceil(n/50)){libPage++;apply();}};apply();startDownloadProgress();}
-function dlFmt(b){if(b<1048576)return b+'B';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
+function dlFmt(b){
+/* build 80: 原来 <1MB 一律显示裸 B（801781B/s 很难读）→ 改为 >=1024 就用 KB。
+   体积与速度共用这个函数，所以「8.9MB / 147.5MB」保持不变。 */
+if(b<1024)return Math.round(b)+'B';
+if(b<1048576)return (b/1024).toFixed(1)+'KB';
+if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
 function stopDownloadProgress(){if(window.__dlTimer){clearInterval(window.__dlTimer);
 if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(t){return t!==window.__dlTimer;});
