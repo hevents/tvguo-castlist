@@ -11,7 +11,7 @@
 <label><input type="checkbox" id="selAll" onchange="mgrSelAll(this.checked)"> 全选</label>
 <a href="#" id="delSel" onclick="return mgrDelSel()" style="background:#ff4d4f;color:#fff">✕ 删除选中</a>
 </div><section id="mgrList" class="clips loading" aria-label="已下载文件">加载中…</section>
-<p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。点当前排序项可切换正序 ↑ / 倒序 ↓；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
+<p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。<b>#编号就是播放列表的 #编号</b>，不随排序变化；显示 <b>#-</b> 表示文件还在但对应投屏记录已被删除。点当前排序项可切换正序 ↑ / 倒序 ↓；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
 <script>
 function fmt(b){if(b==null||b<0)return '未知';if(b<1048576)return b+'B';
 if(b<1073741824)return (b/1048576).toFixed(1)+'MB';return (b/1073741824).toFixed(2)+'GB';}
@@ -52,10 +52,11 @@ var h='',sum=0;if(!d.length){h='<section class="empty"><h3>还没有下载文件
 +'<p>从主页下载或向电视果投屏后，文件会自动出现在这里。</p></section>';}else{
 for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.name),se=esc(e);sum+=x.size;
 var fav=x.favorite?'<span class="pill fav">★ 已收藏</span>':'未收藏';
-var n=('0'+(i+1)).slice(-2);
+// build 83: 显示播放列表的 #编号（x.id），与排序/位置无关；历史记录已删的文件显示 -
+var n=(x.id!=null?(''+x.id):'-');
 h+='<article class="clip mgr-clip">'
 +'<div class="clip-info"><p class="clip-meta">'
-+'<label class="mgr-pick" title="勾选后可批量删除">'
++'<label class="mgr-pick" title="勾选后可批量删除；#编号与播放列表一致，不随排序变化">'
 +'<input type="checkbox" class="mchk" value="'+se+'">#'+n+'</label>'
 +' · '+dt(x.date)+' · 已下载文件</p>'
 +'<h3>'+esc(x.name)+'</h3>'

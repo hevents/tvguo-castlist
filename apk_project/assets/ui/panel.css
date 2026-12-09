@@ -96,7 +96,8 @@ border-radius:6px;padding:10px;font:inherit;color:var(--ink);background:#f7faf8}
 .notice{background:#fff4d9;color:#704c0a;border-radius:6px;padding:8px 10px}
 
 /* 主页卡片流 */
-.library-metrics{display:grid;gap:1px;grid-template-columns:1fr 1fr 1.5fr;
+/* build 83: 统计栏新增「已下载」，由 3 格改 4 格 */
+.library-metrics{display:grid;gap:1px;grid-template-columns:1fr 1fr 1fr 1.5fr;
 background:var(--brand-mid);border:1px solid var(--brand-edge);border-radius:12px;overflow:hidden;margin-bottom:12px}
 .library-metrics>div{padding:13px 18px;background:var(--brand-deep);color:var(--accent-ink);min-width:0}
 .library-metrics small{display:block;color:var(--brand-light);font-size:13px}

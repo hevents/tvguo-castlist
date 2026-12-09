@@ -148,6 +148,18 @@ window.addEventListener('popstate',function(){go(location.pathname,false);});
 }
 
 /* ---------- 通用操作（列表页 + 管理页共用；GET 协议不变） ---------- */
+/* build 82: 列表页「下载 / 重试 / 重试补全」原是裸 <a href="/api/download">，
+   点击整页导航到 API，浏览器直接显示 {"ok":true,"msg":"已开始下载"} JSON。
+   与 tvPlay 同口径：fetch 拦截，按钮就地反馈；SSE update 随后会重建 #dyn 显示进度条。 */
+window.dlStart=function(a){
+  var old=a.innerHTML;a.innerHTML='⏳ 提交中…';
+  fetch(a.href).then(function(r){return r.json()}).then(function(j){
+    a.innerHTML=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');
+    if(!j.ok)setTimeout(function(){a.innerHTML=old},3000);
+  }).catch(function(){a.innerHTML='✗ 请求失败';
+    setTimeout(function(){a.innerHTML=old},3000)});
+  return false;
+};
 window.tvPlay=function(a){
   var old=a.innerHTML;a.innerHTML='⏳ 发送中…';
   fetch(a.href).then(function(r){return r.json()}).then(function(j){

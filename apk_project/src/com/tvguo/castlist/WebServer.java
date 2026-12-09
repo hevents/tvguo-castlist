@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 81";
+    private static final String BUILD_TAG = "build 85";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -3362,7 +3362,8 @@ public class WebServer implements Runnable {
                     actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
                             + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
                             + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "
-                            + "<a class=\"btn\" href=\"/api/download?id=" + id + "\">↻ 重试补全</a> "
+                            + "<a class=\"btn\" href=\"/api/download?id=" + id
+                            + "\" onclick=\"return dlStart(this)\">↻ 重试补全</a> "
                             + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
                     state = "部分下载 · 完整性未验证 · " + fmtSize(size);
                 } else if ("done".equals(st) || hasFile) {
@@ -3377,11 +3378,13 @@ public class WebServer implements Runnable {
                             + "\" onclick=\"return delFull(this)\">✕ 删除</a>";
                     state = "已保存 · " + fmtSize(size);
                 } else if ("error".equals(st)) {
-                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">重试</a>"
+                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id
+                            + "\" onclick=\"return dlStart(this)\">重试</a>"
                             + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
                     state = "下载失败";
                 } else {
-                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id + "\">下载</a>";
+                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id
+                            + "\" onclick=\"return dlStart(this)\">下载</a>";
                     state = "未下载";
                 }
                 if (!dur.isEmpty()) state += " · " + dur;
@@ -3417,13 +3420,17 @@ public class WebServer implements Runnable {
                     + " onclick=\"window.scrollTo({top:0,behavior:'smooth'})\">⬆ 回到顶端</button></div>";
 
             long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = downloadBytes();
+            int dlCount = fileCount(); // build 83: 统计栏「已下载 X条」，与 /api/files、管理页同口径
             int pct = (total > 0 && used >= 0) ? (int) (used * 100 / total) : 0;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
             String metrics = "<section class=\"library-metrics\" aria-label=\"片库概览\">"
                     + "<div><small>投屏历史</small><strong>" + store.size() + " <em>条</em></strong></div>"
                     + "<div><small>已收藏</small><strong>" + store.favoriteCount() + " <em>条</em></strong></div>"
-                    + "<div title=\"整机已用 " + pct + "% · 已下载 " + fmtSize(dl) + "（" + fileCount() + " 个文件）\">"
+                    // build 83: 「已收藏」后新增「已下载 X条」（下载目录中的有效文件数）
+                    + "<div title=\"下载目录中的视频文件数，与「管理 / 已下载文件」页一致\"><small>已下载</small><strong>"
+                    + dlCount + " <em>条</em></strong></div>"
+                    + "<div title=\"整机已用 " + pct + "% · 已下载 " + fmtSize(dl) + "（" + dlCount + " 个文件）\">"
                     + "<small>设备可用空间</small><strong>" + fmtSize(free) + "</strong>"
                     + "<div class=\"track\"><div class=\"fill\" style=\"width:" + pct + "%\"></div></div></div></section>";
             boolean resumeOn = store.isResumeOnBoot();
@@ -3592,6 +3599,16 @@ public class WebServer implements Runnable {
             }
         });
         Set<String> favNames = favoriteFileNames(); // v21: 只算一次，避免 N×M 嵌套
+        // build 83: 文件名 → 投屏记录 #编号。管理页据此显示与播放列表相同的编号，
+        // 替代原来的「当前排序行号补零」(('0'+(i+1)).slice(-2) 超过 99 会回绕成 00/01)。
+        Map<String, Integer> nameToId = new HashMap<String, Integer>();
+        JSONArray allRecords = store.all();
+        for (int i = 0; i < allRecords.length(); i++) {
+            JSONObject r = allRecords.optJSONObject(i);
+            if (r == null) continue;
+            String fn = recFileName(r);
+            if (!nameToId.containsKey(fn)) nameToId.put(fn, r.optInt("id"));
+        }
         for (File f : list) {
             JSONObject o = new JSONObject();
             try {
@@ -3599,6 +3616,9 @@ public class WebServer implements Runnable {
                 o.put("size", f.length());
                 o.put("date", f.lastModified());
                 o.put("favorite", favNames.contains(f.getName()));
+                // build 83: 有对应投屏记录才带 id；文件仍在但历史记录已删除时不带
+                Integer rid = nameToId.get(f.getName());
+                if (rid != null) o.put("id", rid.intValue());
                 // v7 P2-3: 完整性未验证（远端长度未知、标 partial）的文件透出给手机端，
                 // 手机列表据此把「播放 / 下载到手机」置灰；普通文件不带该字段（默认 false）。
                 if (partialNames.contains(f.getName())) o.put("partial", true);

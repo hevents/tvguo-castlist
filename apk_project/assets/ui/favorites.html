@@ -1,13 +1,18 @@
 <h2>⭐ 收藏列表 <span class="pill fav" id="favCount">{{FAV_COUNT}} 条</span></h2>
 <div class="bar2">收藏的视频<b>不会被自动清理</b>。如有需要可在管理页手动删除。收藏状态重启后保留，卸载 TV 版将删除应用数据。</div>
+<!-- build 85: 卡片流与「播放列表 / 管理已下载」统一（原为 table 表格）。
+     共用 .clips/.clip/.clip-info/.clip-actions 结构与 panel.css 样式。 -->
 <div class="toolbar">排序：
 <a href="#" class="on" onclick="return favSort(this)" data-s="favdate" title="再点一次切换正序/倒序">按收藏时间 <span class="sdir">↓</span></a>
 <a href="#" onclick="return favSort(this)" data-s="name" title="再点一次切换正序/倒序">按文件名 <span class="sdir">↑</span></a>
-</div><div id="favList" class="loading">加载中…</div>
+</div><section id="favList" class="clips loading" aria-label="收藏的视频">加载中…</section>
 <script>
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function fmt(b){if(b<1048576)return b+'B';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
+/* build 85: 与播放列表 dlFmt 同口径（>=1024 用 KB），不再显示 801781B 这类裸字节。 */
+function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return Math.round(b)+'B';
+if(b<1048576)return (b/1024).toFixed(1)+'KB';
+if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
 function dlFav(a){
 fetch(a.href).then(function(r){return r.json()}).then(function(j){
@@ -17,7 +22,7 @@ setTimeout(loadFav,1200);
 var favSortBy='favdate',favDesc={favdate:true,name:false};
 function favSort(a){var s=a.getAttribute('data-s');
 if(s===favSortBy)favDesc[s]=!favDesc[s];else favSortBy=s;
-loadFav();
+favSig='';loadFav();
 var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i++){
 var k=ls[i].getAttribute('data-s');ls[i].className=(k===favSortBy)?'on':'';
 var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=favDesc[k]?'↓':'↑';}
@@ -36,21 +41,30 @@ var sig=favSortBy+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
 sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.downloaded?1:0)+'|';}
 if(sig===favSig)return;favSig=sig;
 var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';
-var h='';if(!d.length){h='<p>(还没有收藏 — 在播放列表点 ☆ 收藏)</p>';}
-else{h='<table><tr><th>#</th><th>标题</th><th>收藏时间</th><th>状态</th><th>操作</th></tr>';
-for(var i=0;i<d.length;i++){var x=d[i];var st=x.downloaded?
-'<span class="pill dl">✓ '+fmt(x.size)+'</span>':'<span class="pill">未下载</span>';
-h+='<tr><td>'+esc(x.id)+'</td><td>'+esc(x.title)+'</td><td>'+esc(x.fav_date)+'</td><td>'+st+'</td><td>';
-if(x.downloaded){var e=encodeURIComponent(x.file);
-h+='<a class="btn" href="/play/'+e+'">▶ 播放</a> '
-+'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视</a> '
-+'<a class="btn" href="/file/'+e+'">⬇ 下载</a> ';}
-else{h+='<a class="btn" href="/api/download?id='+x.id+'" '
-+'onclick="return dlFav(this)">⬇ 下载</a> ';}
+var h='';if(!d.length){h='<section class="empty"><h3>还没有收藏</h3>'
++'<p>在播放列表点 ☆ 收藏，视频会出现在这里，且不会被自动清理。</p></section>';}
+else{
+for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.file||''),se=esc(e);
+var site=esc(x.site_id||''),date=esc(x.fav_date||'');
+/* 状态行与播放列表 clip-state 同口径：已保存 · 体积（+时长），否则未下载 */
+var st=x.downloaded?('已保存 · '+fmt(x.size)):'未下载';
+if(x.duration)st+=' · '+esc(x.duration);
+if(x.conflict)st='⚠️ 同名另存为 '+esc(x.file||'')+' · '+st;
+h+='<article class="clip"><div class="clip-info"><p class="clip-meta">'
++'收藏 '+date+' · #'+esc(x.id);
+if(site)h+=' · '+site;
+h+='</p><h3>'+esc(x.title)+'</h3><p class="clip-state">'+st+'</p></div>'
++'<div class="clip-actions">';
+if(x.downloaded){
+h+='<a class="btn" href="/play/'+e+'">▶ 电脑播放</a> '
++'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a> '
++'<a class="btn" href="/file/'+e+'">⬇ 下载</a> ';
+}else{
+h+='<a class="btn" href="/api/download?id='+x.id+'" onclick="return dlFav(this)">⬇ 下载</a> ';}
 h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&on=0" '
-+'onclick="return favToggle(this)">★ 取消收藏</a></td></tr>';}
-h+='</table>';}
-var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='';}
++'onclick="return favToggle(this)">★ 取消收藏</a>'
++'</div></article>';}}
+var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='clips';}
 ).catch(function(){var fe=document.getElementById('favList');if(fe)fe.innerHTML='<p>加载失败</p>';});}
 loadFav();
 var es=new EventSource('/api/events?light=1');
