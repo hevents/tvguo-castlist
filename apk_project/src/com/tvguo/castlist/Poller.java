@@ -127,6 +127,8 @@ public class Poller implements Runnable {
             info.put("image_url", image);
             info.put("record_date", dateFmt.format(new Date()));
             info.put("state", "POLL");
+            // P2-4B: 局域网地址的投屏只记录不下载（已在局域网内，无需占空间下载）
+            info.put("lan_only", isLanUrl(uri));
         } catch (Exception e) {
             return;
         }
@@ -144,7 +146,10 @@ public class Poller implements Runnable {
             lastUri = uri;
             lastPosSec = posSec;
             lastFallbackTouch = nowMs;
-            if (webServer != null) {
+            // P2-4B: 局域网投屏只记录不下载
+            if (info.optBoolean("lan_only", false)) {
+                Log.i("CastList", "LAN cast #" + info.optInt("id") + " — 只记录不下载: " + uri);
+            } else if (webServer != null) {
                 String newId = String.valueOf(info.optInt("id"));
                 Log.i("CastList", "auto download triggered for #" + newId);
                 webServer.startDownload(newId, info);
@@ -260,10 +265,37 @@ public class Poller implements Runnable {
     /** 根据直链域名推断站点 */
     private static String detectSite(String url) {
         String u = url.toLowerCase();
+        // bilibili 放最前：它的 m3u8/直链域名含 bilivideo/biliapi，避免被下面的 hls 兜底抢走
+        if (u.contains("bilibili") || u.contains("bilivideo") || u.contains("biliapi")) return "bilibili";
         if (u.contains("bdxiguavod") || u.contains("ixigua") || u.contains("xigua")) return "xigua";
         if (u.contains("qiyi") || u.contains("iqiyi")) return "iqiyi";
         if (u.contains("douyin") || u.contains("toutiao") || u.contains("bytedance")) return "douyin";
         if (u.contains("m3u8")) return "hls";
         return "other";
+    }
+
+    /** P2-4B: 直链是否为局域网/本机地址（192.168 / 10 / 172.16-31 / 127 / link-local）。
+     *  局域网投屏只记录不下载——已在局域网内，无需占空间下载。 */
+    private static boolean isLanUrl(String url) {
+        if (url == null) return false;
+        String host;
+        try {
+            host = new java.net.URL(url).getHost();
+        } catch (Exception e) {
+            return false;
+        }
+        if (host.isEmpty()) return false;
+        if (host.equals("localhost") || host.equals("127.0.0.1")) return true;
+        String[] p = host.split("\\.");
+        if (p.length != 4) return false;
+        try {
+            int a = Integer.parseInt(p[0]);
+            int b = Integer.parseInt(p[1]);
+            if (a == 192 && b == 168) return true;
+            if (a == 10) return true;
+            if (a == 172 && b >= 16 && b <= 31) return true;
+            if (a == 127) return true;
+        } catch (Exception e) {}
+        return false;
     }
 }

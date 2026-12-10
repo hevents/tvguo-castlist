@@ -119,6 +119,13 @@ public class Store {
     /** 从磁盘加载已有记录 */
     private synchronized void load() {
         if (!file.exists()) return;
+        // P3-6: 索引文件异常膨胀（>16MB）进入只读保护并保留原件，避免 OOM / 长时间阻塞主线程
+        if (file.length() > 16L * 1024 * 1024) {
+            writable = false;
+            loadError = "索引文件超过 16MB，已进入只读保护（原件保留）";
+            Log.e("CastList", "Store load: file too large (" + file.length() + " bytes), read-only mode");
+            return;
+        }
         BufferedReader r = null;
         try {
             r = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"));
@@ -169,7 +176,15 @@ public class Store {
             records.addAll(loaded);
             seenUrls.addAll(urls);
             nextId = maxId + 1;
-            if (uuidMigrated) save(); // 固化迁移后的 uuid（此时 writable 仍为 true）
+            if (uuidMigrated) {
+                // A6: 迁移固化写盘失败必须显式进入只读——否则下次启动会重新分配 uuid，
+                // 手机缓存的旧 uuid 会误触发 409（删除链路假性失效）。保留损坏/未固化原件。
+                if (!save()) {
+                    writable = false;
+                    loadError = "uuid 迁移固化失败，已进入只读保护（原件保留）";
+                    Log.e("CastList", "uuid migration persist failed, read-only mode");
+                }
+            }
             Log.i("CastList", "Store loaded " + records.size() + " records");
         } catch (Exception e) {
             // build 50 (R3): 坏文件保护——置只读，保留损坏原件供人工恢复，
@@ -311,11 +326,30 @@ public class Store {
                 for (String k : keys) {
                     String old = o.optString(k, "");
                     String nu = info.optString(k, "");
-                    if ((old.isEmpty() || "null".equals(old)) && !nu.isEmpty() && !"null".equals(nu)) {
+                    // A5: 占位标题「(无标题)」同样可被真实标题替换——否则首轮元数据没拿到时，
+                    // 后续再拿到真实标题也不更新，列表永久显示「(无标题)」。file 字段不动。
+                    boolean placeholder = "title".equals(k) && "(无标题)".equals(old);
+                    boolean replaceable = old.isEmpty() || "null".equals(old) || placeholder;
+                    if (replaceable && !nu.isEmpty() && !"null".equals(nu)
+                            && !(placeholder && "(无标题)".equals(nu))) {
                         try {
                             o.put(k, nu);
                             changedKeys.add(k);
                             oldVals.add(old);
+                            changed = true;
+                        } catch (Exception ignored) {}
+                    }
+                }
+                // 站点修正：入库时 detectSite 未识别 bilibili 域名而落 "other" 的记录，
+                // 重新投屏（fillMissing 被 touch 调用）时按直链补全为 bilibili。
+                String oldSite = o.optString("site_id", "");
+                if ("other".equals(oldSite) || oldSite.isEmpty()) {
+                    String lu = url.toLowerCase();
+                    if (lu.contains("bilibili") || lu.contains("bilivideo") || lu.contains("biliapi")) {
+                        try {
+                            o.put("site_id", "bilibili");
+                            changedKeys.add("site_id");
+                            oldVals.add(oldSite);
                             changed = true;
                         } catch (Exception ignored) {}
                     }

@@ -343,7 +343,40 @@ public class MainActivity extends Activity {
         setContentView(root);
         updateStorage();       // v1.4: 首屏就显示剩余空间
         setConnectedUI(false); // 初始未连接：隐藏页签与内容
-        startDiscover();
+        // 旋转重建（savedInstanceState != null）优先用静态缓存渲染，避免重新探测 + 重新拉数据
+        if (savedInstanceState != null && cachedTvIp != null) {
+            tvIp = cachedTvIp;
+            api = new ApiClient(cachedTvIp);
+            setConnectedUI(true);
+            records.clear();
+            records.addAll(cachedRecords);
+            files.clear();
+            files.putAll(cachedFiles);
+            partialFiles.clear();
+            partialFiles.addAll(cachedPartial);
+            if (cachedFavs != null) {
+                favRecords.clear();
+                favRecords.addAll(cachedFavs);
+            }
+            if (cachedTheme != null) applyTheme(cachedTheme);
+            adapter.notifyDataSetChanged();
+            favAdapter.notifyDataSetChanged();
+            int tab = pendingTab >= 0 ? pendingTab : TAB_LIST;
+            switchTab(tab);
+            // 旋转恢复滚动位置（缓存路径绕过了 loadData/loadFavs，必须自己恢复）
+            if (tab == TAB_LIST) {
+                restoreListPos(listView, records, pendingListPos, pendingListTop, pendingListId);
+                pendingListPos = -1;
+            } else if (tab == TAB_SEARCH) {
+                restoreListPos(searchListView, searchRecords, pendingSearchPos, pendingSearchTop, pendingSearchId);
+                pendingSearchPos = -1;
+            } else if (tab == TAB_FAV) {
+                // switchTab 已触发 loadFavs（异步），其回调内部会读并恢复 pendingFavPos，此处不清空
+            }
+            updateStatus();
+        } else {
+            startDiscover();
+        }
         // build 51 (R8): 若旋转前有在途保存任务，新 Activity 立即把进度提示恢复出来
         if (!sSavingFiles.isEmpty()) updateStatus();
     }
@@ -494,8 +527,8 @@ public class MainActivity extends Activity {
                 StringBuilder hay = new StringBuilder();
                 hay.append("#").append(r.optInt("id")).append(' ')
                    .append(r.optString("title", "")).append(' ')
-                   .append(r.optString("site", "")).append(' ')
-                   .append(r.optString("date", "")).append(' ')
+                   .append(r.optString("site_id", "")).append(' ')
+                   .append(r.optString("record_date", "")).append(' ')
                    .append(recFileName(r));
                 if (hay.toString().toLowerCase(Locale.ROOT).contains(q)) searchRecords.add(r);
             }
@@ -624,8 +657,9 @@ public class MainActivity extends Activity {
                 + "1. 电视果上运行 TV 版「投屏列表」APK（提供 18090 服务）；\n"
                 + "2. 手机与电视果连接同一个 WiFi；\n"
                 + "3. 本 App 启动后自动探测同网段电视果，找到后显示投屏历史。\n\n"
-                + "三个页签\n"
+                + "四个页签\n"
                 + "· 列表：全部投屏历史，已下载的会显示文件体积，可播放 / 收藏 / 下载到手机 / 删除；\n"
+                + "· 搜索：按标题 / 站点 / 日期 / #编号 过滤历史；\n"
                 + "· 收藏：已收藏的视频（与 TV 版网页收藏通用）；\n"
                 + "· 关于：本说明。\n\n"
                 + "刷新与删除\n"
@@ -667,8 +701,11 @@ public class MainActivity extends Activity {
             status.setText("未连接电视果：请确认同一 WiFi，或点「输入IP」手动指定");
             return;
         }
-        String page = currentTab == TAB_FAV ? "收藏 " + favRecords.size() + " 条"
-                : (currentTab == TAB_ABOUT ? "关于" : "历史 " + records.size() + " 条");
+        String page;
+        if (currentTab == TAB_FAV) page = "收藏 " + favRecords.size() + " 条";
+        else if (currentTab == TAB_SEARCH) page = "搜索 " + searchRecords.size() + " 条"; // P3-12: 搜索页状态不再误显示「历史 N 条」
+        else if (currentTab == TAB_ABOUT) page = "关于";
+        else page = "历史 " + records.size() + " 条";
         // 横屏去掉换行，与右侧「手机剩余空间」保持在同一行
         status.setText("已连接电视果 " + tvIp + (landscape ? " · " : "\n")
                 + page + " · " + files.size() + " 个已下载文件");
@@ -739,13 +776,29 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** P3-5: 探测在途标记（static——旋转重建会换新 Activity 实例，instance 字段拦不住旧实例的在途探测） */
+    private static final java.util.concurrent.atomic.AtomicBoolean discovering =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /** 旋转缓存：横竖屏转换不重新拉数据（Android 常规做法是保留数据、只重渲染）。
+     *  static 字段在旋转（进程未死）时存活；进程被杀后重建时这些为 null，自动回退 startDiscover。 */
+    private static String cachedTvIp = null;
+    private static List<JSONObject> cachedRecords = null;
+    private static Map<String, Long> cachedFiles = null;
+    private static Set<String> cachedPartial = null;
+    private static List<JSONObject> cachedFavs = null;
+    private static Theme cachedTheme = null;
+
     /** 后台探测电视果 */
     private void startDiscover() {
+        if (discovering.get()) return; // P3-5: 探测在途，忽略重复触发（旋转重建 / 连点「重新探测」）
+        discovering.set(true);
         status.setText("正在探测同网段的电视果…");
         setConnectedUI(false);
         pool().execute(new Runnable() {
             @Override
             public void run() {
+                try {
                 final String ip = TvGuoDiscovery.discover(MainActivity.this,
                         new TvGuoDiscovery.Listener() {
                             @Override
@@ -759,6 +812,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (isFinishing() || isDestroyed()) return; // P3-5: 旧 Activity 已销毁，不再更新其界面
                         if (ip == null) {
                             tvIp = null;
                             api = null;
@@ -791,6 +845,9 @@ public class MainActivity extends Activity {
                         }
                     }
                 });
+                } finally {
+                    discovering.set(false);
+                }
             }
         });
     }
@@ -889,6 +946,7 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             applyTheme(t);
+                            cachedTheme = t; // 旋转缓存主题
                             // clear+addAll 保持同一 List 对象，否则适配器仍持旧引用导致列表空白
                             records.clear();
                             records.addAll(tmp);
@@ -904,6 +962,11 @@ public class MainActivity extends Activity {
                             files.putAll(fileMap); // 保持同一 Map 对象，适配器 getView 每次读字段
                             partialFiles.clear();
                             partialFiles.addAll(partialSet); // v1.31 P2-3: 同一 Set 引用，保持同步
+                            // 旋转缓存：供下次旋转直接渲染，不重新拉数据
+                            cachedRecords = new ArrayList<JSONObject>(records);
+                            cachedFiles = new HashMap<String, Long>(files);
+                            cachedPartial = new HashSet<String>(partialFiles);
+                            cachedTvIp = tvIp;
                             adapter.notifyDataSetChanged();
                             // 旋转重建后滚回原来那条（只恢复一次，下拉刷新不会跳回旧位置）
                             if (pendingListPos >= 0) {
@@ -969,6 +1032,7 @@ public class MainActivity extends Activity {
                             }
                             favRecords.clear();
                             favRecords.addAll(tmp);
+                            cachedFavs = new ArrayList<JSONObject>(favRecords); // 旋转缓存
                             favAdapter.notifyDataSetChanged();
                             if (pendingFavPos >= 0) {
                                 restoreListPos(favListView, favRecords,
@@ -1351,55 +1415,74 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** 级联删除：删文件 + 所有指向同一文件的播放历史（确认框显示将删除的条目数） */
+    /** 级联删除（P3-3/A4）：先 preview 拿签名 + 条数 → 确认 → 带签名提交；签名不一致服务端 409 */
     private void deleteFull(final JSONObject rec) {
         final String title = rec.optString("title", "视频");
-        final String fn = recFileName(rec);
-        // 本地先算同文件的记录条数，给用户明确提示
-        int cnt = 0;
-        for (JSONObject r : records) {
-            if (fn.equals(recFileName(r))) cnt++;
-        }
-        final int count = cnt;
         // CR-11: 快照。deleteFull 最危险——id/uuid 来自旧设备，若请求打到新探测到的设备，
         // 语义就是错的（可能 409，也可能 uuid 恰好匹配的误删）。
         final ApiClient c = api;
-        new AlertDialog.Builder(this)
-                .setTitle("删除 " + title)
-                .setMessage("将删除电视果上的下载文件，以及全部 " + count
-                        + " 条指向同一视频的播放历史，不可恢复。确定吗？")
-                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
-                        pool().execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    if (c == null) { toast("未连接电视果"); return; }
-                                    // build 50 (R1): 带 uuid，服务端校验防止旧缓存 id 误删新片
-                                    String s = c.get("/api/deletefull?id=" + rec.optInt("id")
-                                            + "&uuid=" + ApiClient.enc(rec.optString("uuid", "")));
-                                    JSONObject j = new JSONObject(s);
-                                    if (j.optInt("code") == 409) { // 列表已变更，先刷新再让用户重试
-                                        toast(j.optString("msg", "列表已更新，请下拉刷新后重试"));
-                                        loadData();
-                                        return;
-                                    }
-                                    int n = j.optInt("deletedCount", j.optBoolean("recordDeleted") ? 1 : 0);
-                                    String msg = j.optString("msg", "");
-                                    toast(j.optBoolean("ok")
-                                            ? "已删除文件和 " + n + " 条历史"
-                                            : (msg.isEmpty() ? "删除失败" : msg));
-                                    loadData();
-                                } catch (Exception e) {
-                                    toast("请求失败：" + e.getMessage());
-                                }
-                            }
-                        });
+        pool().execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (c == null) { toast("未连接电视果"); return; }
+                    // P3-3/A4: 先拿服务端签名 + 级联条数，避免确认期间集合变化导致误删
+                    String pv = c.get("/api/deletepreview?id=" + rec.optInt("id")
+                            + "&uuid=" + ApiClient.enc(rec.optString("uuid", "")));
+                    final JSONObject p = new JSONObject(pv);
+                    if (!p.optBoolean("ok")) {
+                        toast(p.optString("msg", "无法确认删除范围"));
+                        return;
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                    final int cascade = p.optInt("cascadeCount", 1);
+                    final String sig = p.optString("sig", "");
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("删除 " + title)
+                                    .setMessage("将删除电视果上的下载文件，以及全部 " + cascade
+                                            + " 条指向同一视频的播放历史，不可恢复。确定吗？")
+                                    .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(android.content.DialogInterface d, int which) {
+                                            pool().execute(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    try {
+                                                        if (c == null) { toast("未连接电视果"); return; }
+                                                        // build 50 (R1): 带 uuid；P3-3/A4: 带签名，服务端校验删除范围未变化
+                                                        String s = c.get("/api/deletefull?id=" + rec.optInt("id")
+                                                                + "&uuid=" + ApiClient.enc(rec.optString("uuid", ""))
+                                                                + "&sig=" + ApiClient.enc(sig));
+                                                        JSONObject j = new JSONObject(s);
+                                                        if (j.optInt("code") == 409) { // 列表已变更，先刷新再让用户重试
+                                                            toast(j.optString("msg", "列表已更新，请下拉刷新后重试"));
+                                                            loadData();
+                                                            return;
+                                                        }
+                                                        int n = j.optInt("deletedCount", j.optBoolean("recordDeleted") ? 1 : 0);
+                                                        String msg = j.optString("msg", "");
+                                                        toast(j.optBoolean("ok")
+                                                                ? "已删除文件和 " + n + " 条历史"
+                                                                : (msg.isEmpty() ? "删除失败" : msg));
+                                                        loadData();
+                                                    } catch (Exception e) {
+                                                        toast("请求失败：" + e.getMessage());
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .setNegativeButton("取消", null)
+                                    .show();
+                        }
+                    });
+                } catch (Exception e) {
+                    toast("无法确认删除范围：" + e.getMessage());
+                }
+            }
+        });
     }
 
     /** 列表适配器：纯代码构建每条目的四个按钮；收藏模式下收藏按钮显示"取消收藏" */
@@ -1464,11 +1547,12 @@ public class MainActivity extends Activity {
                 public void onClick(View v) { tvPlay(rec); }
             });
             btns.addView(playBtn);
-            btns.addView(mkBtn(rec.optBoolean("favorite", false) ? "★ 已收藏" : "☆ 收藏",
+            final Button favBtn = mkBtn(rec.optBoolean("favorite", false) ? "★ 已收藏" : "☆ 收藏",
                     new View.OnClickListener() {
                         @Override
                         public void onClick(View v) { toggleFav(rec); }
-                    }));
+                    });
+            btns.addView(favBtn);
             Button downBtn = mkBtn("⬇ 下载到手机", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { downloadToPhone(rec); }
@@ -1481,7 +1565,17 @@ public class MainActivity extends Activity {
             // v1.31 P2-3: 没下载或完整性未验证 → 播放 / 下载到手机两按钮置灰且不可点。
             // 收藏 / 删除保持可用（与下载完整性无关）。置灰用 Color.GRAY 覆盖主题主色，
             // setEnabled(false) 让系统不再分发点击，双重保证不可用。
-            if (!ready) {
+            // P2-4B: 局域网投屏只记录不下载——播放/收藏/下载到手机禁用，仅保留删除，并提示。
+            boolean lanOnly = rec.optBoolean("lan_only", false);
+            if (lanOnly) {
+                playBtn.setEnabled(false);
+                favBtn.setEnabled(false);
+                downBtn.setEnabled(false);
+                playBtn.setTextColor(Color.GRAY);
+                favBtn.setTextColor(Color.GRAY);
+                downBtn.setTextColor(Color.GRAY);
+                meta.setText(meta.getText() + " · ⚠️ 局域网 DLNA 连接 · 只记录不下载");
+            } else if (!ready) {
                 playBtn.setEnabled(false);
                 downBtn.setEnabled(false);
                 playBtn.setTextColor(Color.GRAY);

@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 85";
+    private static final String BUILD_TAG = "build 93";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -248,10 +248,16 @@ public class WebServer implements Runnable {
                 if (ts > 0 && now - ts > effTtl) {
                     if (terminal) it.remove();
                     else if (v != null) {
+                        // P3-10: 不再原地修改共享 JSONObject（读侧 /api/installstatus 另一线程 optString
+                        // 非线程安全），构造新对象后整体替换 map 值，杜绝并发读写中间态
                         try {
-                            v.put("status", "unknown");
-                            v.put("expired", true);
-                            v.put("ts", now); // 重新计时，1 小时后按终态清掉
+                            JSONObject nv = new JSONObject();
+                            nv.put("status", "unknown");
+                            nv.put("expired", true);
+                            nv.put("ts", now); // 重新计时，1 小时后按终态清掉
+                            nv.put("reqId", v.optString("reqId", ""));
+                            nv.put("name", v.optString("name", ""));
+                            e.setValue(nv);
                         } catch (Exception ignored) {}
                     }
                 }
@@ -962,7 +968,7 @@ public class WebServer implements Runnable {
             // A03: restart 时从 0 开始写独立临时文件，旧成品一个字节都不动
             long base = restart ? 0 : exist;
             File target = restart ? new File(out.getPath() + ".restart") : out;
-            ensureSpace(need, target);
+            if (!ensureSpace(need, target)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载");
 
             // v17: 用 try-finally 保证中断时也 flush+close，残留字节完整落盘供下次续传
             InputStream is = null;
@@ -1264,6 +1270,92 @@ public class WebServer implements Runnable {
         return sb.toString();
     }
 
+    /** build 86: 管理页按文件名删除的签名——文件名 + 级联 id 集合。
+     *  比 cascadeSig 多绑了文件名，防止“预览的是 A 文件、提交时 A 已被替换/改名”的错位。 */
+    private static String fileDeleteSig(String fn, List<String> ids) {
+        return JSONObject.quote(fn) + "|" + cascadeSig(ids);
+    }
+
+    /** build 86: 管理页批量删除的签名——排序后的文件名集合 + 合并后的级联 id 集合。 */
+    private static String batchDeleteSig(List<String> names, List<String> ids) {
+        List<String> sorted = new ArrayList<String>(names);
+        Collections.sort(sorted);
+        return new JSONArray(sorted).toString() + "|" + cascadeSig(ids);
+    }
+
+    /** build 86: 解析 names=urlEncode(a)|urlEncode(b)…，逐项只解码一次（HHZ.3 D1），
+     *  过滤空名/路径穿越/临时文件/重复项。 */
+    private static List<String> parseDeleteNames(String raw) {
+        List<String> names = new ArrayList<String>();
+        if (raw == null || raw.isEmpty()) return names;
+        Set<String> seen = new HashSet<String>();
+        for (String enc : raw.split("\\|")) {
+            if (enc.isEmpty()) continue;
+            String n = new File(urlDecode(enc)).getName();
+            if (n.isEmpty() || ".".equals(n) || "..".equals(n)) continue;
+            if (isTransientFile(n)) continue;
+            if (seen.add(n)) names.add(n);
+        }
+        return names;
+    }
+
+    /** build 86: 管理页单删的公共落盘逻辑——先删记录（一次 save），成功后才删文件。
+     *  ids 为空表示纯文件（手工拷入 / WebDAV 写入，没有对应投屏记录），只删文件。 */
+    private JSONObject performCascadeDelete(List<String> ids, String fn, JSONArray titles) {
+        JSONObject out = new JSONObject();
+        int deleted = ids.isEmpty() ? 0 : store.deleteIds(ids);
+        boolean recordCommitted = ids.isEmpty() || deleted > 0;
+        boolean fileDeleted = false;
+        if (recordCommitted) {
+            for (String rid : ids) jobs.remove(rid);
+            File f = new File(dlDir, new File(fn).getName());
+            fileDeleted = !f.exists() || (f.isFile() && f.delete());
+            cleanupPartFiles(fn);
+        }
+        String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
+                : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
+        try {
+            out.put("ok", recordCommitted && fileDeleted);
+            out.put("fileDeleted", fileDeleted);
+            out.put("deletedCount", deleted);
+            out.put("cascadeCount", ids.size());
+            out.put("cascadeTitles", titles == null ? new JSONArray() : titles);
+            out.put("recordDeleted", recordCommitted);
+            out.put("msg", msg);
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    /** build 86: 管理页批删的公共落盘逻辑——记录一次 save 删除，成功后才删各文件。 */
+    private JSONObject performBatchCascadeDelete(List<String> names, List<String> ids) {
+        JSONObject out = new JSONObject();
+        int deleted = ids.isEmpty() ? 0 : store.deleteIds(ids);
+        boolean recordCommitted = ids.isEmpty() || deleted > 0;
+        int fileOk = 0, fileFail = 0;
+        if (recordCommitted) {
+            for (String rid : ids) jobs.remove(rid);
+            for (String fn : names) {
+                File f = new File(dlDir, new File(fn).getName());
+                boolean ok = !f.exists() || (f.isFile() && f.delete());
+                if (ok) fileOk++; else fileFail++;
+                cleanupPartFiles(fn);
+            }
+        } else {
+            fileFail = names.size();
+        }
+        String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
+                : (fileFail > 0 ? "部分文件删除失败，请到管理页重试" : "");
+        try {
+            out.put("ok", recordCommitted && fileFail == 0);
+            out.put("deletedFiles", fileOk);
+            out.put("failedFiles", fileFail);
+            out.put("deletedRecords", deleted);
+            out.put("cascadeCount", ids.size());
+            out.put("msg", msg);
+        } catch (Exception ignored) {}
+        return out;
+    }
+
     /**
      * HHZ.3 M2: 发布前的最后一道闸门——空结果一律不发布。
      * 旧实现只要下载流程没抛异常就 publishFile()，于是一次 204 / 空响应 / 长度未知
@@ -1467,7 +1559,7 @@ public class WebServer implements Runnable {
         if (segs.isEmpty()) throw new IOException("m3u8 无分片");
         Log.i("CastList", "HLS segments: " + segs.size());
 
-        ensureSpace(segs.size() * 2L * 1024 * 1024, out); // 粗估：每分片 2MB 预检
+        if (!ensureSpace(segs.size() * 2L * 1024 * 1024, out)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)"); // 粗估：每分片 2MB 预检
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
         // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
         // cleanupPartFiles()/isTransientFile() 都不认（后缀不再是纯数字）。
@@ -1553,7 +1645,11 @@ public class WebServer implements Runnable {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] b = new byte[4096];
             int n;
-            while ((n = is.read(b)) > 0) baos.write(b, 0, n);
+            while ((n = is.read(b)) > 0) {
+                baos.write(b, 0, n);
+                // P3-13b: 2MB 上限，防错误源/恶意 m3u8 把内存打满；超限直接失败
+                if (baos.size() > 2L * 1024 * 1024) { try { is.close(); } catch (Exception ignored) {} return null; }
+            }
             is.close();
             return new String(baos.toByteArray(), "UTF-8");
         } catch (Exception e) {
@@ -1591,26 +1687,43 @@ public class WebServer implements Runnable {
      * 删除前一刻重新复核收藏状态，堵住「生成名单→删除」之间的竞态窗口。
      * exclude 是当前正在写的文件，跳过。
      */
-    private synchronized void ensureSpace(long required, File exclude) {
+    private synchronized boolean ensureSpace(long required, File exclude) {
         try {
             StatFs sf = new StatFs(dlDir.getPath());
             long avail = sf.getAvailableBytes();
+            // P2-4A: 动态预留阈值——小分区避免固定 2GB 把未收藏片库清空；min(2GB, max(200MB, total*5%))
+            long total = sf.getTotalBytes();
+            long reserve = Math.min(RESERVE_BYTES, Math.max(200L * 1024 * 1024, total / 20));
             if (required < 0) required = 0;
-            if (avail - required >= RESERVE_BYTES) return; // 空间充足，直接返回
+            if (avail - required >= reserve) return true; // 空间充足，直接返回
             Log.w("CastList", "low space: avail=" + avail + " need=" + required
-                    + " reserve=" + RESERVE_BYTES + " -> cleanup (non-favorite first)");
+                    + " reserve=" + reserve + " -> cleanup (non-favorite first)");
 
             File[] fs = dlDir.listFiles();
-            if (fs == null) return;
+            if (fs == null) return false;
             List<File> plain = new ArrayList<File>();   // 未收藏：唯一可清理对象
             String excludePath = exclude == null ? "" : exclude.getAbsolutePath();
             Set<String> favAtList = favoriteFileNames(); // 名单生成时的收藏快照
+            // P2-4A: 保护本次下载正式文件 finalOut + 所有活跃 job 的目标文件——
+            // 避免"新片还没下成、旧片先被清掉"。活跃 job 的 file 即其 finalOut。
+            Set<String> protectedFinal = new HashSet<String>();
+            if (exclude != null) protectedFinal.add(new File(excludePath).getName());
+            for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
+                JSONObject snap = jobSnapshot(e.getValue());
+                if (snap == null) continue;
+                String st = snap.optString("status", "");
+                if ("downloading".equals(st) || "partial".equals(st)) {
+                    String f = snap.optString("file", "");
+                    if (!f.isEmpty()) protectedFinal.add(new File(f).getName());
+                }
+            }
             for (File f : fs) {
                 if (!f.isFile() || f.getAbsolutePath().equals(excludePath)) continue;
                 if (favAtList.contains(f.getName())) continue; // 收藏一律不进清理名单
                 // 复审 P1-1: .part.<id> / .restart / .old 是恢复/回滚资产，不是成品；
                 // 活动集合再做一道保险（即便命名规则将来变化也不会误删在途任务）。
                 if (isTransientFile(f.getName()) || activePartFiles.contains(f.getName())) continue;
+                if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
                 plain.add(f);
             }
             Comparator<File> oldestFirst = new Comparator<File>() {
@@ -1624,7 +1737,7 @@ public class WebServer implements Runnable {
             // 取整份快照一次（O(记录数)）而非逐文件 isFavoriteFile()（避免 N×M 性能退化）。
             Set<String> favBeforeDelete = favoriteFileNames();
             for (File f : plain) {
-                if (avail - required >= RESERVE_BYTES) break;
+                if (avail - required >= reserve) break;
                 if (favBeforeDelete.contains(f.getName())) {
                     Log.i("CastList", "space cleanup skip (favorited meanwhile): " + f.getName());
                     continue;
@@ -1635,11 +1748,14 @@ public class WebServer implements Runnable {
                     Log.i("CastList", "space cleanup deleted [non-favorite]: " + f.getName() + " " + sz + "B");
                 }
             }
-            if (avail - required < RESERVE_BYTES) {
+            if (avail - required < reserve) {
                 Log.w("CastList", "still low space: no more reclaimable files (favorites kept)");
+                return false; // P2-4B: 删到底仍不够 → 上层中止下载
             }
+            return true;
         } catch (Exception e) {
             Log.w("CastList", "ensureSpace: " + e.getMessage());
+            return false;
         }
     }
 
@@ -1782,7 +1898,31 @@ public class WebServer implements Runnable {
             } else if (path.equals("/api/list")) {
                 JSONObject js = new JSONObject();
                 try {
-                    js.put("records", store.all());
+                    // 显示层站点修正 + 瘦身：手机端不用 video_url/image_url（核对零引用），
+                    // TV 主页也不走此 JSON；只保留手机端需要的字段，380KB → 约 150KB。
+                    JSONArray recs = store.all();
+                    JSONArray outRecs = new JSONArray();
+                    for (int i = 0; i < recs.length(); i++) {
+                        JSONObject r = recs.optJSONObject(i);
+                        if (r == null) { outRecs.put(r); continue; }
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("id", r.optInt("id"));
+                            o.put("uuid", r.optString("uuid", ""));
+                            o.put("title", r.optString("title", ""));
+                            o.put("site_id", displaySiteId(r)); // 显示层修正 bilibili
+                            o.put("record_date", r.optString("record_date", ""));
+                            o.put("duration", r.optString("duration", ""));
+                            o.put("fav_date", r.optString("fav_date", ""));
+                            o.put("file", recFileName(r));
+                            o.put("downloaded", new File(dlDir, recFileName(r)).isFile());
+                            o.put("conflict", r.optBoolean("conflict", false));
+                            o.put("lan_only", r.optBoolean("lan_only", false));
+                            o.put("favorite", r.optBoolean("favorite", false));
+                            outRecs.put(o);
+                        } catch (Exception e) { outRecs.put(r); }
+                    }
+                    js.put("records", outRecs);
                     JSONObject jjobs = new JSONObject();
                     for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
                         jjobs.put(e.getKey(), jobSnapshot(e.getValue())); // CR-06: 快照
@@ -1820,96 +1960,105 @@ public class WebServer implements Runnable {
                 sendJson("{\"ok\":true,\"msg\":\"已开始下载\"}");
 
             } else if (path.equals("/api/delete")) {
+                // build 86: 管理页已改用 deletefull?name=&sig= 级联删除；本接口保留给旧页面/手工调用，
+                // 只删文件、不动历史。临时文件一律拒绝（P3-3 无风险的一半）。
                 String name = param(query, "name");
-                File f = new File(dlDir, new File(name).getName()); // getName 防路径穿越
+                String fn = new File(name).getName();
+                if (isTransientFile(fn)) {
+                    sendJson("{\"ok\":false,\"msg\":\"临时文件不能删除\"}");
+                    return;
+                }
+                File f = new File(dlDir, fn); // getName 防路径穿越
                 boolean ok = f.exists() && f.isFile() && f.delete();
                 sendJson("{\"ok\":" + ok + "}");
 
             } else if (path.equals("/api/deletepreview")) {
-                // A02 安全网：删除前预览连带范围。**只读**——不校验 uuid、不改任何状态，
-                // 供前端确认框明确列出「将被一起删掉的同名记录」，避免删一条连带删掉其他影片
-                // 而用户毫不知情。同名判定与 /api/deletefull 完全一致。
-                // HHZ.3 D2: 额外回传目标 id 集合的签名 sig，提交时必须原样带回，
-                // 服务端重新计算后不一致就整次拒绝——杜绝「确认框显示 1 条、实际删 2 条」。
+                // A02 安全网：删除前预览连带范围。支持两种入口：
+                //  - id：列表/手机页按记录 id（原有）
+                //  - name：管理页按文件名（build 86：管理页删除也级联删历史）
                 String id = param(query, "id");
-                JSONObject rec = store.find(id);
-                if (rec == null) {
-                    sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
+                String name = param(query, "name");
+                String fn;
+                List<String> ids;
+                JSONArray titles = new JSONArray();
+                if (!id.isEmpty()) {
+                    JSONObject rec = store.find(id);
+                    if (rec == null) {
+                        sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
+                        return;
+                    }
+                    fn = recFileName(rec);
+                    ids = collectCascadeIds(fn, titles);
+                } else if (!name.isEmpty()) {
+                    fn = new File(name).getName();
+                    if (isTransientFile(fn)) {
+                        sendJson("{\"ok\":false,\"msg\":\"临时文件不参与删除确认\"}");
+                        return;
+                    }
+                    ids = collectCascadeIds(fn, titles);
+                } else {
+                    sendJson("{\"ok\":false,\"msg\":\"缺少 id 或 name\"}");
                     return;
                 }
-                String fn = recFileName(rec);
-                JSONArray titles = new JSONArray();
-                List<String> ids = collectCascadeIds(fn, titles);
                 File pf = new File(dlDir, new File(fn).getName());
+                // 列表/手机按 id 走原 cascadeSig；管理页按文件名多绑一个文件名
+                String sig = id.isEmpty() ? fileDeleteSig(fn, ids) : cascadeSig(ids);
                 sendJson("{\"ok\":true,\"cascadeCount\":" + ids.size()
                         + ",\"cascadeTitles\":" + titles.toString()
-                        + ",\"sig\":" + JSONObject.quote(cascadeSig(ids))
+                        + ",\"sig\":" + JSONObject.quote(sig)
                         + ",\"file\":" + JSONObject.quote(fn)
                         + ",\"fileExists\":" + pf.exists() + "}");
 
             } else if (path.equals("/api/deletefull")) {
-                // v31: 完整删除（级联）—— 删下载文件 + 所有指向该文件的播放历史记录。
-                // M1: 关联依据是记录的实际文件名（file 字段）。同名但已另存为「标题 (2).mp4」
-                // 的记录不会被牵连，级联范围只覆盖真正共享同一个文件的记录。
+                // v31: 完整删除（级联）—— 支持两种入口：
+                //  - id + uuid：列表/手机页（原有；uuid 防旧缓存 id 误删新片）
+                //  - name + sig：管理页按文件名（build 86；sig 绑定文件名 + 级联集合）
                 String id = param(query, "id");
-                JSONObject rec = store.find(id);
-                if (rec == null) {
-                    sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
-                    return;
-                }
-                // build 50 (R1): 删除请求必须带目标记录的 uuid。
-                // 旧列表缓存的 id 在「删最大 id → 重启 → 新记录复用该 id」后会指向新片，
-                // 此时 rec.uuid 与请求 uuid 必然不符 → 拒绝且要求刷新，杜绝误删新视频。
-                // 409 语义放在 JSON body 的 code 字段（API 统一 HTTP 200 + JSON 约定），双端读 body 判断。
-                String reqUuid = param(query, "uuid");
-                String recUuid = rec.optString("uuid", "");
-                if (recUuid.isEmpty() || !recUuid.equals(reqUuid)) {
-                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
-                            + "\"msg\":\"列表已更新，请刷新后重试（避免误删新视频）\"}");
-                    return;
-                }
-                String fn = recFileName(rec);
-                File f = new File(dlDir, new File(fn).getName()); // getName 防路径穿越
-
-                // 遍历全部记录，收集所有指向同一文件的 id（标题经 safeFilename 后同名即视为同一文件）
-                // A02 安全网：同名不同片会命中同一文件名，这里把连带范围（id + 标题）回传前端，
-                // 由确认框明确列出，避免「删一条却连带删掉其他影片」而用户毫不知情。
+                String name = param(query, "name");
+                String fn;
+                List<String> ids;
                 JSONArray cascadeTitles = new JSONArray();
-                List<String> ids = collectCascadeIds(fn, cascadeTitles);
-
-                // HHZ.3 D2: 预览与提交必须绑定。确认框里看到的目标集合，
-                // 到真正提交时可能已经变了（确认期间又投了同名新片）。
-                // 旧实现只校验入口记录的 uuid，无法约束服务端重新扫描出来的整组记录，
-                // 实测「预览 1 条 → 提交删 2 条」。
-                // 带 sig 时重新计算当前集合签名，不一致就整次拒绝、要求重新确认。
-                // 不带 sig（手机端旧调用）保持原行为，向后兼容。
-                String expectSig = param(query, "sig");
-                if (!expectSig.isEmpty() && !expectSig.equals(cascadeSig(ids))) {
-                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
-                            + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
-                    return;
+                if (!id.isEmpty()) {
+                    JSONObject rec = store.find(id);
+                    if (rec == null) {
+                        sendJson("{\"ok\":false,\"msg\":\"记录不存在\"}");
+                        return;
+                    }
+                    // build 50 (R1): 删除请求必须带目标记录的 uuid。
+                    String reqUuid = param(query, "uuid");
+                    String recUuid = rec.optString("uuid", "");
+                    if (recUuid.isEmpty() || !recUuid.equals(reqUuid)) {
+                        sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                                + "\"msg\":\"列表已更新，请刷新后重试（避免误删新视频）\"}");
+                        return;
+                    }
+                    fn = recFileName(rec);
+                    ids = collectCascadeIds(fn, cascadeTitles);
+                    // 列表网页带 sig；手机端旧调用不带，保持兼容。
+                    String expectSig = param(query, "sig");
+                    if (!expectSig.isEmpty() && !expectSig.equals(cascadeSig(ids))) {
+                        sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                                + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
+                        return;
+                    }
+                    sendJson(performCascadeDelete(ids, fn, cascadeTitles).toString());
+                } else if (!name.isEmpty()) {
+                    fn = new File(name).getName();
+                    if (isTransientFile(fn)) {
+                        sendJson("{\"ok\":false,\"msg\":\"临时文件不能删除\"}");
+                        return;
+                    }
+                    ids = collectCascadeIds(fn, cascadeTitles);
+                    String expectSig = param(query, "sig");
+                    if (expectSig.isEmpty() || !expectSig.equals(fileDeleteSig(fn, ids))) {
+                        sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                                + "\"msg\":\"删除范围已变化，请刷新管理页后重试\"}");
+                        return;
+                    }
+                    sendJson(performCascadeDelete(ids, fn, cascadeTitles).toString());
+                } else {
+                    sendJson("{\"ok\":false,\"msg\":\"缺少 id 或 name\"}");
                 }
-                // A04: deleteIds 落盘失败时已整体回滚并返回 0，不再用「全局 revision 差值」
-                // 判定（并发时别的写操作也会让 revision 增长，会把失败误判成成功）。
-                int deleted = store.deleteIds(ids);
-                boolean recordCommitted = deleted > 0;
-                boolean fileDeleted = false;
-                if (recordCommitted) {
-                    for (String rid : ids) jobs.remove(rid); // 清内存态任务
-                    fileDeleted = !f.exists() || (f.isFile() && f.delete());
-                    // A02 安全网：顺手清掉本文件名遗留的下载临时文件，避免孤儿占空间
-                    cleanupPartFiles(fn);
-                }
-                // 部分成功明确告知，前端据此提示（msg 是硬编码常量，JSON 安全）
-                String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
-                        : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
-                sendJson("{\"ok\":" + (recordCommitted && fileDeleted)
-                        + ",\"fileDeleted\":" + fileDeleted
-                        + ",\"deletedCount\":" + deleted
-                        + ",\"cascadeCount\":" + ids.size()
-                        + ",\"cascadeTitles\":" + cascadeTitles.toString()
-                        + ",\"recordDeleted\":" + recordCommitted
-                        + ",\"msg\":" + JSONObject.quote(msg) + "}");
 
             } else if (path.equals("/api/setresume")) {
                 // v16: 开机自动重播开关。on=1 开 / on=0 关；空参数返回当前状态
@@ -1950,19 +2099,65 @@ public class WebServer implements Runnable {
                 // v18: 已下载文件清单（含收藏标记），供管理页按名称/大小/日期排序
                 sendJson(filesJson(param(query, "sort")).toString());
 
+            } else if (path.equals("/api/deletebatchpreview")) {
+                // build 86: 管理页批量删除预览——返回“文件数 + 会一起删掉的历史条数 + 签名”。
+                String raw = rawParam(query, "names");
+                List<String> names = parseDeleteNames(raw);
+                if (names.isEmpty()) {
+                    sendJson("{\"ok\":false,\"msg\":\"没有可删除的文件\"}");
+                    return;
+                }
+                List<String> ids = new ArrayList<String>();
+                Set<String> seenIds = new HashSet<String>();
+                JSONArray titles = new JSONArray();
+                for (String fn : names) {
+                    JSONArray t = new JSONArray();
+                    List<String> one = collectCascadeIds(fn, t);
+                    try { for (int i = 0; i < t.length(); i++) titles.put(t.optString(i, "")); }
+                    catch (Exception ignored) {}
+                    for (String rid : one) if (seenIds.add(rid)) ids.add(rid);
+                }
+                sendJson("{\"ok\":true,\"files\":" + names.size()
+                        + ",\"records\":" + ids.size()
+                        + ",\"cascadeTitles\":" + titles.toString()
+                        + ",\"sig\":" + JSONObject.quote(batchDeleteSig(names, ids)) + "}");
+
+            } else if (path.equals("/api/deletebatchfull")) {
+                // build 86: 管理页批量级联删除——先校验签名，再一次性删记录，最后删各文件。
+                String raw = rawParam(query, "names");
+                List<String> names = parseDeleteNames(raw);
+                if (names.isEmpty()) {
+                    sendJson("{\"ok\":false,\"msg\":\"没有可删除的文件\"}");
+                    return;
+                }
+                List<String> ids = new ArrayList<String>();
+                Set<String> seenIds = new HashSet<String>();
+                for (String fn : names) {
+                    for (String rid : collectCascadeIds(fn, null)) if (seenIds.add(rid)) ids.add(rid);
+                }
+                String expectSig = param(query, "sig");
+                if (expectSig.isEmpty() || !expectSig.equals(batchDeleteSig(names, ids))) {
+                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                            + "\"msg\":\"删除范围已变化，请刷新管理页后重试\"}");
+                    return;
+                }
+                sendJson(performBatchCascadeDelete(names, ids).toString());
+
             } else if (path.equals("/api/deletebatch")) {
-                // v18: 批量删除。names=urlEncode(name1)|urlEncode(name2)|...；返回成功/失败计数
+                // build 86: 旧版文件-only 批删，保留给旧页面/手工调用；管理页已改用
+                // deletebatchpreview + deletebatchfull（级联删历史）。临时文件一律拒绝。
                 // HHZ.3 D1: 必须取**原始未解码**参数再逐项解码一次。
                 // 旧实现用 param()（内部已 urlDecode 一次）后再逐项 urlDecode，等于解码两次：
                 // 前端 encodeURIComponent("A+B.mp4") = "A%2BB.mp4" → 第一次解码得 "A+B.mp4"
                 // → 第二次解码把 "+" 变空格 → 实际删掉的是 "A B.mp4"（未选中的文件）。
-                // 同理文件名里的 "%xx" 字面量会被二次解释。
                 String names = rawParam(query, "names");
                 int ok = 0, fail = 0;
                 if (!names.isEmpty()) {
                     for (String enc : names.split("\\|")) {
                         if (enc.isEmpty()) continue;
-                        File f = new File(dlDir, new File(urlDecode(enc)).getName()); // getName 防路径穿越
+                        String n = new File(urlDecode(enc)).getName();
+                        if (isTransientFile(n)) { fail++; continue; }
+                        File f = new File(dlDir, n); // getName 防路径穿越
                         if (f.exists() && f.isFile() && f.delete()) ok++; else fail++;
                     }
                 }
@@ -2637,6 +2832,11 @@ public class WebServer implements Runnable {
         /** 提供已下载文件，支持 Range 断点续传（手机浏览器可播放/续传） */
         private void serveFile(String name, String query) throws IOException {
             File f = new File(dlDir, new File(name).getName()); // getName 防路径穿越
+            // P3-2: 直链与列表/WebDAV 同口径——.part/.restart/.old 一律 404，不暴露半成品
+            if (isTransientFile(new File(name).getName())) {
+                send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
             if (!f.exists() || !f.isFile()) {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                 return;
@@ -2718,6 +2918,7 @@ public class WebServer implements Runnable {
         private boolean isWriteApi(String path) {
             return path.equals("/api/download") || path.equals("/api/delete")
                     || path.equals("/api/deletefull") || path.equals("/api/deletebatch")
+                    || path.equals("/api/deletebatchfull")
                     || path.equals("/api/setresume") || path.equals("/api/favorite")
                     || path.equals("/api/favfile") || path.equals("/api/playontv")
                     || path.equals("/api/setadb") || path.equals("/api/installapk")
@@ -2926,6 +3127,10 @@ public class WebServer implements Runnable {
             head.append("Content-Type: ").append(ctype).append("\r\n");
             head.append("Content-Length: ").append(data.length).append("\r\n");
             head.append("Cache-Control: no-cache\r\n");
+            // P3-11: 安全响应头（nosniff / 防点击劫持 / Referrer-Policy），与无鉴权面配套
+            head.append("X-Content-Type-Options: nosniff\r\n");
+            head.append("X-Frame-Options: DENY\r\n");
+            head.append("Referrer-Policy: no-referrer\r\n");
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
             os.write(head.toString().getBytes("UTF-8"));
@@ -2946,6 +3151,10 @@ public class WebServer implements Runnable {
             head.append("Content-Type: ").append(ctype).append("\r\n");
             head.append("Content-Length: ").append(data.length).append("\r\n");
             head.append("Cache-Control: no-cache\r\n");
+            // P3-11: 安全响应头（nosniff / 防点击劫持 / Referrer-Policy）
+            head.append("X-Content-Type-Options: nosniff\r\n");
+            head.append("X-Frame-Options: DENY\r\n");
+            head.append("Referrer-Policy: no-referrer\r\n");
             if (extra != null) head.append(extra);
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
@@ -3028,6 +3237,10 @@ public class WebServer implements Runnable {
             head.append("Content-Type: ").append(ctype).append("\r\n");
             head.append("Content-Length: ").append(length).append("\r\n");
             head.append("Cache-Control: no-cache\r\n");
+            // P3-11: 安全响应头（nosniff / 防点击劫持 / Referrer-Policy）
+            head.append("X-Content-Type-Options: nosniff\r\n");
+            head.append("X-Frame-Options: DENY\r\n");
+            head.append("Referrer-Policy: no-referrer\r\n");
             if (extra != null) head.append(extra);
             head.append("Connection: close\r\n\r\n");
             OutputStream os = socket.getOutputStream();
@@ -3342,7 +3555,7 @@ public class WebServer implements Runnable {
                 String rawTitle = r.optString("title", "video");
                 String title = esc(rawTitle);
                 if (title.isEmpty()) title = "(无标题)";
-                String site = esc(r.optString("site_id", ""));
+                String site = esc(displaySiteId(r));
                 String date = esc(r.optString("record_date", ""));
                 String dur = r.optString("duration", "");
                 JSONObject job = jobSnapshot(jobs.get(id)); // CR-06: 快照，避免渲染时并发写
@@ -3351,7 +3564,14 @@ public class WebServer implements Runnable {
                 boolean hasFile = saved.isFile() && saved.length() > 0;
                 String actions;
                 String state;
-                if ("downloading".equals(st)) {
+                // P2-4B: 局域网投屏只记录不下载——播放/下载/收藏禁用，仅保留删除
+                if (r.optBoolean("lan_only", false)) {
+                    actions = "<span class=\"st\">局域网 DLNA 连接 · 只记录不下载</span> "
+                            + "<a class=\"btn del\" href=\"/api/deletefull?id=" + id
+                            + "&uuid=" + urlEncode(r.optString("uuid", ""))
+                            + "\" onclick=\"return delFull(this)\">✕ 删除</a>";
+                    state = "局域网 DLNA 连接 · 只记录不下载";
+                } else if ("downloading".equals(st)) {
                     actions = downloadProgressHtml(id, job);
                     state = "下载中";
                 } else if ("partial".equals(st)) {
@@ -3395,10 +3615,16 @@ public class WebServer implements Runnable {
                     state = "⚠️ 同名另存为 " + recFileName(r) + " · " + state;
                 }
                 boolean faved = r.optBoolean("favorite", false);
-                String favBtn = "<a class=\"btn fav" + (faved ? " on" : "") + "\" "
-                        + "href=\"/api/favorite?id=" + id + "&on=" + (faved ? 0 : 1)
-                        + "\" onclick=\"return favToggle(this)\" title=\"收藏的视频不会被自动清理\">"
-                        + (faved ? "★ 已收藏" : "☆ 收藏") + "</a>";
+                String favBtn;
+                if (r.optBoolean("lan_only", false)) {
+                    favBtn = "<span class=\"btn fav\" style=\"opacity:.45;pointer-events:none\" "
+                            + "title=\"局域网投屏不可收藏\">☆ 收藏</span>"; // P2-4B: 局域网记录禁用收藏
+                } else {
+                    favBtn = "<a class=\"btn fav" + (faved ? " on" : "") + "\" "
+                            + "href=\"/api/favorite?id=" + id + "&on=" + (faved ? 0 : 1)
+                            + "\" onclick=\"return favToggle(this)\" title=\"收藏的视频不会被自动清理\">"
+                            + (faved ? "★ 已收藏" : "☆ 收藏") + "</a>";
+                }
                 String searchText = esc(rawTitle + " " + r.optString("site_id", "") + " "
                         + r.optString("record_date", "") + " " + id);
                 cards.append("<article class=\"clip\" data-search=\"").append(searchText).append("\">")
@@ -3530,13 +3756,16 @@ public class WebServer implements Runnable {
                 return b.optString("fav_date", "").compareTo(a.optString("fav_date", ""));
             }
         });
+        // P2-5: 完整性未验证集合只算一次，收藏卡片据此置灰播放/下载按钮
+        Set<String> partialNames = partialFileNames();
         for (JSONObject r : favs) {
             JSONObject o = new JSONObject();
             // build 50 (R1): 带 uuid —— 手机收藏页的删除也走 /api/deletefull，缺 uuid 会被 409 拒绝
-            String[] keys = {"id", "uuid", "title", "site_id", "record_date", "duration", "fav_date", "video_url"};
+            String[] keys = {"id", "uuid", "title", "record_date", "duration", "fav_date", "video_url"};
             for (String k : keys) {
                 try { o.put(k, r.opt(k)); } catch (Exception ignored) {}
             }
+            try { o.put("site_id", displaySiteId(r)); } catch (Exception ignored) {} // 显示层修正 bilibili
             String fn = recFileName(r);
             File f = new File(dlDir, fn);
             try {
@@ -3544,6 +3773,8 @@ public class WebServer implements Runnable {
                 o.put("conflict", r.optBoolean("conflict", false)); // M1: 同名另存标记
                 o.put("downloaded", f.isFile());
                 o.put("size", f.isFile() ? f.length() : 0);
+                // P2-5: 完整性未验证（partial）与 /api/files 同口径透出，供收藏页置灰按钮
+                o.put("partial", f.isFile() && partialNames.contains(fn));
             } catch (Exception ignored) {}
             out.put(o);
         }
@@ -3555,6 +3786,15 @@ public class WebServer implements Runnable {
      * 旧实现 isFavoriteFile() 对每个文件都遍历全部记录（224 文件 × 407 记录 = 9 万次
      * safeFilename 计算），/api/files 实测要 14 秒。现在改成先算一遍集合再 O(1) 查表。
      */
+    /** 显示层站点修正：入库时未识别 bilibili 域名而落 "other" 的记录，按直链显示为 bilibili（不改数据，重新投屏时 fillMissing 固化） */
+    private static String displaySiteId(JSONObject r) {
+        String s = r.optString("site_id", "");
+        if (!"other".equals(s) && !s.isEmpty()) return s;
+        String lu = r.optString("video_url", "").toLowerCase();
+        if (lu.contains("bilibili") || lu.contains("bilivideo") || lu.contains("biliapi")) return "bilibili";
+        return s;
+    }
+
     private Set<String> favoriteFileNames() {
         Set<String> set = new HashSet<String>();
         JSONArray arr = store.all();
