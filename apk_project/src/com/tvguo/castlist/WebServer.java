@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 96";
+    private static final String BUILD_TAG = "build 97";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =

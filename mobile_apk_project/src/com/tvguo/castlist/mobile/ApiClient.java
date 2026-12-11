@@ -55,7 +55,8 @@ public final class ApiClient {
         return new JSONObject(get(path));
     }
 
-    /** v11-P3-1 / v12-P3-1: 轻量探活（/api/jobs 短超时），确认设备可达；不拉整包列表。返回三态 */
+    /** v13-P3-2: 轻量探活（/api/jobs 短超时），确认设备可达；三态——
+     *  有 HTTP 响应（任意状态码）= ALIVE；连接拒绝/不可路由 = UNREACHABLE；超时 = TIMEOUT */
     public static final int PROBE_ALIVE = 0, PROBE_UNREACHABLE = 1, PROBE_TIMEOUT = 2;
     public int probe() {
         HttpURLConnection c = null;
@@ -64,10 +65,10 @@ public final class ApiClient {
             c.setConnectTimeout(2500);
             c.setReadTimeout(2500);
             c.setRequestMethod("GET");
-            int code = c.getResponseCode();
-            return code == 200 ? PROBE_ALIVE : PROBE_UNREACHABLE;
+            c.getResponseCode(); // 有响应即视为可达（旧 TV 无 /api/jobs 返回 404 也算可达）
+            return PROBE_ALIVE;
         } catch (java.net.SocketTimeoutException e) {
-            return PROBE_TIMEOUT; // 超时≠离线，先保留缓存
+            return PROBE_TIMEOUT; // 超时≠离线
         } catch (Exception e) {
             return PROBE_UNREACHABLE;
         } finally {

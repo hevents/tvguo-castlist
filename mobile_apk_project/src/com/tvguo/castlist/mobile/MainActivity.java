@@ -355,20 +355,28 @@ public class MainActivity extends Activity {
             status.setText("已连接电视果 " + cachedIp + " · 正在确认连接…");
             pool().execute(new Runnable() {
                 @Override public void run() {
-                    int state = api.probe();
+                    int st = api.probe();
+                    if (st == ApiClient.PROBE_TIMEOUT) { // v13-P3-2: 超时做一次有界重试
+                        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                        st = api.probe();
+                    }
+                    final int fstate = st;
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             if (isFinishing() || isDestroyed()) return; // v11: 生命周期守卫
-                            if (state == ApiClient.PROBE_ALIVE) {
+                            if (fstate == ApiClient.PROBE_ALIVE) {
                                 updateStatus();
-                            } else if (state == ApiClient.PROBE_UNREACHABLE) {
+                            } else if (fstate == ApiClient.PROBE_UNREACHABLE) {
                                 invalidateCache(); // 明确不可达才清缓存
                                 dataGen++; favGen++; // v12-P3-1: 作废 renderFromCache 期间触发的 loadFavs
                                 tvIp = null; api = null; setConnectedUI(false);
                                 startDiscover();
                             } else {
-                                // v12-P3-1: 超时先保留缓存，只提示（不立即全量重扫）
-                                status.setText("已连接电视果 " + cachedIp + " · 连接确认超时，下拉刷新或旋转重试");
+                                // v13-P3-2: 连续超时仍清缓存回退（有界：探活重试一次后仍超时）
+                                invalidateCache();
+                                dataGen++; favGen++;
+                                tvIp = null; api = null; setConnectedUI(false);
+                                startDiscover();
                             }
                         }
                     });
@@ -407,6 +415,7 @@ public class MainActivity extends Activity {
         } else if (tab == TAB_FAV) {
             // switchTab 已触发 loadFavs（异步），其回调内部会读并恢复 pendingFavPos
         }
+        pendingTab = -1; // v13: 消费后复位，避免后续 startDiscover 成功再切回旧页签
         updateStatus();
     }
 

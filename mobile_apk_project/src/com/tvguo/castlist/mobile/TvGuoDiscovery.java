@@ -259,7 +259,7 @@ public final class TvGuoDiscovery {
         return prefixes;
     }
 
-    /** v12-P2-1: 按子网前缀长度展开 /24 段（/23 → 2 段，/22 → 4 段，≥/24 → 1 段） */
+    /** v13-P3-1: 按子网前缀长度展开 /24 段——本机 /24 优先，其余按距离由近到远（避免 /21+/16+/8 封顶丢本机段） */
     private static java.util.List<String> segsFor(String ip, short plen) {
         java.util.List<String> out = new java.util.ArrayList<String>();
         try {
@@ -269,8 +269,13 @@ public final class TvGuoDiscovery {
             int n = plen >= 24 ? 1 : (1 << (24 - plen)); // /23→2, /22→4, /16→256
             if (n < 1) n = 1;
             if (n > 256) n = 256;
-            int base = c & ~(n - 1); // 对齐到子网起点
-            for (int i = 0; i < n; i++) out.add(p[0] + "." + p[1] + "." + (base + i));
+            int base = c & ~(n - 1); // 子网起点
+            out.add(p[0] + "." + p[1] + "." + c); // 本机 /24 排第一
+            for (int d = 1; d < n; d++) {
+                int lo = base + d, hi = base + n - 1 - d;
+                if (lo < 256) out.add(p[0] + "." + p[1] + "." + lo);
+                if (hi != lo && hi < 256) out.add(p[0] + "." + p[1] + "." + hi);
+            }
         } catch (Exception e) {}
         if (out.isEmpty()) out.add(ip.substring(0, ip.lastIndexOf('.')));
         return out;

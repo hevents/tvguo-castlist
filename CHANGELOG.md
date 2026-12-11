@@ -3,6 +3,20 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.51 — 2026-12-11
+
+对应内部构建 `build 97`（网页徽标 `build 97`），`versionCode=11` / `versionName=1.51`（TV 与手机统一）。
+**来源**：v1.6 之后 build 97——v13 三项复审整改 + m3u8 真机端到端回归。不改签名、不加鉴权、写接口仍为 GET + CSRF 拦截，历次复审硬禁区全部保持。
+
+### 📱 手机端
+- **大子网扫描修复**（build 97）：`segsFor()` 改为「本机 /24 优先、邻近优先」，`/21`/`/16`/`/8` 不再因封顶 4 段丢掉本机段。
+- **探活语义**（build 97）：`probe()` 有 HTTP 响应（任意状态码）即视为可达，旧 TV（无 `/api/jobs`）返回 404 不再触发清缓存；超时做一次有界重试，连续超时才清缓存回退。
+- **缓存一致性**（build 97）：`renderFromCache()` 末尾复位 `pendingTab`，避免后续探测成功再切回旧页签。
+
+### 🔧 其他
+- `tests/ResolveUrlTest.java` 确认入库（10 用例回归基线）。
+- **m3u8 真机端到端回归通过**（build 97 设备实测）：240p media playlist → Poller 入库 → HLS 下载 64 分片 → 合并 22.4MB mp4；AES-128/404 快速失败符合预期；fMP4 已知缺口（重复下载整文件）确认。
+
 ## 1.6 — 2026-12-11
 
 对应内部构建 `build 96`（网页徽标 `build 96`），`versionCode=10` / `versionName=1.6`（TV 与手机统一）。
