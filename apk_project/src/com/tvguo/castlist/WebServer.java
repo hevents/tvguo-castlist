@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "107";
+    private static final String BUILD_NO = "108";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -3631,7 +3631,7 @@ public class WebServer implements Runnable {
                             + " aria-valuetext=\"" + value + "\"" : "")
                     + "><div class=\"track\"><div class=\"fill\" style=\"width:"
                     + (known ? Math.max(0, Math.min(100, pct)) : 35) + "%\"></div></div>"
-                    + "<span class=\"dl-detail\">" + esc(value + " · " + detail) + "</span></div>";
+                    + "<span class=\"dl-detail\">" + esc(value + " · " + detail) + "</span>" + "<span class=\"dl-est\" style=\"display:block;font-size:12px;color:var(--muted);margin-top:2px\"></span></div>";
         }
 
         /** UI-2 build 56：主页卡片流 + 搜索 + 可分页开关；首屏与 SSE 推送共用，静态提示/二维码仍在 dyn 外。build 65 删 eyebrow/大标题，build 67 删 intro，build 68 删「全部投屏」标题行并把导出 JSON 移到工具行。 */
