@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "108";
+    private static final String BUILD_NO = "109";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1802,7 +1802,18 @@ public class WebServer implements Runnable {
                 long sz = f.length();
                 if (f.delete()) {
                     avail += sz;
-                    Log.i("CastList", "space cleanup deleted [non-favorite]: " + f.getName() + " " + sz + "B");
+                    // v21: 删文件连记录一起删——历史条数随清理真实下降（用户口径：删了就是删了）。
+                    // 提醒方式 = 历史计数即时下降 + 条目从列表消失（页面 SSE 指纹变化自动重绘）。
+                    try {
+                        JSONArray arr = store.all();
+                        List<String> ids = new ArrayList<String>();
+                        for (int k = 0; k < arr.length(); k++) {
+                            JSONObject rr = arr.optJSONObject(k);
+                            if (rr != null && f.getName().equals(recFileName(rr))) ids.add(String.valueOf(rr.optInt("id")));
+                        }
+                        if (!ids.isEmpty()) store.deleteIds(ids);
+                    } catch (Exception ignored) {}
+                    Log.i("CastList", "space cleanup deleted [non-favorite]: " + f.getName() + " " + sz + "B (record removed)");
                 }
             }
             if (avail - required < reserve) {
