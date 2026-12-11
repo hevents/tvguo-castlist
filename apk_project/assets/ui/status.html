@@ -90,18 +90,20 @@ var statusBusy=false,sysBusy=false,pollT1=null,pollT2=null,installPollT=null,ins
 var statusCtrls=[];
 function loadStatus(){
 if(statusBusy||location.pathname!=='/status')return;statusBusy=true;
-pageFetch('/api/list',statusCtrls).then(function(r){return r.json()}).then(function(d){
+/* v16 P2-1: 磁盘数字走 /api/sysinfo（服务端按需实时计算，一次目录遍历）——
+   不再每 2 秒拉全量 /api/list（整库序列化 + N 次 stat + 147KB 响应，前端只用 5 个数字）。 */
+pageFetch('/api/sysinfo',statusCtrls).then(function(r){return r.json()}).then(function(d){
 if(location.pathname!=='/status')return;
-var used=d.usedBytes,free=d.freeBytes,total=d.totalBytes,dl=d.downloadBytes;
+var ds=d.diskStats||{},used=ds.usedBytes,free=ds.freeBytes,total=ds.totalBytes,dl=ds.downloadBytes;
 var pct=(total>0&&used>=0)?Math.max(0,Math.min(100,Math.round(used*100/total))):0;
 document.getElementById('diskGrid').innerHTML=
 '<div class="card"><div class="k">总容量</div><div class="v">'+fmt(total)+'</div></div>'
 +'<div class="card"><div class="k">已用（整机）</div><div class="v">'+fmt(used)+'</div></div>'
 +'<div class="card"><div class="k">剩余可用</div><div class="v">'+fmt(free)+'</div></div>'
 +'<div class="card"><div class="k">已下载占用</div><div class="v">'+fmt(dl)+'</div></div>'
-+'<div class="card"><div class="k">下载文件数</div><div class="v">'+(d.fileCount||0)+'</div></div>';
++'<div class="card"><div class="k">下载文件数</div><div class="v">'+(ds.fileCount||0)+'</div></div>';
 document.getElementById('diskFill').style.width=pct+'%';
-document.getElementById('diskNote').textContent='已用 '+pct+'% · 预留 2GB · 文件数 '+(d.fileCount||0);
+document.getElementById('diskNote').textContent='已用 '+pct+'% · 预留 2GB · 文件数 '+(ds.fileCount||0);
 }).catch(function(){}).then(function(){statusBusy=false;});}
 function uptimeStr(s){if(s==null||s<0)return '未知';var d=Math.floor(s/86400);
 var h=Math.floor((s%86400)/3600);var m=Math.floor((s%3600)/60);

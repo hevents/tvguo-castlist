@@ -56,7 +56,10 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 100";
+    // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
+    // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
+    private static final String BUILD_NO = "101";
+    private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -2830,7 +2833,7 @@ public class WebServer implements Runnable {
             sb.append(",f=").append(fileCount());
             sb.append(",resume=").append(store.isResumeOnBoot()); // v16: 开关变化也触发 SSE 同步多标签页
             // v18: 只把"重试中"这种低频状态变化纳入指纹（避免每秒网速变化都重绘主页 DOM）。
-            //      实时进度/网速由设备状态页自己每 2 秒轮询 /api/list 获取，不依赖 SSE。
+            //      实时进度由轻量 /api/jobs 更新（build 61 起），不依赖 SSE。
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
                 sb.append(",r").append(e.getKey()).append("=")
                   .append(jobRetrying(e.getValue())); // CR-06: 同步读
@@ -3435,14 +3438,13 @@ public class WebServer implements Runnable {
         // ===== 页面生成 =====
         /** UI-4 build 69: 公共布局改由 assets/ui/layout.html 渲染；CSS/JS 外链，head 只加载一次。 */
         private String page(String title, String body) {
-            // v15 P3-1: 破缓存号用纯数字 BUILD_NO（不含空格）——?v=build 99 渲染出带空格的 URL，
-            // curl 直接报 malformed；徽标仍用带前缀的 BUILD。
+            // v15 P3-1 / v16 P3-2: 破缓存号用纯数字 BUILD_NO（无空格，curl 友好）；徽标仍用带前缀的 BUILD。
             return render("ui/layout.html", uiMap(
                     "TITLE", title,
                     "THEME_VARS", themeVarsCss(),
                     "THEME_JSON", themeVarsJson(),
                     "BUILD", BUILD_TAG,
-                    "BUILD_NO", BUILD_TAG.replaceFirst("^build ", ""),
+                    "BUILD_NO", BUILD_NO,
                     "BODY", body));
         }
 
@@ -3743,7 +3745,7 @@ public class WebServer implements Runnable {
 
         /**
          * v18: 设备状态页。CPU / 内存 + 存储空间 + 调试与 APK 安装。
-         * 每 2 秒轮询 /api/list 与 /api/sysinfo；build 63 移除当前下载任务区域。
+         * 每 2 秒轮询 /api/sysinfo（磁盘数字已并入，v16 P2-1），系统信息 5 秒；build 63 移除当前下载任务区域。
          */
         /** UI-4: 设备状态页静态外壳与脚本在 assets/ui/status.html。 */
         private String statusHtml() {
@@ -3939,6 +3941,25 @@ public class WebServer implements Runnable {
         return n;
     }
 
+    /** v16 P2-1: 磁盘统计一次遍历同时算总量/已用/可用/下载占用/文件数——
+     *  供 /api/sysinfo 返回（状态页每 2 秒轮询它），不再让状态页拉全量 /api/list。 */
+    private JSONObject diskStatsJson() {
+        JSONObject js = new JSONObject();
+        try {
+            js.put("totalBytes", totalBytes());
+            js.put("freeBytes", freeBytes());
+            js.put("usedBytes", usedBytes());
+            long sum = 0; int n = 0;
+            File[] fs = dlDir.listFiles();
+            if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) { sum += f.length(); n++; }
+            js.put("downloadBytes", sum);
+            js.put("fileCount", n);
+        } catch (Exception e) {
+            Log.w("CastList", "diskStats: " + e.getMessage());
+        }
+        return js;
+    }
+
     // ===== v19: 系统实时信息（CPU / 内存 / 温度 / 负载）=====
     /** 读文本文件第一行，失败返回 null。/proc 节点普遍很小，逐行读足够。 */
     private static String readFirstLine(String path) {
@@ -4105,6 +4126,9 @@ public class WebServer implements Runnable {
                 js.put("sysThreshold", mi.threshold);
                 js.put("sysLowMemory", mi.lowMemory);
             }
+            // v16 P2-1: 磁盘统计并入 sysinfo——状态页每 2 秒轮询本接口即可拿到磁盘数字，
+            // 不必再拉全量 /api/list（整库序列化 + N 次 stat + 147KB 响应）。
+            try { js.put("diskStats", diskStatsJson()); } catch (Exception ignored) {}
             // v29: USB 调试（ADB）状态，供状态页判断能否从电脑安装 APK
             js.put("adb_enabled", Settings.Global.getInt(
                     ctx.getContentResolver(), Settings.Global.ADB_ENABLED, 0));

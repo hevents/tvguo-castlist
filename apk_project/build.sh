@@ -14,6 +14,9 @@ PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$(cygpath -m "$PROJ")"
 OUT="$(dirname "$PROJ")/tvguo-castlist-tv.apk"
 MOBILE_APK="$(dirname "$PROJ")/tvguo-castlist-mobile.apk"
+# v16 P3-3: 编译开始前清掉上次的产物——中断的构建不留下旧包冒充新包（本目录 *.apk 不入库，
+# 但摆在源码旁边有被误当「当前包」复制/安装的风险；发布物只有 GitHub Release 的 zip）。
+rm -f "$OUT" "$MOBILE_APK"
 
 PY="${TVGUO_PYTHON:-}"
 if [ -z "$PY" ]; then
