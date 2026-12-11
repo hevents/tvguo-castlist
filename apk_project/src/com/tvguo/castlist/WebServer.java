@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "104";
+    private static final String BUILD_NO = "105";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -3577,15 +3577,18 @@ public class WebServer implements Runnable {
         }
 
         /** build 61: 主页行内下载进度；首屏直接输出当前值，随后由轻量 /api/jobs 更新。 */
-        private String downloadProgressHtml(String id, JSONObject job) {
+        private String downloadProgressHtml(String id, JSONObject job, String siteId) {
             if (job == null) return "";
             int pct = job.optInt("progress", -1);
             long size = job.optLong("size", 0), total = job.optLong("total", 0);
             long speed = job.optLong("speed", 0);
             boolean known = pct >= 0 && total > 0;
+            // v20: HLS 无限流没有总大小——进度条是不确定动画，进度文字旁标「无限流」，避免误读成百分比
+            boolean infinite = "hls".equalsIgnoreCase(siteId == null ? "" : siteId);
             String value = known ? pct + "%" : "正在下载";
             String detail = fmtSize(size) + (total > 0 ? " / " + fmtSize(total) : "")
-                    + (speed > 0 ? " · " + fmtSize(speed) + "/s" : "");
+                    + (speed > 0 ? " · " + fmtSize(speed) + "/s" : "")
+                    + (infinite ? " · 无限流" : "");
             return "<div class=\"clip-download" + (known ? "" : " indeterminate") + "\" data-job=\""
                     + esc(id) + "\" role=\"progressbar\" aria-label=\"下载进度\""
                     + (known ? " aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"" + pct + "\""
@@ -3623,7 +3626,7 @@ public class WebServer implements Runnable {
                             + "\" onclick=\"return delFull(this)\">✕ 删除</a>";
                     state = "局域网 DLNA 连接 · 只记录不下载";
                 } else if ("downloading".equals(st)) {
-                    actions = downloadProgressHtml(id, job);
+                    actions = downloadProgressHtml(id, job, r.optString("site_id"));
                     state = "下载中";
                 } else if ("partial".equals(st)) {
                     // v6 P2-7: 长度未知无法确认完整性——文件已发布但绝不显示「完成」，

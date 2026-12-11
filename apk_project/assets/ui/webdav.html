@@ -1,10 +1,10 @@
-<h2>📂 在电脑上打开已下载视频（WebDAV）</h2>
+﻿<h2>📂 在电脑上打开已下载视频（WebDAV）</h2>
 <div class="bar2">
 <p><b style="color:var(--danger)">🔒 只读模式</b>：WebDAV 只能浏览文件、把文件拖到电脑，不能改名、删除或覆盖电视果上的文件。需要删除请到「<a href="/manage">管理 / 已下载</a>」页。</p>
 <p><b>首次使用</b>：以管理员身份运行一次 <b>开启WebDAV.bat</b>（启动 WebClient 服务 + 允许 HTTP 基本认证 + 解除大文件复制限制），之后直接打开即可。WebDAV 服务端已在本 APK 内启用，端口 {{PORT}}。</p>
 <p><b style="color:var(--accent)">💾 复制大文件提示</b>：Windows 自带 WebDAV 挂载默认只能复制 <b>小于 50 MB</b> 的文件；更大的文件会弹「文件访问被拒绝 / 需要管理员权限」。这是 <b>WebClient 的 50MB 上限</b>造成的误导文案，与只读模式、管理员权限都无关。<br>
-· <b>彻底解决</b>：以管理员身份运行一次 <b>开启WebDAV.bat</b>（已含解除 50MB 限制），重开资源管理器窗口即可，之后最大约 4GB 的文件都能拖出来。<br>
-· <b>不想改系统</b>：用「<a href="/manage">管理 / 已下载</a>」页的下载按钮，或在浏览器打开 <code style="user-select:all">http://{{IP}}:{{PORT}}/file/</code> 后接视频文件名，也可用第三方 WebDAV 客户端（RaiDrive / Cyberduck），都不受此限制。</p></div>
+· <b>彻底解决</b>：以管理员身份运行一次 <b>开启WebDAV.bat</b>（已含解除 50MB 限制），重开资源管理器窗口即可，之后<b>最大约 4GB</b> 的文件都能拖出来。<br>
+· <b style="color:var(--danger)">⚠ 超过 4GB 的文件（如长直播 HLS 录制的视频）无法经 WebDAV 拷出</b>——Windows WebDAV 客户端的注册表上限是 DWORD 封顶（约 4GB），bat 也抬不上去。这种文件请改用<b>浏览器直接下载</b>（面板每条记录的「⬇ 下载」按钮，或在浏览器打开 <code style="user-select:all">http://{{IP}}:{{PORT}}/file/</code> 后接视频文件名），<b>无大小限制、支持断点续传</b>；也可用第三方 WebDAV 客户端（RaiDrive / Cyberduck），同样不受此限制。</p></div>
 <div class="bar2">
 <p>电视果上的实际目录：<code style="user-select:all">{{DL_DIR}}</code></p>
 <h3>方式一 · 地址栏直接打开（临时浏览，推荐）</h3>
