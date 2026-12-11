@@ -65,7 +65,13 @@ if(fill)fill.style.width=p+'%';
 if(known){el.setAttribute('aria-valuenow',p);el.setAttribute('aria-valuetext',p+'%');}
 else{el.removeAttribute('aria-valuenow');el.removeAttribute('aria-valuetext');}
 var text=(known?p+'%':'正在下载')+' · '+dlFmt(size)+(total>0?' / '+dlFmt(total):'')
-+((j.speed||0)>0?' · '+dlFmt(j.speed)+'/s':'');if(note)note.textContent=text;}
++((j.speed||0)>0?' · '+dlFmt(j.speed)+'/s':'');
+/* v20: HLS 无限流没有总大小/总时长——按实时速度估算「还能录多久」 */
+if(j.site==='hls'&&(j.speed||0)>0&&jobs&&jobs.freeBytes>0){
+var mins=Math.max(1,Math.floor((jobs.freeBytes-200*1024*1024)/(j.speed||1)));
+text+=' ﾷ 还能录约 '+mins+' 分钟';
+}
+if(note)note.textContent=text;}
 if(!active)stopDownloadProgress();
 /* v19: 进度轮询顺带刷新「设备可用空间」——/api/jobs 已返回 freeBytes/totalBytes
    （StatFs 各一次系统调用，几乎零成本），统计栏不再停在页面加载那一刻。 */

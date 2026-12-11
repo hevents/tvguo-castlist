@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "106";
+    private static final String BUILD_NO = "107";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -592,6 +592,8 @@ public class WebServer implements Runnable {
                 String fname = snap.optString("title", "video");
                 try {
                     String url = snap.optString("video_url", "");
+                    // v20: HLS 无限流标记——前端据此估算「还能录约 X 分钟」
+                    try { if (url.toLowerCase(Locale.US).contains("m3u8")) j.put("site", "hls"); } catch (Exception ignored) {}
                     // M1: 按「实际文件名」下载。同名不同片自动另存为「标题 (2).mp4」，永不覆盖旧片。
                     fname = allocFileName(id, snap);
                     // v17: 同文件名串行化。两个 id 指向同一视频时，后一个等前一个完成后
@@ -1564,7 +1566,7 @@ public class WebServer implements Runnable {
         if (segs.isEmpty()) throw new IOException("m3u8 无分片");
         Log.i("CastList", "HLS segments: " + segs.size());
 
-        if (!ensureSpace(segs.size() * 2L * 1024 * 1024, out)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)"); // 粗估：每分片 2MB 预检
+        if (!ensureSpace(segs.size() * 2L * 1024 * 1024, out, hlsSpaceTrigger())) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)"); // 粗估：每分片 2MB 预检
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
         // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
         // cleanupPartFiles()/isTransientFile() 都不认（后缀不再是纯数字）。
@@ -1577,6 +1579,10 @@ public class WebServer implements Runnable {
         long lastProgress = System.currentTimeMillis();
         final long stallMs = 5L * 60 * 1000;
         long lastReport = 0;
+        // v20: 录制中持续空间守护（用户提案：剩余小于阈值先删最旧未收藏记录，仍不够干净中止）。
+        // 直播无限流没有总大小可估，只能边录边守——每 5 秒最多查一次 StatFs。
+        long lastSpaceCheck = 0;
+        final long trigger = hlsSpaceTrigger();
         // v19: 速度上报需要上一时刻的 size/tick——HLS 此前只报 size 不报 speed，界面永远没有 MB/s
         long lastSpeedSize = 0, lastSpeedTick = 0;
         byte[] buf = new byte[65536];
@@ -1584,6 +1590,15 @@ public class WebServer implements Runnable {
             for (int i = 0; i < segs.size(); i++) {
                 if (System.currentTimeMillis() - lastProgress > stallMs)
                     throw new IOException("HLS 下载卡死（5 分钟无数据）");
+                // v20: 每 5 秒查一次剩余空间——低于阈值先删最旧未收藏历史，仍不够则干净中止（不再写爆磁盘）
+                if (System.currentTimeMillis() - lastSpaceCheck > 5000) {
+                    lastSpaceCheck = System.currentTimeMillis();
+                    if (!ensureSpace(0, out, trigger)) {
+                        long availNow = freeBytes();
+                        throw new IOException("空间不足：可用 " + fmtSize(availNow)
+                                + "，已清理旧记录仍不够——录制中止（可删除部分已下载视频后重新投屏续录）");
+                    }
+                }
                 HttpURLConnection c = null;
                 // 复审 P2-9: 分片失败重试 2 次（旧实现任一 5xx/超时就整体失败，
                 // 长视频几乎必然踩到一次抖动）。重试必须先把本片已写入的字节从 total 扣掉。
@@ -1711,6 +1726,13 @@ public class WebServer implements Runnable {
         return favoriteFileNames().contains(f.getName());
     }
 
+    /** v20: HLS 录制空间触发阈值——用户提案「小于 500MB 就开始删历史」：
+     *  大分区取 500MB（小分区仍按动态预留保系统安全）。 */
+    private long hlsSpaceTrigger() {
+        long dyn = Math.min(RESERVE_BYTES, Math.max(200L * 1024 * 1024, totalBytes() / 20));
+        return Math.min(500L * 1024 * 1024, dyn);
+    }
+
     /**
      * 空间预检：若可用空间 - 本次需要 < 预留阈值，淘汰已下载文件直到空间足够。
      * build 49 (R4): 收藏文件一律不清理（兑现 UI「收藏可防止自动清理」承诺）；
@@ -1718,12 +1740,17 @@ public class WebServer implements Runnable {
      * exclude 是当前正在写的文件，跳过。
      */
     private synchronized boolean ensureSpace(long required, File exclude) {
+        return ensureSpace(required, exclude, -1);
+    }
+
+    /** v20: reserveOverride>0 时用调用方给的触发阈值（HLS 录制用 500MB 提案），否则用动态预留。 */
+    private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride) {
         try {
             StatFs sf = new StatFs(dlDir.getPath());
             long avail = sf.getAvailableBytes();
-            // P2-4A: 动态预留阈值——小分区避免固定 2GB 把未收藏片库清空；min(2GB, max(200MB, total*5%))
             long total = sf.getTotalBytes();
-            long reserve = Math.min(RESERVE_BYTES, Math.max(200L * 1024 * 1024, total / 20));
+            long reserve = reserveOverride > 0 ? reserveOverride
+                    : Math.min(RESERVE_BYTES, Math.max(200L * 1024 * 1024, total / 20));
             if (required < 0) required = 0;
             if (avail - required >= reserve) return true; // 空间充足，直接返回
             Log.w("CastList", "low space: avail=" + avail + " need=" + required
