@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 93";
+    private static final String BUILD_TAG = "build 96";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -1088,7 +1088,7 @@ public class WebServer implements Runnable {
      * 所以标题同名而 URL 不同必然是两部不同的片，这个信号是白送的。
      * 序号名在磁盘上也不能已存在，避免覆盖手工拷入 / WebDAV 写入的文件。
      */
-    private String allocFileName(final String id, final JSONObject rec) {
+    private String allocFileName(final String id, final JSONObject rec) throws IOException {
         String cur = rec.optString("file", "");
         if (cur != null && !cur.isEmpty()) return new File(cur).getName();
         String base = safeFilename(rec.optString("title", "video")) + ".mp4";
@@ -1117,8 +1117,9 @@ public class WebServer implements Runnable {
                 }
                 conflict = true;
             }
+            // 新-P3-4: file 字段落盘失败必须中止——否则用未持久化文件名下载，重启后成孤儿
             if (!store.setFile(id, cand, conflict)) {
-                Log.w("CastList", "M1: file 字段落盘失败 #" + id + "，本次仍按 " + cand + " 下载");
+                throw new IOException("file 字段落盘失败，本次下载中止（记录 file 字段未写入）");
             }
             if (conflict) {
                 Log.w("CastList", "M1 同名冲突：记录 #" + id + " 另存为 " + cand + "（原名 " + base + " 已被占用）");
@@ -1659,17 +1660,22 @@ public class WebServer implements Runnable {
         }
     }
 
-    /** 相对 URL 转绝对 URL */
+    /** 相对 URL 转绝对 URL（新-P3-13: 用 java.net.URL 规范化，正确处理 ../、./、query） */
     private static String resolveUrl(String base, String ref) throws MalformedURLException {
         if (ref.startsWith("http://") || ref.startsWith("https://")) return ref;
-        URL b = new URL(base);
-        if (ref.startsWith("/")) return b.getProtocol() + "://" + b.getHost()
-                + (b.getPort() > 0 ? ":" + b.getPort() : "") + ref;
-        String path = b.getPath();
-        int slash = path.lastIndexOf('/');
-        String dir = (slash >= 0 ? path.substring(0, slash + 1) : "/");
-        return b.getProtocol() + "://" + b.getHost()
-                + (b.getPort() > 0 ? ":" + b.getPort() : "") + dir + ref;
+        try {
+            return new URL(new URL(base), ref).toString();
+        } catch (Exception e) {
+            // 回退旧拼接（极端写法兜底）
+            URL b = new URL(base);
+            if (ref.startsWith("/")) return b.getProtocol() + "://" + b.getHost()
+                    + (b.getPort() > 0 ? ":" + b.getPort() : "") + ref;
+            String path = b.getPath();
+            int slash = path.lastIndexOf('/');
+            String dir = (slash >= 0 ? path.substring(0, slash + 1) : "/");
+            return b.getProtocol() + "://" + b.getHost()
+                    + (b.getPort() > 0 ? ":" + b.getPort() : "") + dir + ref;
+        }
     }
 
     /**
@@ -2034,9 +2040,9 @@ public class WebServer implements Runnable {
                     }
                     fn = recFileName(rec);
                     ids = collectCascadeIds(fn, cascadeTitles);
-                    // 列表网页带 sig；手机端旧调用不带，保持兼容。
+                    // v10: sig 强制校验——TV 网页与手机 1.5 均带 sig；旧手机包（<1.5）会 409，需升级
                     String expectSig = param(query, "sig");
-                    if (!expectSig.isEmpty() && !expectSig.equals(cascadeSig(ids))) {
+                    if (expectSig.isEmpty() || !expectSig.equals(cascadeSig(ids))) {
                         sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
                                 + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
                         return;
@@ -2409,11 +2415,20 @@ public class WebServer implements Runnable {
                     remain -= n;
                 }
             } catch (IOException e) {
-                fos.close();
+                setInstallResult("fail:upload_io", name); // v11-P3-3: 先写状态，再守卫式 close
                 tmp.delete();
-                throw e;
+                try { fos.close(); } catch (Exception ignored) {}
+                try { sendJson("{\"ok\":false,\"msg\":\"上传中断\"}"); } catch (Exception ignored) {} // v12: 返回 JSON（HTTP 200 + ok:false）
+                return;
             }
-            fos.close();
+            try {
+                fos.close();
+            } catch (IOException e) {
+                tmp.delete();
+                setInstallResult("fail:upload_io", name); // v12-P3-2: 成功路径 close 失败也写状态
+                try { sendJson("{\"ok\":false,\"msg\":\"写入失败\"}"); } catch (Exception ignored) {} // v12: 返回 JSON（HTTP 200 + ok:false）
+                return;
+            }
             if (tmp.length() != total) {
                 tmp.delete();
                 sendJson("{\"ok\":false,\"msg\":\"上传不完整，期望 " + total + " 实际 " + tmp.length() + "\"}");
@@ -2510,11 +2525,20 @@ public class WebServer implements Runnable {
                     remain -= n;
                 }
             } catch (IOException e) {
-                fos.close();
+                setMobileUploadStatus("fail:io"); // v11-P3-3: 先写状态，再守卫式 close
                 tmp.delete();
-                throw e;
+                try { fos.close(); } catch (Exception ignored) {}
+                try { sendJson("{\"ok\":false,\"msg\":\"上传中断\"}"); } catch (Exception ignored) {} // v12: 返回 JSON（HTTP 200 + ok:false）
+                return;
             }
-            fos.close();
+            try {
+                fos.close();
+            } catch (IOException e) {
+                tmp.delete();
+                setMobileUploadStatus("fail:io"); // v12-P3-2: 成功路径 close 失败也写状态
+                try { sendJson("{\"ok\":false,\"msg\":\"写入失败\"}"); } catch (Exception ignored) {} // v12: 返回 JSON（HTTP 200 + ok:false）
+                return;
+            }
             if (tmp.length() != total) {
                 tmp.delete();
                 setMobileUploadStatus("fail:incomplete"); // v5 P3-1
@@ -4088,20 +4112,47 @@ public class WebServer implements Runnable {
 
     /** 本机局域网 IP（页面与播放页显示真实地址用，DHCP 换 IP 后自动更新） */
     private String localIp() {
+        return pickLocalIp();
+    }
+
+    /** 新-P3-1: 选本机局域网 IPv4——优先物理接口 + 私网，跳过 VPN/虚拟网卡；两处共用 */
+    static String pickLocalIp() {
         try {
             java.util.Enumeration<java.net.NetworkInterface> ifs =
                     java.net.NetworkInterface.getNetworkInterfaces();
+            String fallback = null;
             while (ifs.hasMoreElements()) {
                 java.net.NetworkInterface ni = ifs.nextElement();
+                String name = ni.getName();
+                if (name == null) continue;
+                String ln = name.toLowerCase(Locale.US);
+                // 跳过 VPN / 虚拟网卡
+                if (ln.startsWith("tun") || ln.startsWith("ppp") || ln.startsWith("dummy")
+                        || ln.startsWith("rmnet") || ln.startsWith("vbox") || ln.startsWith("ipsec")) continue;
+                if (!ni.isUp()) continue;
                 java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     java.net.InetAddress a = addrs.nextElement();
-                    if (!a.isLoopbackAddress() && a instanceof java.net.Inet4Address
-                            && !a.isLinkLocalAddress()) return a.getHostAddress();
+                    if (a.isLoopbackAddress() || !(a instanceof java.net.Inet4Address)
+                            || a.isLinkLocalAddress()) continue;
+                    String ip = a.getHostAddress();
+                    if (isPrivateV4(ip)) return ip; // 物理私网接口优先
+                    if (fallback == null) fallback = ip;
                 }
             }
-        } catch (Exception ignored) {}
-        return "192.168.1.1"; // 兜底（通用示例地址）
+            return fallback != null ? fallback : "192.168.1.1";
+        } catch (Exception e) { return "192.168.1.1"; }
+    }
+
+    /** 172.16.0.0/12 等私网 IPv4 判定（与手机端 TvGuoDiscovery 口径一致） */
+    static boolean isPrivateV4(String ip) {
+        if (ip == null) return false;
+        String[] p = ip.split("\\.");
+        if (p.length != 4) return false;
+        try {
+            int a = Integer.parseInt(p[0]), b = Integer.parseInt(p[1]);
+            return (a == 10) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+        } catch (Exception e) { return false; }
     }
 
     private static String param(String query, String key) {

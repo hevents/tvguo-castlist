@@ -120,6 +120,7 @@ public class MainService extends Service {
         // 竞争写入；每重建一次就多一个常驻线程。这里显式中断两个线程。
         if (pollThread != null) pollThread.interrupt();
         if (resumeThread != null) resumeThread.interrupt();
+        if (poller != null) poller.stop(); // v10: 标记停止，销毁后不再入库/触发下载
         if (webServer != null) webServer.stop();
         super.onDestroy();
     }
@@ -159,24 +160,8 @@ public class MainService extends Service {
         startForeground(1001, n);
     }
 
-    /** 获取本机局域网 IP（DHCP 换 IP 后通知也会自动显示新地址） */
+    /** 获取本机局域网 IP（DHCP 换 IP 后通知也会自动显示新地址）——与 WebServer 共用 pickLocalIp */
     private String getLocalIp() {
-        try {
-            java.util.Enumeration<java.net.NetworkInterface> ifs =
-                    java.net.NetworkInterface.getNetworkInterfaces();
-            while (ifs.hasMoreElements()) {
-                java.net.NetworkInterface ni = ifs.nextElement();
-                java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    java.net.InetAddress a = addrs.nextElement();
-                    // 过滤回环、IPv6、链路本地地址
-                    if (!a.isLoopbackAddress() && a instanceof java.net.Inet4Address
-                            && !a.isLinkLocalAddress()) {
-                        return a.getHostAddress();
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return "192.168.1.1"; // 兜底（通用示例地址）
+        return WebServer.pickLocalIp();
     }
 }

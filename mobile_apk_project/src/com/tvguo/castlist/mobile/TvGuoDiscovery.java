@@ -57,10 +57,16 @@ public final class TvGuoDiscovery {
             String found = bySsdp(listener);
             if (found != null) return found;
 
-            if (listener != null) listener.onProgress("SSDP 未找到，扫描本机 /24 网段…");
-            String prefix = localPrefix(wm);
-            if (prefix == null) return null;
-            return byScan(prefix, listener);
+            if (listener != null) listener.onProgress("SSDP 未找到，扫描本机网段…");
+            java.util.List<String> prefixes = localPrefixes(wm);
+            if (prefixes.isEmpty()) return null;
+            long scanDeadline = System.currentTimeMillis() + 20000; // v11: 总时限 20s
+            for (String prefix : prefixes) {
+                if (System.currentTimeMillis() > scanDeadline) break;
+                String hit = byScan(prefix, listener, scanDeadline);
+                if (hit != null) return hit;
+            }
+            return null;
         } finally {
             if (lock != null) {
                 try { lock.release(); } catch (Throwable ignored) {}
@@ -116,7 +122,7 @@ public final class TvGuoDiscovery {
 
     /** 从 SSDP 响应文本里找 LOCATION: http://x.x.x.x:port/... 的 IP */
     private static String extractIp(String text) {
-        String lower = text.toLowerCase();
+        String lower = text.toLowerCase(java.util.Locale.US); // v12: Locale.US 防土耳其语
         int pos = lower.indexOf("location:");
         if (pos < 0) return null;
         int end = text.indexOf('\n', pos);
@@ -124,15 +130,15 @@ public final class TvGuoDiscovery {
         try {
             URL u = new URL(line);
             String host = u.getHost();
-            // 只接受内网地址，避免误连外网
+            // 只接受内网地址，与 localPrefix 同口径：172.16/12 私网才收
             if (host.startsWith("192.168.") || host.startsWith("10.")
-                    || host.startsWith("172.")) return host;
+                    || (host.startsWith("172.") && isPrivate172(host))) return host;
         } catch (Exception ignored) {}
         return null;
     }
 
-    /** ② /24 并发扫 18090：先 TCP connect 快筛，再 HTTP 验证 */
-    private static String byScan(String prefix, Listener listener) {
+    /** ② /24 并发扫 18090：先 TCP connect 快筛，再 HTTP 验证；deadline 用于总时限控制 */
+    private static String byScan(String prefix, Listener listener, long deadline) {
         ExecutorService pool = Executors.newFixedThreadPool(48);
         List<Future<String>> futures = new ArrayList<Future<String>>();
         for (int i = 1; i <= 254; i++) {
@@ -155,7 +161,9 @@ public final class TvGuoDiscovery {
         String result = null;
         try {
             for (Future<String> f : futures) {
-                String ip = f.get(6, TimeUnit.SECONDS);
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) break; // v12: 单段内也遵守总时限
+                String ip = f.get(Math.min(remain, 6000L), TimeUnit.MILLISECONDS);
                 if (ip != null) { result = ip; break; }
             }
         } catch (Exception ignored) {
@@ -191,38 +199,81 @@ public final class TvGuoDiscovery {
      * 不能只读 WifiManager：电视果走以太网 eth1，WiFi IP 为 0。
      * 改为枚举所有网络接口，优先取 192.168 / 10 / 172 私网 IPv4。
      */
-    private static String localPrefix(WifiManager wm) {
+    /** v11-P2-1 + v12-P2-1: 收集物理接口的 /24 前缀（wlan/eth 优先，跳过 VPN/虚拟网卡），
+     *  读 InterfaceAddress 前缀长度，/23 及更大补相邻 /24，封顶 4 段 */
+    private static java.util.List<String> localPrefixes(WifiManager wm) {
+        java.util.List<String> prefixes = new java.util.ArrayList<String>();
+        java.util.List<String> phys = new java.util.ArrayList<String>(); // wlan/eth 前缀
         try {
             java.util.Enumeration<java.net.NetworkInterface> ifs =
                     java.net.NetworkInterface.getNetworkInterfaces();
             while (ifs.hasMoreElements()) {
                 java.net.NetworkInterface ni = ifs.nextElement();
+                String name = ni.getName();
+                if (name == null) continue;
+                String ln = name.toLowerCase(java.util.Locale.US);
+                if (ln.startsWith("tun") || ln.startsWith("ppp") || ln.startsWith("dummy")
+                        || ln.startsWith("rmnet") || ln.startsWith("vbox") || ln.startsWith("ipsec")) continue;
                 if (ni.isLoopback() || !ni.isUp()) continue;
-                java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    java.net.InetAddress a = addrs.nextElement();
+                boolean physIface = ln.startsWith("wlan") || ln.startsWith("eth");
+                // v12-P2-1: 用 getInterfaceAddresses 读子网前缀长度，/23 及更大补相邻 /24
+                for (java.net.InterfaceAddress ifa : ni.getInterfaceAddresses()) {
+                    java.net.InetAddress a = ifa.getAddress();
                     if (!(a instanceof java.net.Inet4Address) || a.isLoopbackAddress()
                             || a.isLinkLocalAddress()) continue;
                     String ip = a.getHostAddress();
-                    if (ip.startsWith("192.168.") || ip.startsWith("10.")
-                            || (ip.startsWith("172.") && isPrivate172(ip))) {
-                        return ip.substring(0, ip.lastIndexOf('.'));
+                    if (!(ip.startsWith("192.168.") || ip.startsWith("10.")
+                            || (ip.startsWith("172.") && isPrivate172(ip)))) continue;
+                    short plen = ifa.getNetworkPrefixLength();
+                    for (String pfx : segsFor(ip, plen)) {
+                        if (!prefixes.contains(pfx)) {
+                            prefixes.add(pfx);
+                            if (physIface && !phys.contains(pfx)) phys.add(pfx);
+                        }
                     }
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "localPrefix(NetworkInterface): " + e.getMessage());
+            Log.w(TAG, "localPrefixes(NetworkInterface): " + e.getMessage());
         }
-        // 兜底：仍试一次 WifiManager（部分手机只读 WiFi 更准）
-        try {
-            int addr = wm.getConnectionInfo().getIpAddress();
-            if (addr != 0) {
-                String ip = (addr & 0xff) + "." + ((addr >> 8) & 0xff) + "."
-                        + ((addr >> 16) & 0xff) + "." + ((addr >> 24) & 0xff);
-                return ip.substring(0, ip.lastIndexOf('.'));
+        // v11: wlan/eth 物理接口前缀排前
+        java.util.Collections.sort(prefixes, new java.util.Comparator<String>() {
+            public int compare(String a, String b) {
+                boolean pa = phys.contains(a), pb = phys.contains(b);
+                if (pa != pb) return pa ? -1 : 1;
+                return a.compareTo(b);
             }
-        } catch (Exception ignored) {}
-        return null;
+        });
+        // 兜底：仍试一次 WifiManager
+        if (prefixes.isEmpty()) {
+            try {
+                int addr = wm.getConnectionInfo().getIpAddress();
+                if (addr != 0) {
+                    String ip = (addr & 0xff) + "." + ((addr >> 8) & 0xff) + "."
+                            + ((addr >> 16) & 0xff) + "." + ((addr >> 24) & 0xff);
+                    prefixes.add(ip.substring(0, ip.lastIndexOf('.')));
+                }
+            } catch (Exception ignored) {}
+        }
+        if (prefixes.size() > 4) prefixes = prefixes.subList(0, 4); // 封顶 4 段
+        return prefixes;
+    }
+
+    /** v12-P2-1: 按子网前缀长度展开 /24 段（/23 → 2 段，/22 → 4 段，≥/24 → 1 段） */
+    private static java.util.List<String> segsFor(String ip, short plen) {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        try {
+            String[] p = ip.split("\\.");
+            if (p.length != 4) { out.add(ip.substring(0, ip.lastIndexOf('.'))); return out; }
+            int c = Integer.parseInt(p[2]);
+            int n = plen >= 24 ? 1 : (1 << (24 - plen)); // /23→2, /22→4, /16→256
+            if (n < 1) n = 1;
+            if (n > 256) n = 256;
+            int base = c & ~(n - 1); // 对齐到子网起点
+            for (int i = 0; i < n; i++) out.add(p[0] + "." + p[1] + "." + (base + i));
+        } catch (Exception e) {}
+        if (out.isEmpty()) out.add(ip.substring(0, ip.lastIndexOf('.')));
+        return out;
     }
 
     /** 172.16.0.0 ~ 172.31.255.255 才是私网 */

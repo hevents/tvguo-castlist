@@ -37,6 +37,11 @@ public class Poller implements Runnable {
     // 复审 P2-1(v3): 同一会话里元数据（标题/时长）可能首轮拿不到。记录本会话已尝试补全次数，
     // 允许有限次（2 次）补全，避免"永久 return 导致记录停在 (无标题)"。换 URI 时重置。
     private int fillAttempts = 0;
+    // v10 细节观察: 服务销毁标志——soap 返回后、入库前检查，避免销毁后仍入库/触发下载
+    private volatile boolean stopping = false;
+
+    /** MainService.onDestroy 调用：标记停止，后续 pollOnce 不再入库 */
+    public void stop() { stopping = true; }
 
     public Poller(Context ctx, WebServer webServer) {
         this.ctx = ctx;
@@ -85,6 +90,8 @@ public class Poller implements Runnable {
             image = htmlUnescape(match(decoded, "upnp:albumArtURI")).trim();
             posSec = parseHms(match(decoded, "RelTime").trim());
         }
+        // v10 细节观察: 服务销毁后不再入库/触发下载——soap 返回后、入库前检查 stopping
+        if (stopping) return;
 
         // 同一个 URI 且播放进度连续前进 = 同一段播放，不重复 touch、不重复保存/推送。
         // 进度倒退或明显跳变 = 重新播放/拖动，允许再 touch 一次；拿不到进度时最多 60 秒兜底一次。

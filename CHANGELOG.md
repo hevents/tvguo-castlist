@@ -3,6 +3,30 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.6 — 2026-12-11
+
+对应内部构建 `build 96`（网页徽标 `build 96`），`versionCode=10` / `versionName=1.6`（TV 与手机统一）。
+**来源**：v1.5 之后 build 94~96 三批复复审整改（v10 三批 + v11 四项 + v12 四项），不改签名、不加鉴权、写接口仍为 GET + CSRF 拦截，历次复审硬禁区全部保持。
+
+### 🖥️ TV 端 / 网页
+- **上传异常处理完善**（build 96）：上传读循环异常与成功路径 close 均守卫式关闭，先写状态（`fail:upload_io` / `fail:io`）再返回 JSON；不再静默停留在旧状态。
+- **本机地址选择**（build 94）：`localIp()`/`getLocalIp()` 抽公共 `pickLocalIp()`，优先物理接口 + 私网，跳过 VPN/虚拟网卡；二维码/播放页/WebDAV/通知栏共用。
+- **管理页 `fmt()` 统一 KB 口径**（build 94）：小于 1MB 不再显示裸字节。
+- **`allocFileName` 落盘失败即中止**（build 94）：不再用未持久化文件名下载。
+- **`resolveUrl` 规范化**（build 94）：`new URL(new URL(base), ref)`，正确处理 `../`/`./`/query。
+- **`deletefull?id` 签名强制**（build 94）：无/错签名返回 409；旧手机包需升级。
+
+### 📱 手机端
+- **多网卡/多前缀扫描**（build 94/96）：跳过 VPN/虚拟网卡；读 `InterfaceAddress` 前缀长度，`/23` 及更大子网补相邻 `/24`，封顶 4 段 + 20s 总时限。
+- **旋转缓存**（build 92~96）：旋转用缓存直接渲染、不重新拉数据；探活改 `/api/jobs` 短超时三态（超时不清缓存），失败回退递增代次；手动连接成功也清缓存；`cachedFavs` 按 id 同步。
+- **搜索字段修正**（build 89）：`site_id`/`record_date`。
+- **关于页四页签 + 搜索状态**（build 89）。
+- **删除签名**（build 91）：preview → sig 提交。
+- **`/api/list` 瘦身**（build 92）：380KB → 147KB。
+
+### 🔧 其他
+- `tests/ResolveUrlTest.java` 纳入仓库（10 用例回归基线）。
+
 ## 1.5 — 2026-12-11
 
 对应内部构建 `build 93`（网页徽标 `build 93`），`versionCode=9` / `versionName=1.5`（TV 与手机统一）。

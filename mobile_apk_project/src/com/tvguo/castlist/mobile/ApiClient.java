@@ -55,6 +55,26 @@ public final class ApiClient {
         return new JSONObject(get(path));
     }
 
+    /** v11-P3-1 / v12-P3-1: 轻量探活（/api/jobs 短超时），确认设备可达；不拉整包列表。返回三态 */
+    public static final int PROBE_ALIVE = 0, PROBE_UNREACHABLE = 1, PROBE_TIMEOUT = 2;
+    public int probe() {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/jobs").openConnection();
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(2500);
+            c.setRequestMethod("GET");
+            int code = c.getResponseCode();
+            return code == 200 ? PROBE_ALIVE : PROBE_UNREACHABLE;
+        } catch (java.net.SocketTimeoutException e) {
+            return PROBE_TIMEOUT; // 超时≠离线，先保留缓存
+        } catch (Exception e) {
+            return PROBE_UNREACHABLE;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** GET JSON 数组 */
     public JSONArray array(String path) throws Exception {
         return new JSONArray(get(path));

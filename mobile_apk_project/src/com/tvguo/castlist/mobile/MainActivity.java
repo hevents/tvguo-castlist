@@ -345,40 +345,69 @@ public class MainActivity extends Activity {
         setConnectedUI(false); // 初始未连接：隐藏页签与内容
         // 旋转重建（savedInstanceState != null）优先用静态缓存渲染，避免重新探测 + 重新拉数据
         if (savedInstanceState != null && cachedTvIp != null) {
-            tvIp = cachedTvIp;
-            api = new ApiClient(cachedTvIp);
+            final String cachedIp = cachedTvIp;
+            tvIp = cachedIp;
+            api = new ApiClient(cachedIp);
             setConnectedUI(true);
-            records.clear();
-            records.addAll(cachedRecords);
-            files.clear();
-            files.putAll(cachedFiles);
-            partialFiles.clear();
-            partialFiles.addAll(cachedPartial);
-            if (cachedFavs != null) {
-                favRecords.clear();
-                favRecords.addAll(cachedFavs);
-            }
-            if (cachedTheme != null) applyTheme(cachedTheme);
-            adapter.notifyDataSetChanged();
-            favAdapter.notifyDataSetChanged();
-            int tab = pendingTab >= 0 ? pendingTab : TAB_LIST;
-            switchTab(tab);
-            // 旋转恢复滚动位置（缓存路径绕过了 loadData/loadFavs，必须自己恢复）
-            if (tab == TAB_LIST) {
-                restoreListPos(listView, records, pendingListPos, pendingListTop, pendingListId);
-                pendingListPos = -1;
-            } else if (tab == TAB_SEARCH) {
-                restoreListPos(searchListView, searchRecords, pendingSearchPos, pendingSearchTop, pendingSearchId);
-                pendingSearchPos = -1;
-            } else if (tab == TAB_FAV) {
-                // switchTab 已触发 loadFavs（异步），其回调内部会读并恢复 pendingFavPos，此处不清空
-            }
-            updateStatus();
+            // v11-P3-1: 先用缓存立即渲染（避免页签出现、列表空），提示“正在确认连接…”；
+            // 后台轻量探活（/api/jobs 短超时），失败再清缓存回退探测。
+            renderFromCache();
+            status.setText("已连接电视果 " + cachedIp + " · 正在确认连接…");
+            pool().execute(new Runnable() {
+                @Override public void run() {
+                    int state = api.probe();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return; // v11: 生命周期守卫
+                            if (state == ApiClient.PROBE_ALIVE) {
+                                updateStatus();
+                            } else if (state == ApiClient.PROBE_UNREACHABLE) {
+                                invalidateCache(); // 明确不可达才清缓存
+                                dataGen++; favGen++; // v12-P3-1: 作废 renderFromCache 期间触发的 loadFavs
+                                tvIp = null; api = null; setConnectedUI(false);
+                                startDiscover();
+                            } else {
+                                // v12-P3-1: 超时先保留缓存，只提示（不立即全量重扫）
+                                status.setText("已连接电视果 " + cachedIp + " · 连接确认超时，下拉刷新或旋转重试");
+                            }
+                        }
+                    });
+                }
+            });
         } else {
             startDiscover();
         }
         // build 51 (R8): 若旋转前有在途保存任务，新 Activity 立即把进度提示恢复出来
         if (!sSavingFiles.isEmpty()) updateStatus();
+    }
+
+    /** v12: 旋转缓存渲染——先用缓存立即渲染（避免页签出现、列表空），后台探活确认；恢复滚动位置 */
+    private void renderFromCache() {
+        records.clear();
+        records.addAll(cachedRecords);
+        files.clear();
+        files.putAll(cachedFiles);
+        partialFiles.clear();
+        partialFiles.addAll(cachedPartial);
+        if (cachedFavs != null) {
+            favRecords.clear();
+            favRecords.addAll(cachedFavs);
+        }
+        if (cachedTheme != null) applyTheme(cachedTheme);
+        adapter.notifyDataSetChanged();
+        favAdapter.notifyDataSetChanged();
+        int tab = pendingTab >= 0 ? pendingTab : TAB_LIST;
+        switchTab(tab);
+        if (tab == TAB_LIST) {
+            restoreListPos(listView, records, pendingListPos, pendingListTop, pendingListId);
+            pendingListPos = -1;
+        } else if (tab == TAB_SEARCH) {
+            restoreListPos(searchListView, searchRecords, pendingSearchPos, pendingSearchTop, pendingSearchId);
+            pendingSearchPos = -1;
+        } else if (tab == TAB_FAV) {
+            // switchTab 已触发 loadFavs（异步），其回调内部会读并恢复 pendingFavPos
+        }
+        updateStatus();
     }
 
     /**
@@ -789,6 +818,12 @@ public class MainActivity extends Activity {
     private static List<JSONObject> cachedFavs = null;
     private static Theme cachedTheme = null;
 
+    /** 新-P3-6: 探测/手动连接失败时清空旋转缓存，避免下次旋转把旧设备当"已连接" */
+    private static void invalidateCache() {
+        cachedTvIp = null; cachedRecords = null; cachedFiles = null;
+        cachedPartial = null; cachedFavs = null; cachedTheme = null;
+    }
+
     /** 后台探测电视果 */
     private void startDiscover() {
         if (discovering.get()) return; // P3-5: 探测在途，忽略重复触发（旋转重建 / 连点「重新探测」）
@@ -816,6 +851,7 @@ public class MainActivity extends Activity {
                         if (ip == null) {
                             tvIp = null;
                             api = null;
+                            invalidateCache(); // 新-P3-6: 探测失败清空旋转缓存
                             // 复审 P3-12: 递增代次，让失败前已发出的 loadData/loadFavs 回调作废，
                             // 否则晚到的结果会把"未连接"状态的列表重新填满。
                             dataGen++;
@@ -871,7 +907,9 @@ public class MainActivity extends Activity {
                                 runOnUiThread(new Runnable() {
                                     @Override
                                     public void run() {
+                                        if (isFinishing() || isDestroyed()) return; // v12: 生命周期守卫
                                         if (ok) {
+                                            invalidateCache(); // v11-P3-2: 手动连接成功也清缓存，避免切设备后旋转显示旧设备
                                             tvIp = ip;
                                             api = new ApiClient(ip);
                                             setConnectedUI(true);
@@ -879,6 +917,7 @@ public class MainActivity extends Activity {
                                             switchTab(TAB_LIST);
                                             loadData();
                                         } else {
+                                            invalidateCache(); // 新-P3-6: 手动连接失败也清缓存
                                             toast("无法连接 " + ip + " 的 18090 端口");
                                         }
                                     }
@@ -1152,16 +1191,33 @@ public class MainActivity extends Activity {
                                     for (JSONObject r : records) {
                                         if (r.optInt("id") == rec.optInt("id")) r.put("favorite", newOn);
                                     }
-                                    if (!newOn) {
                                         List<JSONObject> rm = new ArrayList<JSONObject>();
-                                        for (JSONObject r : favRecords) {
-                                            if (r.optInt("id") == rec.optInt("id")) rm.add(r);
+                                        if (!newOn) {
+                                            for (JSONObject r : favRecords) {
+                                                if (r.optInt("id") == rec.optInt("id")) rm.add(r);
+                                            }
+                                            favRecords.removeAll(rm);
                                         }
-                                        favRecords.removeAll(rm);
-                                    }
+                                        // 新-P3-6: 同步维护旋转缓存收藏，避免旋转时旧收藏"复活"
+                                        if (cachedFavs != null) {
+                                            if (newOn) {
+                                                boolean found = false;
+                                                for (JSONObject r : cachedFavs) {
+                                                    if (r.optInt("id") == rec.optInt("id")) { r.put("favorite", true); found = true; break; }
+                                                }
+                                                // v11-P3-2: 收藏原本不在列表里的记录，补一份进缓存
+                                                if (!found) cachedFavs.add(new JSONObject(rec.toString()));
+                                            } else {
+                                                // v12: 按 id 删（副本 JSONObject 无 equals，removeAll 不可靠）
+                                                for (int i = cachedFavs.size() - 1; i >= 0; i--) {
+                                                    if (cachedFavs.get(i).optInt("id") == rec.optInt("id")) cachedFavs.remove(i);
+                                                }
+                                            }
+                                        }
                                 } catch (Exception ignored) { }
                                 adapter.notifyDataSetChanged();
                                 favAdapter.notifyDataSetChanged();
+                                if (searchAdapter != null) searchAdapter.notifyDataSetChanged(); // 新-P3-2: 搜索页星标同步刷新
                                 updateStatus();
                             }
                         });
