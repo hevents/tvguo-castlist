@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 98";
+    private static final String BUILD_TAG = "build 100";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -3435,11 +3435,14 @@ public class WebServer implements Runnable {
         // ===== 页面生成 =====
         /** UI-4 build 69: 公共布局改由 assets/ui/layout.html 渲染；CSS/JS 外链，head 只加载一次。 */
         private String page(String title, String body) {
+            // v15 P3-1: 破缓存号用纯数字 BUILD_NO（不含空格）——?v=build 99 渲染出带空格的 URL，
+            // curl 直接报 malformed；徽标仍用带前缀的 BUILD。
             return render("ui/layout.html", uiMap(
                     "TITLE", title,
                     "THEME_VARS", themeVarsCss(),
                     "THEME_JSON", themeVarsJson(),
                     "BUILD", BUILD_TAG,
+                    "BUILD_NO", BUILD_TAG.replaceFirst("^build ", ""),
                     "BODY", body));
         }
 
@@ -3706,7 +3709,9 @@ public class WebServer implements Runnable {
                     // build 79: 跳到页尾的「连接手机」二维码卡片。#mobileQrCard 在 #dyn 之外，
                     // 用按钮 + scrollIntoView 而不是 <a href="#...">——panel.js 会拦截同源链接做软导航。
                     + "<button type=\"button\" class=\"btn\" id=\"pageMobile\" onclick=\"window.scrollToMobile()\">📱 到页尾安装手机端</button></div>";
-            return "<div id=\"dyn\">" + metrics + tools + bar + clips + "</div>";
+            // v14 P2-1: 不再自带 <div id="dyn"> 外壳——外壳由 index.html 提供，
+            // SSE 载荷只推内层，避免同一 id 出现两次、搜索框被整棵重建丢焦点。
+            return metrics + tools + bar + clips;
         }
 
         /** v23: WebDAV 说明页——在电脑上打开下载目录，明确「只读模式」和两种打开方式的区别 */

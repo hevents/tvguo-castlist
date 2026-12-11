@@ -4,12 +4,12 @@
 <!-- build 79: 网站图标 = APP 图标（assets/favicon.png，256×256 PNG） -->
 <link rel="icon" type="image/png" href="/favicon.png">
 <link rel="apple-touch-icon" href="/favicon.png">
-<!-- v14 P3-1: 破缓存号改服务端注入 {{BUILD}}——每次构建自动递增，不再与 build 号脱节 -->
-<link rel="stylesheet" href="/ui/panel.css?v={{BUILD}}">
+<!-- v15 P3-1: 破缓存号用纯数字 {{BUILD_NO}}（无空格，curl 友好）；徽标仍用 {{BUILD}} -->
+<link rel="stylesheet" href="/ui/panel.css?v={{BUILD_NO}}">
 <style id="themeVars">{{THEME_VARS}}</style>
 <script>window.__themeVars={{THEME_JSON}};</script>
 <script src="/qr.js"></script>
-<script src="/ui/panel.js?v={{BUILD}}"></script>
+<script src="/ui/panel.js?v={{BUILD_NO}}"></script>
 </head><body>
 <header class="mast"><strong class="brand">电视果片库</strong><small>局域网面板</small>
 <button type="button" class="theme-btn" data-theme-open>🎨 外观</button></header>
