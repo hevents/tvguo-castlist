@@ -56,7 +56,7 @@ public class WebServer implements Runnable {
 
     private static final int PORT = 18090;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
-    private static final String BUILD_TAG = "build 97";
+    private static final String BUILD_TAG = "build 98";
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
     private static final java.util.Set<String> HOST_ALLOW_NAMES =
@@ -3624,11 +3624,17 @@ public class WebServer implements Runnable {
                 } else if ("error".equals(st)) {
                     actions = "<a class=\"btn\" href=\"/api/download?id=" + id
                             + "\" onclick=\"return dlStart(this)\">重试</a>"
-                            + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
+                            + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>"
+                            + " <a class=\"btn del\" href=\"/api/deletefull?id=" + id
+                            + "&uuid=" + urlEncode(r.optString("uuid", ""))
+                            + "\" onclick=\"return delFull(this)\">✕ 删除</a>"; // build 98: 失败记录也可删
                     state = "下载失败";
                 } else {
                     actions = "<a class=\"btn\" href=\"/api/download?id=" + id
-                            + "\" onclick=\"return dlStart(this)\">下载</a>";
+                            + "\" onclick=\"return dlStart(this)\">下载</a>"
+                            + " <a class=\"btn del\" href=\"/api/deletefull?id=" + id
+                            + "&uuid=" + urlEncode(r.optString("uuid", ""))
+                            + "\" onclick=\"return delFull(this)\">✕ 删除</a>"; // build 98: 未下载记录也可删
                     state = "未下载";
                 }
                 if (!dur.isEmpty()) state += " · " + dur;
