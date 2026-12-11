@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "103";
+    private static final String BUILD_NO = "104";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1915,6 +1915,12 @@ public class WebServer implements Runnable {
                         out.put(e.getKey(), jobSnapshot(e.getValue()));
                     }
                 } catch (Exception ignored) {}
+                // v19: 顺带返回磁盘可用/总量（StatFs 各一次系统调用，几乎零成本）——
+                // 主页 1 秒进度轮询据此实时刷新「设备可用空间」，不再停在页面加载那一刻。
+                try {
+                    out.put("freeBytes", freeBytes());
+                    out.put("totalBytes", totalBytes());
+                } catch (Exception ignored) {}
                 sendJson(out.toString());
             } else if (path.equals("/api/list")) {
                 JSONObject js = new JSONObject();
@@ -3709,9 +3715,9 @@ public class WebServer implements Runnable {
                     // build 83: 「已收藏」后新增「已下载 X条」（下载目录中的有效文件数）
                     + "<div title=\"下载目录中的视频文件数，与「管理 / 已下载文件」页一致\"><small>已下载</small><strong>"
                     + dlCount + " <em>条</em></strong></div>"
-                    + "<div title=\"整机已用 " + pct + "% · 已下载 " + fmtSize(dl) + "（" + dlCount + " 个文件）\">"
-                    + "<small>设备可用空间</small><strong>" + fmtSize(free) + "</strong>"
-                    + "<div class=\"track\"><div class=\"fill\" style=\"width:" + pct + "%\"></div></div></div></section>";
+                    + "<div id=\"libFreeBox\" title=\"整机已用 " + pct + "% · 已下载 " + fmtSize(dl) + "（" + dlCount + " 个文件）\">"
+                    + "<small>设备可用空间</small><strong id=\"libFree\">" + fmtSize(free) + "</strong>"
+                    + "<div class=\"track\"><div class=\"fill\" id=\"libFreeFill\" style=\"width:" + pct + "%\"></div></div></div></section>";
             boolean resumeOn = store.isResumeOnBoot();
             // build 65 删 eyebrow/大标题，build 67 删副标题与「⭐ 查看收藏」，build 68 删「全部投屏」标题行；导出 JSON 移到工具行（导航里没有的入口）
             String tools = "<div class=\"library-tools\">"

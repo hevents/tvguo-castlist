@@ -67,6 +67,13 @@ else{el.removeAttribute('aria-valuenow');el.removeAttribute('aria-valuetext');}
 var text=(known?p+'%':'正在下载')+' · '+dlFmt(size)+(total>0?' / '+dlFmt(total):'')
 +((j.speed||0)>0?' · '+dlFmt(j.speed)+'/s':'');if(note)note.textContent=text;}
 if(!active)stopDownloadProgress();
+/* v19: 进度轮询顺带刷新「设备可用空间」——/api/jobs 已返回 freeBytes/totalBytes
+   （StatFs 各一次系统调用，几乎零成本），统计栏不再停在页面加载那一刻。 */
+if(jobs.freeBytes!=null){var fb=document.getElementById('libFree');
+if(fb&&jobs.freeBytes>=0)fb.textContent=dlFmt(jobs.freeBytes);
+if(jobs.totalBytes>0&&jobs.freeBytes>=0){var fr=document.getElementById('libFreeFill');
+if(fr){var p2=(jobs.totalBytes-jobs.freeBytes)*100/jobs.totalBytes;
+if(p2<0)p2=0;if(p2>100)p2=100;fr.style.width=p2+'%';}}}
 }).catch(function(){stopDownloadProgress();});}
 function startDownloadProgress(){if(window.__dlTimer)return;
 if(!document.querySelector('.clip-download'))return;pollDownloadProgress();
