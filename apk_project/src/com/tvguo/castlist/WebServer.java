@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "105";
+    private static final String BUILD_NO = "106";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1577,6 +1577,8 @@ public class WebServer implements Runnable {
         long lastProgress = System.currentTimeMillis();
         final long stallMs = 5L * 60 * 1000;
         long lastReport = 0;
+        // v19: 速度上报需要上一时刻的 size/tick——HLS 此前只报 size 不报 speed，界面永远没有 MB/s
+        long lastSpeedSize = 0, lastSpeedTick = 0;
         byte[] buf = new byte[65536];
         try {
             for (int i = 0; i < segs.size(); i++) {
@@ -1611,10 +1613,17 @@ public class WebServer implements Runnable {
                         while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; lastProgress = System.currentTimeMillis(); }
                         is.close();
                         lastErr = null;
-                        // v18: 实时上报已下载字节（500ms 节流），页面不再停在「准备中 · 0B」
+                        // v18/v19: 实时上报已下载字节 + 速度（500ms 节流），页面不再停在「准备中 · 0B」，也不再缺 MB/s
                         if (job != null && System.currentTimeMillis() - lastReport > 500) {
-                            lastReport = System.currentTimeMillis();
+                            long now = System.currentTimeMillis();
+                            lastReport = now;
                             jobPut(job, "size", total);
+                            if (lastSpeedTick > 0) {
+                                long dt = now - lastSpeedTick;
+                                if (dt > 0) jobPut(job, "speed", (total - lastSpeedSize) * 1000 / dt);
+                            }
+                            lastSpeedSize = total;
+                            lastSpeedTick = now;
                             jobPut(job, "msg", "下载中");
                         }
                         break;
