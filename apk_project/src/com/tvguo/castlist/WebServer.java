@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "102";
+    private static final String BUILD_NO = "103";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -610,7 +610,7 @@ public class WebServer implements Runnable {
 
                         // v12: HLS 分片流 → 单独走 m3u8 合并逻辑（传 id 做临时文件名，防同标题并发冲突）
                         if (url.toLowerCase(Locale.US).contains("m3u8")) {
-                            long size = downloadHls(url, out, id);
+                            long size = downloadHls(url, out, id, j);
                             requireNonEmpty(out, size);
                             // v6 P2-6: 服务已停止（force-stop / 重建竞态）时不再发布，
                             // 避免旧实例线程把半截文件发布到正式名，与新实例并发写同一片。
@@ -1529,10 +1529,11 @@ public class WebServer implements Runnable {
      * v12: HLS(m3u8) 下载。支持 master playlist（选第一个变体）+ media playlist；
      * 逐个下载 .ts 分片并按序拼接成 .mp4（MPEG-TS 容器可直接二进制拼接，ijkplayer/VLC 可播）。
      * 加密(EXT-X-KEY)流不支持，明确报错。
-     * v13: 临时文件名带 id 防同标题并发写坏；整体 15 分钟超时防卡死。
+     * v13: 临时文件名带 id 防同标题并发写坏；卡死超时（连续 5 分钟无数据）防卡死。
+     * v18: 过程实时上报 job.size（旧实现只在完成后写状态，HLS 任务永远显示「准备中 · 0B」）。
      * @return 写入的总字节数
      */
-    private long downloadHls(String masterUrl, File out, String taskId) throws IOException {
+    private long downloadHls(String masterUrl, File out, String taskId, JSONObject job) throws IOException {
         String text = httpGetText(masterUrl);
         if (text == null || text.trim().isEmpty()) throw new IOException("m3u8 为空");
 
@@ -1571,11 +1572,16 @@ public class WebServer implements Runnable {
         File tmp = out;
         FileOutputStream fos = new FileOutputStream(tmp, false);
         long total = 0;
-        long deadline = System.currentTimeMillis() + 15L * 60 * 1000; // 整体 15 分钟超时
+        // v18: 超时从「总时长 15 分钟」改为「卡死超时」——连续 5 分钟没有任何字节写入才放弃。
+        // 原实现会必然杀掉超过 15 分钟的长直播录制（2 小时直播录到一半被强杀、残片变孤儿）。
+        long lastProgress = System.currentTimeMillis();
+        final long stallMs = 5L * 60 * 1000;
+        long lastReport = 0;
         byte[] buf = new byte[65536];
         try {
             for (int i = 0; i < segs.size(); i++) {
-                if (System.currentTimeMillis() > deadline) throw new IOException("HLS 下载超时(15分钟)");
+                if (System.currentTimeMillis() - lastProgress > stallMs)
+                    throw new IOException("HLS 下载卡死（5 分钟无数据）");
                 HttpURLConnection c = null;
                 // 复审 P2-9: 分片失败重试 2 次（旧实现任一 5xx/超时就整体失败，
                 // 长视频几乎必然踩到一次抖动）。重试必须先把本片已写入的字节从 total 扣掉。
@@ -1602,9 +1608,15 @@ public class WebServer implements Runnable {
                         }
                         InputStream is = c.getInputStream();
                         int n;
-                        while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; }
+                        while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; lastProgress = System.currentTimeMillis(); }
                         is.close();
                         lastErr = null;
+                        // v18: 实时上报已下载字节（500ms 节流），页面不再停在「准备中 · 0B」
+                        if (job != null && System.currentTimeMillis() - lastReport > 500) {
+                            lastReport = System.currentTimeMillis();
+                            jobPut(job, "size", total);
+                            jobPut(job, "msg", "下载中");
+                        }
                         break;
                     } catch (IOException e) {
                         lastErr = e;
