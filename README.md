@@ -15,7 +15,7 @@
 
 ## 发布物
 
-> **当前状态（2026-12-10 05:40）**：**线上 = [Release v1.62](https://github.com/hevents/tvguo-castlist/releases/tag/v1.62)**（源码 1.62 / build 98，下载按钮不再跳 JSON + 统计栏「已下载」+ 管理页编号修复 + 破缓存 + 收藏改卡片流，见 [CHANGELOG](CHANGELOG.md#162--2026-12-11)）。Release 只提供 `tvguo-castlist-tv-v1.62.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。
+> **当前状态（2026-12-10 05:40）**：**线上 = [Release v1.62](https://github.com/hevents/tvguo-castlist/releases/tag/v1.62)**（该发布版对应 build 98；工作区源码已推进到 build 102，未发版，见 `WebServer.java` 的 `BUILD_TAG`）。下载按钮不再跳 JSON + 统计栏「已下载」+ 管理页编号修复 + 破缓存 + 收藏改卡片流，见 [CHANGELOG](CHANGELOG.md#162--2026-12-11)。Release 只提供 `tvguo-castlist-tv-v1.62.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|

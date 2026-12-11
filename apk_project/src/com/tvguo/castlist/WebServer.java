@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "101";
+    private static final String BUILD_NO = "102";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1941,8 +1941,11 @@ public class WebServer implements Runnable {
                     js.put("freeBytes", freeBytes());
                     js.put("totalBytes", totalBytes());
                     js.put("usedBytes", usedBytes());
-                    js.put("downloadBytes", downloadBytes());
-                    js.put("fileCount", fileCount());
+                    // v17 P3-2: 复用 diskStatsJson()——同一套目录统计只实现一遍，目录扫描从 2 次降为 1 次；
+                    // 响应结构（字段名/口径）不变，手机端不受影响。
+                    JSONObject ds = diskStatsJson();
+                    js.put("downloadBytes", ds.optLong("downloadBytes"));
+                    js.put("fileCount", ds.optInt("fileCount"));
                     // v34: 移除 aliasHost（tvguo.com 别名不可访问，只保留真实地址）
                     js.put("realUrl", "http://" + localIp() + ":" + PORT);
                     js.put("resumeOnBoot", store.isResumeOnBoot()); // v16: 开机自动重播开关状态
@@ -2830,7 +2833,8 @@ public class WebServer implements Runnable {
             }
             // build 57: freeBytes() 会随系统日志/缓存每秒波动，若放进指纹会让三页无数据变化也反复重绘；
             // 收藏变化已包含在 Store.revision() 中，无需再 O(N) 统计 favoriteCount()。
-            sb.append(",f=").append(fileCount());
+            // v17 P3-2: 文件数复用 diskStatsJson()（与 /api/list、首页统计同一实现）。
+            sb.append(",f=").append(diskStatsJson().optInt("fileCount"));
             sb.append(",resume=").append(store.isResumeOnBoot()); // v16: 开关变化也触发 SSE 同步多标签页
             // v18: 只把"重试中"这种低频状态变化纳入指纹（避免每秒网速变化都重绘主页 DOM）。
             //      实时进度由轻量 /api/jobs 更新（build 61 起），不依赖 SSE。
@@ -3680,8 +3684,10 @@ public class WebServer implements Runnable {
             clips += "<div class=\"list-end\"><button type=\"button\" class=\"btn\" id=\"backToTop\""
                     + " onclick=\"window.scrollTo({top:0,behavior:'smooth'})\">⬆ 回到顶端</button></div>";
 
-            long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = downloadBytes();
-            int dlCount = fileCount(); // build 83: 统计栏「已下载 X条」，与 /api/files、管理页同口径
+            // v17 P3-2: 磁盘统计复用 diskStatsJson()（与 /api/list 同一实现），不再单独遍历两遍。
+            JSONObject ds = diskStatsJson();
+            long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = ds.optLong("downloadBytes");
+            int dlCount = ds.optInt("fileCount"); // build 83: 统计栏「已下载 X条」，与 /api/files、管理页同口径
             int pct = (total > 0 && used >= 0) ? (int) (used * 100 / total) : 0;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
@@ -3925,21 +3931,9 @@ public class WebServer implements Runnable {
         return (t > 0 && f >= 0) ? (t - f) : -1;
     }
 
-    /** 本 APP 下载目录实际占用（只统计下载的文件） */
-    private long downloadBytes() {
-        long sum = 0;
-        File[] fs = dlDir.listFiles();
-        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) sum += f.length();
-        return sum;
-    }
-
-    /** 已下载文件个数 */
-    private int fileCount() {
-        File[] fs = dlDir.listFiles();
-        int n = 0;
-        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) n++;
-        return n;
-    }
+    /** v17 P3-2: 下载目录统计统一由 diskStatsJson() 实现（一次遍历同时算占用与文件数），
+     *  /api/list 与首页统计栏均复用它——旧的 downloadBytes()/fileCount() 已删除，
+     *  避免同一份规则写两遍将来改一处漏一处。 */
 
     /** v16 P2-1: 磁盘统计一次遍历同时算总量/已用/可用/下载占用/文件数——
      *  供 /api/sysinfo 返回（状态页每 2 秒轮询它），不再让状态页拉全量 /api/list。 */

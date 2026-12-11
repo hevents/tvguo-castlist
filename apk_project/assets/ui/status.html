@@ -84,17 +84,15 @@ if(window.__pageTimers)window.__pageTimers.push(installPollT);}
 function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return b+'B';
 if(b<1048576)return (b/1024).toFixed(1)+'KB';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
-var statusBusy=false,sysBusy=false,pollT1=null,pollT2=null,installPollT=null,installReqId='',installPending=false;
+var statusBusy=false,sysBusy=false,pollT1=null,pollT2=null,installPollT=null,installReqId='',installPending=false,lastSys=null;
 // v4 P3-4: 状态页自己的 controller 列表——隐藏页面时只 abort 自己这两个轮询请求，
 // 不再中断全局在途请求（安装/删除等写请求会被误伤成 AbortError，但服务端可能已执行）。
 var statusCtrls=[];
-function loadStatus(){
-if(statusBusy||location.pathname!=='/status')return;statusBusy=true;
 /* v16 P2-1: 磁盘数字走 /api/sysinfo（服务端按需实时计算，一次目录遍历）——
    不再每 2 秒拉全量 /api/list（整库序列化 + N 次 stat + 147KB 响应，前端只用 5 个数字）。 */
-pageFetch('/api/sysinfo',statusCtrls).then(function(r){return r.json()}).then(function(d){
-if(location.pathname!=='/status')return;
-var ds=d.diskStats||{},used=ds.usedBytes,free=ds.freeBytes,total=ds.totalBytes,dl=ds.downloadBytes;
+function renderDisk(ds){
+ds=ds||{};
+var used=ds.usedBytes,free=ds.freeBytes,total=ds.totalBytes,dl=ds.downloadBytes;
 var pct=(total>0&&used>=0)?Math.max(0,Math.min(100,Math.round(used*100/total))):0;
 document.getElementById('diskGrid').innerHTML=
 '<div class="card"><div class="k">总容量</div><div class="v">'+fmt(total)+'</div></div>'
@@ -104,7 +102,13 @@ document.getElementById('diskGrid').innerHTML=
 +'<div class="card"><div class="k">下载文件数</div><div class="v">'+(ds.fileCount||0)+'</div></div>';
 document.getElementById('diskFill').style.width=pct+'%';
 document.getElementById('diskNote').textContent='已用 '+pct+'% · 预留 2GB · 文件数 '+(ds.fileCount||0);
-}).catch(function(){}).then(function(){statusBusy=false;});}
+}
+function loadStatus(){
+/* v17 P3-1: 不再发请求——磁盘数字复用 loadSys 最近一次拿到的 diskStats（存 lastSys），
+   2 秒定时器只做本地重绘；请求频率从 0.7/s 降回 0.2/s，去掉完全冗余的那一半。 */
+if(location.pathname!=='/status')return;
+if(lastSys)renderDisk(lastSys.diskStats);
+}
 function uptimeStr(s){if(s==null||s<0)return '未知';var d=Math.floor(s/86400);
 var h=Math.floor((s%86400)/3600);var m=Math.floor((s%3600)/60);
 return (d?d+'天 ':'')+h+'小时 '+m+'分';}
@@ -112,6 +116,8 @@ function loadSys(){
 if(sysBusy||location.pathname!=='/status')return;sysBusy=true;
 pageFetch('/api/sysinfo',statusCtrls).then(function(r){return r.json()}).then(function(s){
 if(location.pathname!=='/status')return;
+lastSys=s; // v17 P3-1: 缓存最近一次 sysinfo，loadStatus 复用其 diskStats
+renderDisk(s.diskStats);
 applyAdbState(s.adb_enabled===1);
 function n2(v){return (v!=null&&v>=0)?v.toFixed(1):'--';}
 var memPct=(s.memTotal>0&&s.memUsed>=0)?Math.max(0,Math.min(100,
