@@ -108,7 +108,10 @@ function stopOldPage(){
   try{window.__pageControllers.forEach(function(c){c.abort();});}catch(e){}
   try{window.__pageListeners.forEach(function(x){x.target.removeEventListener(x.type,x.fn,x.options);});}catch(e){}
   window.__pageTimers=[];window.__pageControllers=[];window.__pageListeners=[];
-  window.es=null;window.mgrEs=null;window.favTimer=null;window.mgrTimer=null;window.__dlTimer=null;
+  /* P3-4: 软导航离开页面时必须 clearTimeout，否则 600ms 防抖定时器会在旧页销毁后触发旧页请求 */
+  try{if(window.favTimer){clearTimeout(window.favTimer);window.favTimer=null;}}catch(e){}
+  try{if(window.mgrTimer){clearTimeout(window.mgrTimer);window.mgrTimer=null;}}catch(e){}
+  window.es=null;window.mgrEs=null;window.__dlTimer=null;
 }
 window.addEventListener('pagehide',function(e){if(!e.persisted)stopOldPage();});
 function runScript(old){return new Promise(function(resolve){

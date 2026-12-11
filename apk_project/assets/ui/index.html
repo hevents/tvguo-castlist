@@ -1,6 +1,6 @@
 <h2>📺 投屏播放列表</h2>
 {{RO_BANNER}}
-{{LIST_BODY}}
+<div id="dyn">{{LIST_BODY}}</div>
 {{MOBILE_CARD}}
 <p id="foot"><small>服务运行在电视果本机 · 下载文件保存在 {{DL_DIR}} · 订阅模式：数据变化自动更新，页面不刷新</small></p>
 <script>
@@ -74,7 +74,13 @@ window.__dlTimer=setInterval(pollDownloadProgress,1000);
 if(window.__pageTimers)window.__pageTimers.push(window.__dlTimer);}
 var es=new EventSource('/api/events');
 es.addEventListener('update',function(e){
-var box=document.getElementById('dyn');if(box){box.innerHTML=e.data;initLibrary();}
+var box=document.getElementById('dyn');if(box){
+/* v14 P2-1: 重建前保存焦点与光标，重建后复原——否则用户正在搜索时一次数据变化，
+   输入会落到已脱离文档的旧节点上被丢弃。外层 <div id="dyn"> 由本模板提供，载荷只推内层。 */
+var act=document.activeElement,wasSearch=act&&act.id==='clipSearch',pos=wasSearch?act.selectionStart:0;
+box.innerHTML=e.data;initLibrary();
+if(wasSearch){var s=document.getElementById('clipSearch');if(s){s.focus();try{s.setSelectionRange(pos,pos);}catch(err){}}}
+}
 });
 initLibrary();
 </script>

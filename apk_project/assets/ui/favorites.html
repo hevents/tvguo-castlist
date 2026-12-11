@@ -27,7 +27,7 @@ var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i
 var k=ls[i].getAttribute('data-s');ls[i].className=(k===favSortBy)?'on':'';
 var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=favDesc[k]?'↓':'↑';}
 return false;}
-var favReady=false,favTimer=null,favSig='',favFirst=true,favPending=false;
+var favReady=false,favTimer=null,favSig='',favFirst=true,favPending=false,favRetryTimer=null;
 function favSchedule(){if(favFirst){favFirst=false;return;}
 if(!favReady){favPending=true;return;}
 if(favTimer)clearTimeout(favTimer);
@@ -38,7 +38,7 @@ if(location.pathname!=='/favorites')return;
 favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
 var srvDesc=(favSortBy==='favdate');if(favDesc[favSortBy]!==srvDesc)d.reverse();
 var sig=favSortBy+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
-sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.downloaded?1:0)+'|';}
+sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.downloaded?1:0)+'#'+(y.file||'')+'#'+(y.size||0)+'#'+(y.conflict?1:0)+'#'+(y.site_id||'')+'#'+(y.duration||'')+'#'+(y.partial?1:0)+'|';}
 if(sig===favSig)return;favSig=sig;
 var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';
 var h='';if(!d.length){h='<section class="empty"><h3>还没有收藏</h3>'
@@ -46,8 +46,9 @@ var h='';if(!d.length){h='<section class="empty"><h3>还没有收藏</h3>'
 else{
 for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.file||''),se=esc(e);
 var site=esc(x.site_id||''),date=esc(x.fav_date||'');
-/* 状态行与播放列表 clip-state 同口径：已保存 · 体积（+时长），否则未下载 */
-var st=x.downloaded?('已保存 · '+fmt(x.size)):'未下载';
+/* 状态行与播放列表 clip-state 同口径：已保存 · 体积（+时长），否则未下载；
+   P2-5: 完整性未验证（partial）的截断片明确标出，不当作完整片给播放/下载按钮 */
+var st=x.downloaded?(x.partial?'⚠️ 完整性未验证 · '+fmt(x.size):'已保存 · '+fmt(x.size)):'未下载';
 if(x.duration)st+=' · '+esc(x.duration);
 if(x.conflict)st='⚠️ 同名另存为 '+esc(x.file||'')+' · '+st;
 h+='<article class="clip"><div class="clip-info"><p class="clip-meta">'
@@ -55,7 +56,10 @@ h+='<article class="clip"><div class="clip-info"><p class="clip-meta">'
 if(site)h+=' · '+site;
 h+='</p><h3>'+esc(x.title)+'</h3><p class="clip-state">'+st+'</p></div>'
 +'<div class="clip-actions">';
-if(x.downloaded){
+if(x.downloaded&&x.partial){
+/* P2-5: 截断片禁用播放/电视播放/下载，只提示完整性未验证（与手机端 /api/files 口径一致） */
+h+='<span class="st">完整性未验证，播放 / 下载已禁用</span> ';
+}else if(x.downloaded){
 h+='<a class="btn" href="/play/'+e+'">▶ 电脑播放</a> '
 +'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a> '
 +'<a class="btn" href="/file/'+e+'">⬇ 下载</a> ';
@@ -65,7 +69,12 @@ h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&on=0" '
 +'onclick="return favToggle(this)">★ 取消收藏</a>'
 +'</div></article>';}}
 var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='clips';}
-).catch(function(){var fe=document.getElementById('favList');if(fe)fe.innerHTML='<p>加载失败</p>';});}
+).catch(function(){favSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试，不永久停在「加载失败」 */
+var fe=document.getElementById('favList');
+if(fe&&!fe.querySelector('.clip,.empty'))fe.innerHTML='<p class="st">加载失败，正在重试…</p>';
+if(favRetryTimer)clearTimeout(favRetryTimer);
+favRetryTimer=setTimeout(function(){favRetryTimer=null;loadFav();},2000);
+if(window.__pageTimers)window.__pageTimers.push(favRetryTimer);});}
 loadFav();
 var es=new EventSource('/api/events?light=1');
 es.addEventListener('update',favSchedule);

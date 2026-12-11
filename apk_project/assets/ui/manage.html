@@ -11,16 +11,16 @@
 <label><input type="checkbox" id="selAll" onchange="mgrSelAll(this.checked)"> 全选</label>
 <a href="#" id="delSel" onclick="return mgrDelSel()" style="background:#ff4d4f;color:#fff">✕ 删除选中</a>
 </div><section id="mgrList" class="clips loading" aria-label="已下载文件">加载中…</section>
-<p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。<b>#编号就是播放列表的 #编号</b>，不随排序变化；显示 <b>#-</b> 表示文件还在但对应投屏记录已被删除。点当前排序项可切换正序 ↑ / 倒序 ↓；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
+<p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。<b>#编号就是播放列表的 #编号</b>，不随排序变化；显示 <b>#-</b> 表示文件还在但对应投屏记录已被删除。点当前排序项可切换正序 ↑ / 倒序 ↓；<b>删除文件会同时删除对应的播放历史</b>，没有对应记录的文件只删文件；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
 <script>
-function fmt(b){if(b==null||b<0)return '未知';if(b<1048576)return b+'B';
-if(b<1073741824)return (b/1048576).toFixed(1)+'MB';return (b/1073741824).toFixed(2)+'GB';}
+function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return Math.round(b)+'B';
+if(b<1048576)return (b/1024).toFixed(1)+'KB';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';return (b/1073741824).toFixed(2)+'GB';}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function dt(ms){if(!ms)return '-';var d=new Date(ms);
 return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)+' '
 +('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}
-var mgrSortBy='date',mgrDesc={date:true,name:false,size:true},mgrTimer=null,mgrSig='',mgrReady=false,mgrFirst=true,mgrPending=false;
+var mgrSortBy='date',mgrDesc={date:true,name:false,size:true},mgrTimer=null,mgrSig='',mgrReady=false,mgrFirst=true,mgrPending=false,mgrRetryTimer=null;
 function mgrSort(a){var s=a.getAttribute('data-s');
 if(s===mgrSortBy)mgrDesc[s]=!mgrDesc[s];else mgrSortBy=s;
 mgrSig='';loadMgr();
@@ -44,7 +44,7 @@ if(location.pathname!=='/manage')return;
 mgrReady=true;if(mgrPending){mgrPending=false;setTimeout(mgrSchedule,0);}
 var srvDesc=(mgrSortBy==='date');if(mgrDesc[mgrSortBy]!==srvDesc)d.reverse();
 var sig=d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
-sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'|';}
+sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'#'+(y.id!=null?y.id:'-')+'|';}
 if(sig===mgrSig)return;mgrSig=sig;
 var picked={},old=document.querySelectorAll('#mgrList .mchk'),sy=window.pageYOffset||0;
 for(var i=0;i<old.length;i++)if(old[i].checked)picked[old[i].value]=1;
@@ -66,7 +66,7 @@ h+='<article class="clip mgr-clip">'
 +'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a>'
 +'<a class="btn" href="/file/'+e+'">⬇ 下载</a>'
 +'<a class="btn fav'+(x.favorite?' on':'')+'" href="#" data-n="'+se+'" data-on="'+(x.favorite?1:0)+'" onclick="return mgrFav(this)">'+(x.favorite?'★ 已收藏':'☆ 收藏')+'</a>'
-+'<a class="btn del" href="/api/delete?name='+e+'" onclick="return mgrDel(this)">✕ 删除</a>'
++'<a class="btn del" href="/api/deletefull?name='+e+'" onclick="return mgrDel(this)">✕ 删除</a>'
 +'</div></article>';}}
 var me=document.getElementById('mgrList');me.innerHTML=h;me.className='clips';
 var cs=document.querySelectorAll('#mgrList .mchk'),kept=0;
@@ -75,28 +75,74 @@ var sa=document.getElementById('selAll');if(sa)sa.checked=(cs.length>0&&kept===c
 window.scrollTo(0,sy);
 document.getElementById('mgrCount').textContent=d.length;
 document.getElementById('mgrSum').textContent=fmt(sum);
-}).catch(function(){var me=document.getElementById('mgrList');if(me)me.innerHTML='<p>加载失败</p>';});}
+}).catch(function(){mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
+var me=document.getElementById('mgrList');
+if(me&&!me.querySelector('.clip,.empty'))me.innerHTML='<p class="st">加载失败，正在重试…</p>';
+if(mgrRetryTimer)clearTimeout(mgrRetryTimer);
+mgrRetryTimer=setTimeout(function(){mgrRetryTimer=null;loadMgr();},2000);
+if(window.__pageTimers)window.__pageTimers.push(mgrRetryTimer);});}
 function mgrSelAll(on){var cs=document.querySelectorAll('.mchk');
 for(var i=0;i<cs.length;i++)cs[i].checked=on;}
 function mgrDelSel(){var cs=document.querySelectorAll('.mchk'),ns=[];
 for(var i=0;i<cs.length;i++)if(cs[i].checked)ns.push(cs[i].value);
 if(!ns.length){showToast('请先勾选要删除的文件','err');return false;}
-askConfirm('确定删除选中的 '+ns.length+' 个文件？\n文件删除后不可恢复。').then(function(yes){if(!yes)return;
 var bs=[],cur=[],sz=0;
 for(var i=0;i<ns.length;i++){var n=ns[i],z=encodeURIComponent(n).length+1;
 if(cur.length&&(cur.length>=60||sz+z>6000)){bs.push(cur);cur=[];sz=0;}
 cur.push(n);sz+=z;}
 if(cur.length)bs.push(cur);
-var done=0,fail=0,k=0;
-function step(){if(k>=bs.length){showToast('已删除 '+done+' 个'+(fail?'，失败 '+fail+' 个':''),fail?'err':'ok');loadMgr();return;}
-var b=bs[k++];
-fetch('/api/deletebatch?names='+b.join('|')).then(function(r){return r.json()})
-.then(function(j){done+=j.deleted||0;fail+=j.failed||0;step();})
-.catch(function(){fail+=b.length;step();});}
-step();});return false;}
-function mgrDel(a){askConfirm('删除此文件？\n文件删除后不可恢复。').then(function(yes){if(!yes)return;
-fetch(a.href).then(function(r){return r.json()}).then(function(j){
-if(!j.ok)showToast('删除失败','err');loadMgr();}).catch(function(){showToast('删除请求失败','err');});});return false;}
+var previews=[],k=0;
+function pre(){
+ if(k>=bs.length){
+  var recs=0;for(var i=0;i<previews.length;i++)recs+=(previews[i].records||0);
+  var msg='确定删除选中的 '+ns.length+' 个文件？\n';
+  if(recs>0)msg+='将同时删除 '+recs+' 条指向同一视频的播放历史。\n文件与历史删除后不可恢复。';
+  else msg+='这些文件没有对应的播放历史，只删除文件。\n文件删除后不可恢复。';
+  askConfirm(msg).then(function(yes){if(!yes)return;
+   var done=0,fail=0,recs2=0,j=0;
+   function step(){
+    if(j>=bs.length){showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+(fail?('，失败 '+fail+' 个'):''),fail?'err':'ok');loadMgr();return;}
+    var b=bs[j],pv=previews[j];j++;
+    fetch('/api/deletebatchfull?names='+b.join('|')+'&sig='+encodeURIComponent(pv.sig))
+    .then(function(r){return r.json()}).then(function(x){
+      if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉 */showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
+      done+=x.deletedFiles||0;fail+=x.failedFiles||0;recs2+=x.deletedRecords||0;
+      if(!x.ok&&x.msg)showToast(x.msg,'err');
+      step();
+    }).catch(function(){fail+=b.length;step();});
+   }
+   step();
+  });
+  return;
+ }
+ fetch('/api/deletebatchpreview?names='+bs[k].join('|')).then(function(r){return r.json()})
+ .then(function(p){if(!p||!p.ok)throw new Error((p&&p.msg)||'preview failed');previews.push(p);k++;pre();})
+ .catch(function(){showToast('无法确认删除范围，已取消删除','err');});
+}
+pre();return false;}
+function mgrDel(a){
+ var url=a.href,pv=url.replace('/api/deletefull?','/api/deletepreview?');
+ fetch(pv).then(function(r){return r.json()}).then(function(p){
+  if(!p||!p.ok)throw new Error((p&&p.msg)||'preview failed');
+  var msg='删除此文件？\n';
+  if(p.cascadeCount>0){
+   var ts=(p.cascadeTitles||[]).slice(0,5).map(function(t){return '· '+t}).join('\n');
+   var more=p.cascadeCount>5?('\n… 共 '+p.cascadeCount+' 条'):'';
+   msg+='将同时删除 '+p.cascadeCount+' 条指向同一视频的播放历史：\n'+ts+more+'\n文件与历史删除后不可恢复。';
+  }else{
+   msg+='没有对应的播放历史，只删除文件。\n文件删除后不可恢复。';
+  }
+  return askConfirm(msg).then(function(yes){if(!yes)return;
+   var submit=url+(p.sig?'&sig='+encodeURIComponent(p.sig):'');
+   fetch(submit).then(function(r){return r.json()}).then(function(j){
+    if(j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
+    if(j.ok)showToast('已删除文件'+(p.cascadeCount>0?('和 '+p.cascadeCount+' 条历史'):''),'ok');
+    else showToast(j.msg||'删除失败','err');
+    loadMgr();
+   }).catch(function(){showToast('删除请求失败','err');});
+  });
+ }).catch(function(){showToast('无法确认删除范围，已取消删除','err');});
+ return false;}
 function mgrFav(a){var n=a.getAttribute('data-n'),on=a.getAttribute('data-on')==='1';
 a.textContent='⏳ …';fetch('/api/favfile?name='+n+'&on='+(on?0:1))
 .then(function(r){return r.json()}).then(function(j){
