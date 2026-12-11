@@ -160,6 +160,9 @@ public class Poller implements Runnable {
                 String newId = String.valueOf(info.optInt("id"));
                 Log.i("CastList", "auto download triggered for #" + newId);
                 webServer.startDownload(newId, info);
+            } else {
+                // v22: 新片入库但 webServer 为 null（服务停止中）——此前静默，#484 案例无法排查
+                Log.w("CastList", "new cast #" + info.optInt("id") + " recorded but webServer null — download skipped");
             }
         } else if (!quietFill) {
             // 同 URI 但进度跳变（重新播放/拖动）：更新基线，避免下一轮反复 touch（原行为）。

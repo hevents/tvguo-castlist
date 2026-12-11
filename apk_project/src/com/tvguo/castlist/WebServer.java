@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "109";
+    private static final String BUILD_NO = "110";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -579,7 +579,11 @@ public class WebServer implements Runnable {
                 jobs.put(id, j);
             }
         }
-        if (!shouldStart[0]) return;
+        if (!shouldStart[0]) {
+            // v22: 拒绝启动原本静默——「记录入库了但下载没跑」从此可查（#484 案例：无法复现原因）
+            Log.w("CastList", "startDownload rejected for #" + id + ": already downloading");
+            return;
+        }
 
         // CR-07: pool.execute 在 try 之外，服务 stop()（pool.shutdownNow()）与重建竞态时
         // 会抛 RejectedExecutionException 且无人捕获 → job 永远停在 "downloading"，
@@ -1036,6 +1040,7 @@ public class WebServer implements Runnable {
                             try {
                                 jobPut(j, "size", total);
                                 jobPut(j, "speed", speed);
+                                jobPut(j, "msg", "下载中"); // v22: 清掉「准备中…」——直链下载此前全程 msg 陈旧
                                 if (pct >= 0) jobPut(j, "progress", Math.min(100, pct));
                             } catch (Exception ignored) {}
                             t0 = now; b0 = total;
