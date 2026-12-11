@@ -3,9 +3,9 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
-## 1.51 — 2026-12-11
+## 1.61 — 2026-12-11
 
-对应内部构建 `build 97`（网页徽标 `build 97`），`versionCode=11` / `versionName=1.51`（TV 与手机统一）。
+对应内部构建 `build 97`（网页徽标 `build 97`），`versionCode=11` / `versionName=1.61`（TV 与手机统一）。
 **来源**：v1.6 之后 build 97——v13 三项复审整改 + m3u8 真机端到端回归。不改签名、不加鉴权、写接口仍为 GET + CSRF 拦截，历次复审硬禁区全部保持。
 
 ### 📱 手机端
