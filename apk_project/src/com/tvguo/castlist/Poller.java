@@ -139,6 +139,12 @@ public class Poller implements Runnable {
         } catch (Exception e) {
             return;
         }
+        // v23 (P3-1): 刚删过的 URL 10 分钟内不再重建重下——电视还在播该 CurrentURI，
+        // 删除记录后若立刻重建会整片重下（8GB 长片灾难、抵消刚释放的空间）。
+        if (store.isRecentlyDeleted(uri)) {
+            Log.i("CastList", "poll: #" + info.optInt("id") + " recently deleted — skip rebuild");
+            return;
+        }
         // v4: 新片入库后立即触发自动下载（边投边下，抢直链时效）
         // store.add 返回 true 表示新 URL（去重后首次出现），此时才下载
         boolean isNew = store.add(info);

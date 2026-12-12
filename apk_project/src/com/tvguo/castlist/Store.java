@@ -25,6 +25,8 @@ public class Store {
     private final File file;
     private final List<JSONObject> records = new ArrayList<>();
     private final Set<String> seenUrls = new HashSet<>();
+    // v23 (P3-1): tombstone——刚删过的 URL 短时间内不再重建重下（内存态，不持久化）
+    private final Map<String, Long> deletedUrls = new HashMap<>();
     private int nextId = 1;
     /** v42: 数据版本号，每次落盘成功后自增。SSE 指纹用它做 O(1) 变更检测，
      *  取代旧的"每秒全量序列化 400+ 记录"。 */
@@ -509,6 +511,15 @@ public class Store {
 
     public synchronized int size() { return records.size(); }
 
+    /** v23 (P3-1): 该 URL 是否在 10 分钟内被删过——Poller 据此跳过重建重下。 */
+    public synchronized boolean isRecentlyDeleted(String url) {
+        if (url == null || url.isEmpty()) return false;
+        Long at = deletedUrls.get(url);
+        if (at == null) return false;
+        if (System.currentTimeMillis() - at > 10L * 60 * 1000) { deletedUrls.remove(url); return false; }
+        return true;
+    }
+
     /**
      * v30: 按 id 彻底删除一条播放历史记录。
      * 必须同步清理 seenUrls，否则同一视频再次投屏时会被误判为重复、只 touch 而不再入库。
@@ -539,7 +550,12 @@ public class Store {
             removed.add(o);
             records.remove(i);
             String url = o.optString("video_url", "");
-            if (!url.isEmpty()) seenUrls.remove(url);
+            if (!url.isEmpty()) {
+                seenUrls.remove(url);
+                // v23 (P3-1): tombstone——删除记录后 10 分钟内同一 URL 不再重建重下
+                // （电视还在播该 CurrentURI，Poller 每 10s 会当成新投屏重新入库+自动下载）
+                deletedUrls.put(url, System.currentTimeMillis());
+            }
             Log.i("CastList", "DELETE RECORD #" + o.optInt("id") + " " + o.optString("title"));
         }
         int n = removed.size();

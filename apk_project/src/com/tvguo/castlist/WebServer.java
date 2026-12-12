@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "110";
+    private static final String BUILD_NO = "111";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1560,6 +1560,11 @@ public class WebServer implements Runnable {
             if (text == null) throw new IOException("变体 playlist 拉取失败");
         }
         if (text.contains("#EXT-X-KEY")) throw new IOException("加密 HLS(EXT-X-KEY) 暂不支持");
+        // v23 (P2-5): fMP4 / BYTERANGE 明确拒绝——init 段藏在 #EXT-X-MAP 里、BYTERANGE 会把整文件重复下载，
+        // 当前实现必然漏 init 产出不可播放文件、或写出十几 GB 坏文件。完整支持另立需求。
+        if (text.contains("#EXT-X-MAP") || text.contains("#EXT-X-BYTERANGE")) {
+            throw new IOException("fMP4(EXT-X-MAP/EXT-X-BYTERANGE) 暂不支持");
+        }
 
         // 收集分片 URL
         List<String> segs = new ArrayList<String>();
@@ -1630,22 +1635,20 @@ public class WebServer implements Runnable {
                         }
                         InputStream is = c.getInputStream();
                         int n;
-                        while ((n = is.read(buf)) > 0) { fos.write(buf, 0, n); total += n; lastProgress = System.currentTimeMillis(); }
+                        // v23 (P3-2): 进度在读循环内每 500ms 更新——不再等整段读完才报（慢速大分片曾静默 14s）
+                        while ((n = is.read(buf)) > 0) {
+                            fos.write(buf, 0, n); total += n; lastProgress = System.currentTimeMillis();
+                            if (job != null && System.currentTimeMillis() - lastReport > 500) {
+                                long now = System.currentTimeMillis(); lastReport = now;
+                                jobPut(job, "size", total);
+                                if (lastSpeedTick > 0) { long dt = now - lastSpeedTick; if (dt > 0) jobPut(job, "speed", (total - lastSpeedSize) * 1000 / dt); }
+                                lastSpeedSize = total; lastSpeedTick = now;
+                            }
+                        }
                         is.close();
                         lastErr = null;
-                        // v18/v19: 实时上报已下载字节 + 速度（500ms 节流），页面不再停在「准备中 · 0B」，也不再缺 MB/s
-                        if (job != null && System.currentTimeMillis() - lastReport > 500) {
-                            long now = System.currentTimeMillis();
-                            lastReport = now;
-                            jobPut(job, "size", total);
-                            if (lastSpeedTick > 0) {
-                                long dt = now - lastSpeedTick;
-                                if (dt > 0) jobPut(job, "speed", (total - lastSpeedSize) * 1000 / dt);
-                            }
-                            lastSpeedSize = total;
-                            lastSpeedTick = now;
-                            jobPut(job, "msg", "下载中");
-                        }
+                        // 分片读完补一次终值（保证 speed 最终归零前准确）
+                        if (job != null) { jobPut(job, "size", total); jobPut(job, "msg", "下载中"); }
                         break;
                     } catch (IOException e) {
                         lastErr = e;
@@ -1685,7 +1688,11 @@ public class WebServer implements Runnable {
             c.setConnectTimeout(10000);
             c.setReadTimeout(10000);
             c.setRequestProperty("User-Agent", "Mozilla/5.0");
-            if (c.getResponseCode() >= 400) return null;
+            if (c.getResponseCode() >= 400) {
+                // v23 (P3-3): 404/5xx 报真实状态码，不再统一吞成「m3u8 为空」——直链过期(403)/源站 404/真空可区分
+                try { c.getInputStream().close(); } catch (Exception ignored) {}
+                throw new IOException("m3u8 拉取失败: HTTP " + c.getResponseCode());
+            }
             InputStream is = c.getInputStream();
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] b = new byte[4096];
@@ -1788,6 +1795,17 @@ public class WebServer implements Runnable {
                 if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
                 plain.add(f);
             }
+            // v23 (P2-3): 回收非活跃的 stale .part 残片——失败/被中止的 HLS 留的孤儿此前既不进清理名单
+            // 也不被 API 删，97% 满的设备上一次失败录制就留 8GB 不可回收。只回收「非 transient 活跃集合
+            // 且 >30 分钟没动过」的，活跃任务（activePartFiles）绝不触碰。
+            List<File> staleParts = new ArrayList<File>();
+            for (File f : fs) {
+                    if (!isTransientFile(f.getName())) continue;
+                    if (activePartFiles.contains(f.getName())) continue;
+                    if (System.currentTimeMillis() - f.lastModified() < 30L * 60 * 1000) continue;
+                    staleParts.add(f);
+            }
+            plain.addAll(staleParts);
             Comparator<File> oldestFirst = new Comparator<File>() {
                 public int compare(File a, File b) {
                     return Long.compare(a.lastModified(), b.lastModified());
