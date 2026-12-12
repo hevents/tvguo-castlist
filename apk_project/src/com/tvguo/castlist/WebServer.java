@@ -58,7 +58,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "111";
+    private static final String BUILD_NO = "112";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -637,7 +637,7 @@ public class WebServer implements Runnable {
                             done.put("status", "done");
                             done.put("file", fname);
                             done.put("size", size);
-                            done.put("msg", "完成(HLS)");
+                            done.put("msg", j != null && j.optBoolean("liveSnapshot", false) ? "完成(直播快照 · 已录首次列表)" : "完成(HLS)");
                             jobs.put(id, done);
                             Log.i("CastList", "HLS download done: " + fname + " " + size + "B");
                             return;
@@ -1575,6 +1575,9 @@ public class WebServer implements Runnable {
         }
         if (segs.isEmpty()) throw new IOException("m3u8 无分片");
         Log.i("CastList", "HLS segments: " + segs.size());
+        // v24 (P2-4b): 真直播（无 ENDLIST）只录首次 playlist 快照——诚实标注，不再误导「还能录 X 分钟」
+        boolean hasEndlist = text.contains("#EXT-X-ENDLIST");
+        boolean liveSnapshot = !hasEndlist;
 
         if (!ensureSpace(segs.size() * 2L * 1024 * 1024, out, hlsSpaceTrigger())) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)"); // 粗估：每分片 2MB 预检
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
@@ -1643,12 +1646,13 @@ public class WebServer implements Runnable {
                                 jobPut(job, "size", total);
                                 if (lastSpeedTick > 0) { long dt = now - lastSpeedTick; if (dt > 0) jobPut(job, "speed", (total - lastSpeedSize) * 1000 / dt); }
                                 lastSpeedSize = total; lastSpeedTick = now;
+                                jobPut(job, "msg", liveSnapshot ? "下载中 · 直播快照" : "下载中");
                             }
                         }
                         is.close();
                         lastErr = null;
                         // 分片读完补一次终值（保证 speed 最终归零前准确）
-                        if (job != null) { jobPut(job, "size", total); jobPut(job, "msg", "下载中"); }
+                        if (job != null) { jobPut(job, "size", total); jobPut(job, "msg", liveSnapshot ? "下载中 · 直播快照" : "下载中"); }
                         break;
                     } catch (IOException e) {
                         lastErr = e;
@@ -1677,6 +1681,8 @@ public class WebServer implements Runnable {
         // 复审 P3-6(v3): HLS 合并时 tmp 与 out 同路径，Android/Linux 上 rename("a","a") 返回成功，
         // 但语义冗余；若换到不支持同路径 rename 的文件系统会误报「发布下载文件失败」。跳过即可。
         if (!tmp.equals(out)) publishFile(tmp, out);
+        // v24 (P2-4b): 把直播快照标记写进 job，caller 据此改完成文案
+        if (job != null) { try { jobPut(job, "liveSnapshot", liveSnapshot); } catch (Exception ignored) {} }
         return total;
     }
 
