@@ -25,8 +25,11 @@ public class Store {
     private final File file;
     private final List<JSONObject> records = new ArrayList<>();
     private final Set<String> seenUrls = new HashSet<>();
-    // v23 (P3-1): tombstone——刚删过的 URL 短时间内不再重建重下（内存态，不持久化）
+    // v18 P3-1: tombstone——刚删过的 URL 短时间内不再重建重下（内存态，不持久化）
     private final Map<String, Long> deletedUrls = new HashMap<>();
+    /** v20 P3-1: 最近一次入库/触碰的 URL ≈ 电视当前正在播的片；只给它记 tombstone，
+     *  自动清理批量删旧记录时不再把所有 URL 写进 map。 */
+    private String lastIngestedUrl = "";
     private int nextId = 1;
     /** v42: 数据版本号，每次落盘成功后自增。SSE 指纹用它做 O(1) 变更检测，
      *  取代旧的"每秒全量序列化 400+ 记录"。 */
@@ -251,6 +254,7 @@ public class Store {
      */
     public synchronized boolean add(JSONObject info) {
         String url = info.optString("video_url", "");
+        if (url.startsWith("http")) lastIngestedUrl = url; // v20 P3-1: 当前正在播的 URL
         if (!url.startsWith("http") || seenUrls.contains(url)) {
             // 重复项：不重复下载，但更新时间戳并置顶，让每次投屏在网页上都有可见反馈
             if (seenUrls.contains(url)) {
@@ -511,13 +515,44 @@ public class Store {
 
     public synchronized int size() { return records.size(); }
 
-    /** v23 (P3-1): 该 URL 是否在 10 分钟内被删过——Poller 据此跳过重建重下。 */
+    /** v18 P3-1: 该 URL 是否在 10 分钟内被删过——Poller 据此跳过重建重下。 */
     public synchronized boolean isRecentlyDeleted(String url) {
         if (url == null || url.isEmpty()) return false;
-        Long at = deletedUrls.get(url);
-        if (at == null) return false;
-        if (System.currentTimeMillis() - at > 10L * 60 * 1000) { deletedUrls.remove(url); return false; }
-        return true;
+        sweepDeletedUrls();
+        return deletedUrls.containsKey(url);
+    }
+
+    /** v20 P3-1: 清过期条目并设上限（200）——旧实现只在被查询的那一条上过期，其余永久无界增长。 */
+    private void sweepDeletedUrls() {
+        long now = System.currentTimeMillis();
+        if (!deletedUrls.isEmpty()) {
+            List<String> dead = new ArrayList<>();
+            for (Map.Entry<String, Long> e : deletedUrls.entrySet()) {
+                if (now - e.getValue() > 10L * 60 * 1000) dead.add(e.getKey());
+            }
+            for (String k : dead) deletedUrls.remove(k);
+        }
+        while (deletedUrls.size() > 200) {
+            String oldestKey = null;
+            long oldest = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : deletedUrls.entrySet()) {
+                if (e.getValue() < oldest) { oldest = e.getValue(); oldestKey = e.getKey(); }
+            }
+            if (oldestKey == null) break;
+            deletedUrls.remove(oldestKey);
+        }
+    }
+
+    /** v20 P3-1: 只给「当前正在播的 URL」记 tombstone（其它 URL 的删除不该吞掉用户重投）。 */
+    public synchronized void markDeleted(String url) {
+        if (url == null || url.isEmpty() || !url.equals(lastIngestedUrl)) return;
+        deletedUrls.put(url, System.currentTimeMillis());
+        sweepDeletedUrls();
+    }
+
+    /** v20 P3-1: 重投例外——进度回退（从头重播）或新投屏时清掉 tombstone。 */
+    public synchronized void clearDeleted(String url) {
+        if (url != null) deletedUrls.remove(url);
     }
 
     /**
@@ -543,6 +578,7 @@ public class Store {
         Set<String> target = new HashSet<>(ids);
         List<Integer> idx = new ArrayList<Integer>();
         List<JSONObject> removed = new ArrayList<JSONObject>();
+        List<String> markedUrls = new ArrayList<String>(); // v20 P3-1: 回滚时要撤销的 tombstone
         for (int i = records.size() - 1; i >= 0; i--) {
             JSONObject o = records.get(i);
             if (!target.contains(String.valueOf(o.optInt("id")))) continue;
@@ -552,9 +588,13 @@ public class Store {
             String url = o.optString("video_url", "");
             if (!url.isEmpty()) {
                 seenUrls.remove(url);
-                // v23 (P3-1): tombstone——删除记录后 10 分钟内同一 URL 不再重建重下
+                // v18 P3-1: tombstone——删除记录后 10 分钟内同一 URL 不再重建重下
                 // （电视还在播该 CurrentURI，Poller 每 10s 会当成新投屏重新入库+自动下载）
-                deletedUrls.put(url, System.currentTimeMillis());
+                // v20 P3-1: 只给「当前正在播的 URL」记，自动清理批量删旧记录不再写满 map
+                if (url.equals(lastIngestedUrl)) {
+                    deletedUrls.put(url, System.currentTimeMillis());
+                    markedUrls.add(url);
+                }
             }
             Log.i("CastList", "DELETE RECORD #" + o.optInt("id") + " " + o.optString("title"));
         }
@@ -568,9 +608,12 @@ public class Store {
                 String url = o.optString("video_url", "");
                 if (!url.isEmpty()) seenUrls.add(url);
             }
+            // v20 P3-1: 落盘失败回滚时撤销本次写入的 tombstone，否则记录在、却 10 分钟内无法重建
+            for (String u : markedUrls) deletedUrls.remove(u);
             Log.e("CastList", "deleteIds rolled back: 落盘失败，" + n + " 条记录已恢复");
             return 0;
         }
+        sweepDeletedUrls();
         return n;
     }
 }

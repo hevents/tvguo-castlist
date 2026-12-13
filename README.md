@@ -3,7 +3,7 @@
 > 装在**电视果6**（Android TV 盒子）本机上的无界面 APK：抓取本机 DLNA 投屏视频直链，自动下载保存到电视果本地，并提供局域网 Web 面板查看 / 播放 / 管理。
 > 纯 Java + 原生 `ServerSocket` HTTP 服务，无 Gradle、无第三方依赖、无需 root。
 > 当前源码版本 **1.65**（`versionCode=15` / `versionName=1.65`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前值以 `apk_project/src/com/tvguo/castlist/WebServer.java` 的 `BUILD_TAG` 常量为准，每次构建自动 +1），不是产品版本。界面预览见 [screenshots/](screenshots/)。
-> **当前发布**：线上 [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65)（asset `tvguo-castlist-tv-v1.65.zip`）。**v1.2 含 P0 下载阻断缺陷，请用 1.2.1 以上版本**。
+> **当前发布**：线上 [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65)（asset `tvguo-castlist-tv-1.65.zip`）。**v1.2 含 P0 下载阻断缺陷，请用 1.2.1 以上版本**。
 
 ---
 
@@ -15,12 +15,12 @@
 
 ## 发布物
 
-> **当前状态（2026-12-12 07:25）**：**线上 = [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65)**（对应内部构建 build 109~110，空间清理口径落地 + 两处小修，见 [CHANGELOG](CHANGELOG.md#165--2026-12-12)）。Release 只提供 `tvguo-castlist-tv-v1.65.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。
+> **当前状态（2026-12-13）**：**线上 = [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65)**（对应内部构建 build 109~110，空间清理口径落地 + 两处小修，见 [CHANGELOG](CHANGELOG.md#165--2026-12-12)）。Release 只提供 `tvguo-castlist-tv-1.65.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。仓库源码已推进到内部构建 build 113~116（v19+v20 复审整改，未发版；见工作区文档）。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-v1.65.zip`** | 首次安装 / 日常使用 | [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65) **唯一自上传包**：内含 `tvguo-castlist-tv-v1.65.apk` 与 3 个 BAT / PS1 脚本，**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
-| `tvguo-castlist-tv-v1.65.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
+| **`tvguo-castlist-tv-1.65.zip`** | 首次安装 / 日常使用 | [Release v1.65](https://github.com/hevents/tvguo-castlist/releases/tag/v1.65) **唯一自上传包**：内含 `tvguo-castlist-tv-1.65.apk` 与 3 个 BAT / PS1 脚本，**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
+| `tvguo-castlist-tv-1.65.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
 | `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v1.65` 自动生成，无需手动上传 |
 | `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
 | 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 1.65）；**需重新扫码安装**（不自动升级，第 17 次）；**若此前用网页上传过手机包，升级后要调 `/api/resetmobile` 清掉覆盖包**，否则设备仍提供旧包 |
@@ -35,7 +35,7 @@
 
 ### 1. U 盘安装 TV 版（最简单，推荐）
 
-1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-v1.65.zip` 并解压，把里面的 `tvguo-castlist-tv-v1.65.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
+1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-1.65.zip` 并解压，把里面的 `tvguo-castlist-tv-1.65.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
 2. U 盘插到电视果 USB 口，电视果会提示浏览 U 盘；在**文件管理器 / 媒体中心 / 本地文件**里找到 U 盘里的 APK，选中安装。
 3. 首次若提示「未知来源 / 禁止安装未知应用」，在弹窗里允许该来源后重试（只需一次）。
 4. 安装完成点 **「完成」**，**不要点「打开」** —— 点图标会启动带界面的 Activity，会被电视果固件约 0.2 秒后 `forceStopPackage`（见「三条必读」第 1 条）。
@@ -60,10 +60,10 @@ adb devices
 
 #### 2.2 安装并启动
 
-下载 `tvguo-castlist-tv-v1.65.zip` 解压，取出 `tvguo-castlist-tv-v1.65.apk` 后：
+下载 `tvguo-castlist-tv-1.65.zip` 解压，取出 `tvguo-castlist-tv-1.65.apk` 后：
 
 ```
-adb install -r tvguo-castlist-tv-v1.65.apk
+adb install -r tvguo-castlist-tv-1.65.apk
 adb shell pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS
 adb shell am broadcast -a com.tvguo.castlist.START -n com.tvguo.castlist/.BootReceiver
 ```

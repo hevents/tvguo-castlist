@@ -204,7 +204,7 @@ public final class TvGuoDiscovery {
     private static java.util.List<String> localPrefixes(WifiManager wm) {
         java.util.List<String> prefixes = new java.util.ArrayList<String>();
         java.util.List<String> phys = new java.util.ArrayList<String>(); // wlan/eth 前缀
-        String local24 = ""; // v23 (P3-4): 本机所在 /24，排序后置顶，防 cap4 丢本机段
+        String local24 = ""; // v18 P3-4: 本机所在 /24，排序后置顶，防 cap4 丢本机段
         try {
             java.util.Enumeration<java.net.NetworkInterface> ifs =
                     java.net.NetworkInterface.getNetworkInterfaces();
@@ -246,7 +246,7 @@ public final class TvGuoDiscovery {
                 return a.compareTo(b);
             }
         });
-        // v23 (P3-4): 本机 /24 置顶——排序+cap4 曾把 /21、/16 的本机段丢掉（字典序把 .5 排到后面）
+        // v18 P3-4: 本机 /24 置顶——排序+cap4 曾把 /21、/16 的本机段丢掉（字典序把 .5 排到后面）
         if (!local24.isEmpty() && prefixes.contains(local24)) {
             prefixes.remove(local24);
             prefixes.add(0, local24);

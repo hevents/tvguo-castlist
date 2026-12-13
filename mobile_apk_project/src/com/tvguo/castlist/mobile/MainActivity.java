@@ -1188,6 +1188,7 @@ public class MainActivity extends Activity {
                 try {
                     if (c == null) { toast("未连接电视果"); return; }
                     String s = c.get("/api/favorite?id=" + rec.optInt("id")
+                            + "&uuid=" + ApiClient.enc(rec.optString("uuid", ""))
                             + "&on=" + (on ? 1 : 0));
                     JSONObject j = new JSONObject(s);
                     if (j.optBoolean("ok")) {

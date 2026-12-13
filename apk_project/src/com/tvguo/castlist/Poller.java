@@ -37,8 +37,18 @@ public class Poller implements Runnable {
     // 复审 P2-1(v3): 同一会话里元数据（标题/时长）可能首轮拿不到。记录本会话已尝试补全次数，
     // 允许有限次（2 次）补全，避免"永久 return 导致记录停在 (无标题)"。换 URI 时重置。
     private int fillAttempts = 0;
+    // v20 P3-1: tombstone 跳过日志按 1 分钟节流，不再每 10 秒打一次
+    private long lastTombstoneLog = 0;
     // v10 细节观察: 服务销毁标志——soap 返回后、入库前检查，避免销毁后仍入库/触发下载
     private volatile boolean stopping = false;
+
+    /** v20 P3-1: URI 短哈希（日志去敏且可检索），不再把完整直链打进 logcat，也不再打恒为 0 的 #id */
+    private static String uriHash(String uri) {
+        if (uri == null) return "null";
+        int h = 7;
+        for (int i = 0; i < uri.length(); i++) h = h * 31 + uri.charAt(i);
+        return Integer.toHexString(h);
+    }
 
     /** MainService.onDestroy 调用：标记停止，后续 pollOnce 不再入库 */
     public void stop() { stopping = true; }
@@ -139,11 +149,22 @@ public class Poller implements Runnable {
         } catch (Exception e) {
             return;
         }
-        // v23 (P3-1): 刚删过的 URL 10 分钟内不再重建重下——电视还在播该 CurrentURI，
-        // 删除记录后若立刻重建会整片重下（8GB 长片灾难、抵消刚释放的空间）。
+        // v18 P3-1: 刚删过的 URL 10 分钟内不再重建重下——电视还在播该 CurrentURI，
+        // 删除记录后若立即重建会整片重下（8GB 长片灾难、抵消刚释放的空间）。
+        // v20 P3-1: 例外——进度回退（从头重播）说明用户主动重投，清掉 tombstone 放行；
+        // 跳过日志按 1 分钟节流，用 URI 短哈希不再打恒为 #0 的 id。
         if (store.isRecentlyDeleted(uri)) {
-            Log.i("CastList", "poll: #" + info.optInt("id") + " recently deleted — skip rebuild");
-            return;
+            boolean repost = posSec >= 0 && lastPosSec >= 0 && posSec < lastPosSec;
+            if (repost) {
+                store.clearDeleted(uri);
+                Log.i("CastList", "poll: repost from start (" + uriHash(uri) + ") — tombstone cleared");
+            } else {
+                if (System.currentTimeMillis() - lastTombstoneLog > 60L * 1000) {
+                    lastTombstoneLog = System.currentTimeMillis();
+                    Log.i("CastList", "poll: recently deleted (" + uriHash(uri) + ") — skip rebuild");
+                }
+                return;
+            }
         }
         // v4: 新片入库后立即触发自动下载（边投边下，抢直链时效）
         // store.add 返回 true 表示新 URL（去重后首次出现），此时才下载

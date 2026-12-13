@@ -64,8 +64,8 @@ h+='<a class="btn" href="/play/'+e+'">▶ 电脑播放</a> '
 +'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a> '
 +'<a class="btn" href="/file/'+e+'">⬇ 下载</a> ';
 }else{
-h+='<a class="btn" href="/api/download?id='+x.id+'" onclick="return dlFav(this)">⬇ 下载</a> ';}
-h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&on=0" '
+h+='<a class="btn" href="/api/download?id='+x.id+'&uuid='+encodeURIComponent(x.uuid||'')+'" onclick="return dlFav(this)">⬇ 下载</a> ';}
+h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&uuid='+encodeURIComponent(x.uuid||'')+'&on=0" '
 +'onclick="return favToggle(this)">★ 取消收藏</a>'
 +'</div></article>';}}
 var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='clips';}

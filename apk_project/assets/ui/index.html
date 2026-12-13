@@ -66,11 +66,11 @@ if(known){el.setAttribute('aria-valuenow',p);el.setAttribute('aria-valuetext',p+
 else{el.removeAttribute('aria-valuenow');el.removeAttribute('aria-valuetext');}
 var text=(known?p+'%':'正在下载')+' · '+dlFmt(size)+(total>0?' / '+dlFmt(total):'')
 +((j.speed||0)>0?' · '+dlFmt(j.speed)+'/s':'')
-+(j.site==='hls'?' · 无限流':''); /* v20: 无限流标记跟速度一起，每秒重写也不丢 */
++(j.live===true?' · 无限流':''); /* v20 P3-7: 只对真直播标「无限流」，VOD 的 m3u8 不标 */
 if(note)note.textContent=text;
 /* v20: 「还能录约 X 分钟」单独一行——无限流没有总大小，按实时速度×可用空间估 */
 var est=el.querySelector('.dl-est');
-if(est){ if(j.site==='hls'&&(j.speed||0)>0&&jobs&&jobs.freeBytes>200*1024*1024){
+if(est){ if(j.live===true&&(j.speed||0)>0&&jobs&&jobs.freeBytes>200*1024*1024){
 var mins=Math.max(1,Math.floor((jobs.freeBytes-200*1024*1024)/((j.speed||1)*60)));
 est.textContent='还能录约 '+mins+' 分钟（按空间/速度估算，非片长）';
 }else est.textContent='';}
