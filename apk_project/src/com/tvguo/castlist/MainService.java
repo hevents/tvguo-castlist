@@ -34,6 +34,10 @@ public class MainService extends Service {
         startForegroundNotify();
         running = true;
 
+        // 0) build 118: 启动 DLNA 发现层（被动 NOTIFY 监听 + 立即解析一次）。
+        //    旧实现硬编码 39620，设备 DLNA 漂到 39630 后 Poller 与 playOnTv 全部静默失效。
+        DlnaLocator.get(getApplicationContext()).start();
+
         // 1) 启动 HTTP 服务线程
         // 复审 P1-2(v3): 改调 webServer.start()——内部把 running 置位与线程创建放进同步块，
         // 避免 stop() 先到时 run() 又把 running 重新置 true 导致僵尸 ServerSocket 占住 18090。
@@ -115,12 +119,13 @@ public class MainService extends Service {
         running = false;
         // CR-03: 旧实现只停 HTTP 服务，从不中断 pollThread。Poller.run() 的退出条件
         // 只有 Thread.currentThread().isInterrupted()，所以服务被 stopService 或
-        // START_STICKY 重建后，旧轮询线程会一直常驻：每 10 秒继续向 127.0.0.1:39620
+        // START_STICKY 重建后，旧轮询线程会一直常驻：每 10 秒继续向 DLNA 端口
         // 发 SOAP、持有旧 WebServer 引用无法回收，并与新实例共享同一个 Store 单例
         // 竞争写入；每重建一次就多一个常驻线程。这里显式中断两个线程。
         if (pollThread != null) pollThread.interrupt();
         if (resumeThread != null) resumeThread.interrupt();
         if (poller != null) poller.stop(); // v10: 标记停止，销毁后不再入库/触发下载
+        DlnaLocator.get(getApplicationContext()).stop(); // build 118: 停 NOTIFY 监听并释放组播锁
         if (webServer != null) webServer.stop();
         super.onDestroy();
     }

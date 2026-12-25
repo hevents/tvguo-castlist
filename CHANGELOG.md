@@ -3,6 +3,28 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 1.8 — 2026-12-25
+
+对应内部构建 build 118~119，versionCode=17 / versionName=1.8（TV 与手机统一）。
+**来源**：电视果系统 DLNA 服务端口从 `39620` 漂移到 `39630`，导致投屏录制静默失效；据此完成「端口自动发现 + 事件驱动」两条链路升级。**不改签名、不加鉴权、写接口仍为 GET + 同源 CSRF 拦截，历次硬禁区全部保持。**
+
+### 🔍 修复：DLNA 端口漂移导致不录视频（build 118）
+- **根因**：`Poller.java` 与 `WebServer.soapDlna()` 均硬编码 `127.0.0.1:39620`，而设备 DLNA 已改到 `39630`；SOAP 连接失败被静默吞异常，每 10 秒空转一次。连带「电视播放」按钮与开机自动重播一并失效。
+- **新增 `DlnaLocator.java` 发现层**：以「被动监听 SSDP NOTIFY（`bind(1900)` + `joinGroup(239.255.255.250)`）」为主，主动 M-SEARCH 与端口探测 `39630/39631/39620/39621` 兜底；解析 `URLBase` + AVTransport service 块内的 `controlURL` / `eventSubURL` 拼绝对地址，发 `GetMediaInfo` 验证；LOCATION 变化即重解析。
+- **`Poller` / `WebServer.soapDlna()` 去硬编码**：统一走 `DlnaLocator`；DLNA 不可达时按 1 分钟节流告警并触发重发现，不再静默失败。
+- **权限**：`AndroidManifest.xml` 增加 `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE`（普通权限，用于组播锁）。
+
+### ⚡ 升级：AVTransport 事件驱动（build 119）
+- **订阅管理**：新增 `SUBSCRIBE` / 到期前 60 秒 `RENEW` / `UNSUBSCRIBE`（裸 socket，实测 `HttpURLConnection` 不支持这些方法），租约 300 秒、断线自动重订阅。
+- **回调入口**：`WebServer` 新增 `NOTIFY /upnp-cb`（限本路径、正文上限 64KB、先回 200 再处理，避免 DLNA 服务重试）。
+- **事件当触发器**：实测设备 `LastChange` **不含 `CurrentTrackURI`**，故收到事件后立即拉 `GetMediaInfo` + `GetPositionInfo`；轮询由 10 秒降为 **60 秒兜底**，并加 1 秒最小间隔防事件连发风暴。
+- **顺带修复 TOUCH 风暴**：`sameSession` 的进度窗口由写死 20 秒（按 10 秒轮询设计）改为「距上次提交的经过秒数 + 20 秒抖动」，进度倒退仍判为重播；事件到入库实测 **181ms**（旧实现最长 10 秒），稳态无无意义的写盘与 SSE 全量刷新。
+
+### 🖥️ 真机验证 / 已知说明
+- 真机 `192.168.0.104` 全链路通过：订阅 299s → 事件触发 `NEW` → 自动下载完成 → 到期前 54s 续订成功；14 路由全 200、徽标 `build 119`、记录数不丢、`/api/resetmobile` 后设备侧手机包 md5 与本地一致。
+- 本机主动 M-SEARCH 在电视果上拿不到自己的回复（服务不回本机源地址），故**被动 NOTIFY + 端口探测**才是主路径。
+- 手机包随本版统一重建（1.8 / 17），**需重新扫码安装**（第 19 次，`http://<电视果IP>:18090/mobile.apk`）。
+
 ## 1.7 — 2026-12-13
 
 对应内部构建 build 113~117，versionCode=16 / versionName=1.7（TV 与手机统一）。

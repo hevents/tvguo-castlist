@@ -55,10 +55,12 @@ public class WebServer implements Runnable {
     static { HTTP_DATE_FMT.setTimeZone(java.util.TimeZone.getTimeZone("GMT")); }
 
     private static final int PORT = 18090;
+    /** build 119: 包内可见，DlnaLocator 拼 UPnP 事件回调地址要用（http://127.0.0.1:18090/upnp-cb） */
+    static final int HTTP_PORT = PORT;
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "117";
+    private static final String BUILD_NO = "119";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -474,9 +476,11 @@ public class WebServer implements Runnable {
 
     /**
      * 让电视果系统播放器播放本机已下载的文件（v10）。
-     * 原理：向本机 DLNA AVTransport (127.0.0.1:39620) 发 SetAVTransportURI，
+     * 原理：向本机 DLNA AVTransport 发 SetAVTransportURI，
      * URI 指向本 HTTP 服务的 /file/xxx（电视果自己拉自己的 18090 端口），再发 Play。
      * 实测 2026-11-24：TVGuoPlayer 的 ijkplayer 能正常打开该 URL 并播放。
+     * build 118: 控制地址改由 {@link DlnaLocator} 发现（旧实现硬编码 39620，
+     * 2026-12-25 实测设备已漂到 39630，导致本方法与 resumeLastPlayed 一并失效）。
      * @return null 表示成功，否则返回错误信息
      */
     public String playOnTv(String name) {
@@ -528,6 +532,11 @@ public class WebServer implements Runnable {
 
     /** 调用本机 DLNA AVTransport SOAP 动作（SetAVTransportURI / Play 等） */
     private String soapDlna(String action, String extraParams) throws IOException {
+        // build 118: 控制地址由 DlnaLocator 发现，不再硬编码 39620
+        String ctrlUrl = DlnaLocator.get(ctx).controlUrl();
+        if (ctrlUrl == null || ctrlUrl.isEmpty()) {
+            throw new IOException("未发现本机 DLNA 服务（端口漂移或服务未就绪）");
+        }
         String body = "<?xml version=\"1.0\"?>"
                 + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                 + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"
@@ -536,8 +545,7 @@ public class WebServer implements Runnable {
                 + "</u:" + action + "></s:Body></s:Envelope>";
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://127.0.0.1:39620/"
-                    + "_urn:schemas-upnp-org:service:AVTransport_control");
+            URL url = new URL(ctrlUrl);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(5000);
@@ -556,6 +564,10 @@ public class WebServer implements Runnable {
             while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
             is.close();
             return new String(baos.toByteArray(), "UTF-8");
+        } catch (IOException e) {
+            // build 118: 失败后让 Locator 下次重新发现（端口可能又漂了）
+            DlnaLocator.get(ctx).invalidate();
+            throw e;
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -2113,8 +2125,11 @@ public class WebServer implements Runnable {
                 } else if ("POST".equals(method)) {
                     // v27: 电脑上传 APK 到电视果
                     routePost(path, query, in);
+                } else if ("NOTIFY".equals(method)) {
+                    // build 119: UPnP 事件回调（本机 DLNA 服务推 LastChange）
+                    routeNotify(path, in);
                 } else {
-                    send("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS, PROPFIND, POST\r\nContent-Length: 0\r\n\r\n");
+                    send("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS, PROPFIND, POST, NOTIFY\r\nContent-Length: 0\r\n\r\n");
                 }
             } catch (LineTooLongException e) {
                 // build 51 (R5): 请求行/头过长 → 431（与审查对象一致的错误语义，但不改 GET 协议）
@@ -2631,6 +2646,55 @@ public class WebServer implements Runnable {
 
             } else {
                 send(page("电视果投屏列表", listHtml()), "text/html; charset=utf-8");
+            }
+        }
+
+        /**
+         * build 119: NOTIFY /upnp-cb — 接收本机 DLNA 服务推送的 UPnP 事件。
+         *
+         * 实测报文（电视果6(428) / DLNA 39630）：
+         *   NOTIFY /upnp-cb HTTP/1.1
+         *   NT: upnp:event / NTS: upnp:propchange / SID: uuid:… / SEQ: n / Content-Length: 742
+         *   正文 <propertyset><property><LastChange>&lt;Event …&gt;…&lt;/Event&gt;</LastChange>
+         *
+         * 事件里**没有** CurrentTrackURI，只有 TransportState / CurrentTrackDuration /
+         * RelativeTimePosition 等 → 只当触发器，转给 DlnaLocator 由 Poller 立即拉一次 GetMediaInfo。
+         *
+         * 必须回 200，否则服务会重试；正文上限 64KB（实测 742B）防止异常大包。
+         */
+        private void routeNotify(String path, InputStream in) throws IOException {
+            if (!path.equals(DlnaLocator.CALLBACK_PATH)) {
+                send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            long len = 0;
+            String cl = headers.get("content-length");
+            try { if (cl != null) len = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
+            if (len < 0 || len > 64L * 1024) {
+                Log.w("CastList", "upnp notify: bad content-length " + cl);
+                send("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            String body = "";
+            if (len > 0) {
+                byte[] buf = new byte[(int) len];
+                int off = 0;
+                while (off < len) {
+                    int n = in.read(buf, off, (int) len - off);
+                    if (n <= 0) break;
+                    off += n;
+                }
+                if (off < len) {
+                    Log.w("CastList", "upnp notify: body truncated " + off + "/" + len);
+                }
+                body = new String(buf, 0, off, "UTF-8");
+            }
+            // 先回 200 再处理：解析异常不能让服务陷入重试
+            send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            try {
+                DlnaLocator.get(ctx).onNotifyBody(body);
+            } catch (Exception e) {
+                Log.w("CastList", "upnp notify handle: " + e.getMessage());
             }
         }
 

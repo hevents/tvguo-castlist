@@ -13,27 +13,41 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.*;
 
 /**
- * DLNA 轮询线程：每 10 秒查一次本机 UPnP AVTransport 服务（127.0.0.1:39620）。
+ * DLNA 轮询线程：每 10 秒查一次本机 UPnP AVTransport 服务。
  * - GetMediaInfo  → CurrentURI（视频直链）
  * - GetPositionInfo → 标题 / 时长 / 封面（元数据是 &lt; 转义的，需反转义）
  * 抓到新 URI 就交给 Store 去重入库。这是 DLNA 订阅在 TV 端落地的简化替代方案。
+ *
+ * build 118: 控制地址不再硬编码 127.0.0.1:39620 —— 2026-12-25 实测设备 DLNA 已漂到 39630，
+ * 硬编码导致每 10 秒静默连死端口（soap 内部吞异常），投屏不再入库也不再下载。
+ * 改由 {@link DlnaLocator} 发现（被动 NOTIFY 为主 + M-SEARCH + 端口探测兜底）。
  */
-public class Poller implements Runnable {
-    private static final String HOST = "127.0.0.1";
-    private static final int PORT = 39620;
-    private static final String CTRL = "/_urn:schemas-upnp-org:service:AVTransport_control";
+public class Poller implements Runnable, DlnaLocator.EventListener {
     private static final String SOAP_ACTION_PREFIX =
             "\"urn:schemas-upnp-org:service:AVTransport:1#%s\"";
+    /** build 119: 事件驱动后，轮询只作兜底（订阅失效 / 丢事件时） */
+    private static final long POLL_FALLBACK_MS = 60000L;
+    /** build 119: 两次 pollOnce 的最小间隔，防止事件连发造成 SOAP 风暴 */
+    private static final long MIN_POLL_GAP_MS = 1000L;
 
     private final Context ctx;
     private final Store store;
     private final WebServer webServer; // v4: 抓到新片时触发自动下载
+    private final DlnaLocator locator; // build 118: DLNA 地址发现
     private final SimpleDateFormat dateFmt =
             new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
     // build 57: 同一个播放会话不要每 10 秒 touch 一次，避免无意义的磁盘写入与 SSE 全量刷新。
     private String lastUri = "";
     private int lastPosSec = -1;
     private long lastFallbackTouch = 0;
+    // build 118: DLNA 不可达时按 1 分钟节流告警，避免每 10 秒刷屏（旧实现完全静默，查不到原因）
+    private long lastUnreachableLog = 0;
+    // build 119: 事件驱动状态
+    private final Object pollLock = new Object();
+    private volatile boolean eventPending = false;
+    private volatile long lastPollMs = 0;
+    private volatile int eventCount = 0;
+    private volatile int pollCount = 0;
     // 复审 P2-1(v3): 同一会话里元数据（标题/时长）可能首轮拿不到。记录本会话已尝试补全次数，
     // 允许有限次（2 次）补全，避免"永久 return 导致记录停在 (无标题)"。换 URI 时重置。
     private int fillAttempts = 0;
@@ -51,29 +65,66 @@ public class Poller implements Runnable {
     }
 
     /** MainService.onDestroy 调用：标记停止，后续 pollOnce 不再入库 */
-    public void stop() { stopping = true; }
+    public void stop() {
+        stopping = true;
+        // build 119: 唤醒可能正阻塞在 pollLock.wait 的轮询线程，让它立刻退出
+        synchronized (pollLock) { pollLock.notifyAll(); }
+    }
 
     public Poller(Context ctx, WebServer webServer) {
         this.ctx = ctx;
         this.store = Store.getInstance(ctx);
         this.webServer = webServer;
+        this.locator = DlnaLocator.get(ctx); // build 118
     }
 
     @Override
     public void run() {
         Log.i("CastList", "Poller started");
+        // build 119: 注册事件监听——收到 DLNA NOTIFY 立即唤醒轮询，不再干等 10 秒
+        locator.setEventListener(this);
         // 首次延迟 3 秒，等服务与网络完全起来
         try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
 
         while (!Thread.currentThread().isInterrupted()) {
             try {
+                // 事件可能连发（SetAVTransportURI + Play 各一条），最小间隔保护避免风暴
+                long gap = System.currentTimeMillis() - lastPollMs;
+                if (lastPollMs > 0 && gap < MIN_POLL_GAP_MS) {
+                    Thread.sleep(MIN_POLL_GAP_MS - gap);
+                }
+                eventPending = false;
                 pollOnce();
+                lastPollMs = System.currentTimeMillis();
+                pollCount++;
+                if (eventCount > 0 && pollCount <= 3) {
+                    // build 119: 前几次确认「事件 → 立即轮询」链路真的生效
+                    Log.i("CastList", "poll #" + pollCount + " done (events=" + eventCount + ")");
+                }
+            } catch (InterruptedException e) {
+                break;
             } catch (Exception e) {
                 Log.w("CastList", "poll error: " + e.getMessage());
             }
-            try { Thread.sleep(10000); } catch (InterruptedException e) { break; }
+            // build 119: 等事件唤醒；没有事件时最多等兜底间隔（60s）再轮询一次。
+            // 旧实现固定 10s 轮询；现在事件是主路径，轮询只作订阅失效/丢事件时的兜底。
+            synchronized (pollLock) {
+                if (!eventPending && !stopping) {
+                    try { pollLock.wait(POLL_FALLBACK_MS); }
+                    catch (InterruptedException e) { break; }
+                }
+            }
         }
         Log.i("CastList", "Poller stopped");
+    }
+
+    /** build 119: DLNA 事件回调（由 DlnaLocator 转发 WebServer 收到的 NOTIFY） */
+    @Override
+    public void onDlnaEvent(String lastChangeXml) {
+        // 事件里没有 CurrentTrackURI（实测），只当触发器——唤醒后 pollOnce 会拉 GetMediaInfo
+        eventPending = true;
+        eventCount++;
+        synchronized (pollLock) { pollLock.notifyAll(); }
     }
 
     /** 轮询一次：取直链 + 元数据 + 入库 */
@@ -116,8 +167,17 @@ public class Poller implements Runnable {
         if (!uri.equals(lastUri)) fillAttempts = 0;
         boolean quietFill = false; // 复审 P2-1(v3): 本轮是否为「同会话仅补全元数据」
         if (uri.equals(lastUri)) {
+            // build 119: 进度窗口改为按「距上次提交的经过时间」放宽。
+            // 旧实现写死 20 秒，是按固定 10 秒轮询设计的；改成事件驱动 + 60 秒兜底后，
+            // 正常播放的进度推进（60s）会超过 20s 被误判成「拖动跳变」，
+            // 导致每次兜底轮询都白 touch 一次（改时间戳 + 落盘 + SSE 全量刷新）。
+            // 现在允许「推进量 ≤ 经过秒数 + 20s 抖动」，进度倒退仍判为重播/拖动。
+            long elapsedSec = lastFallbackTouch > 0
+                    ? (nowMs - lastFallbackTouch) / 1000L : 10L;
+            if (elapsedSec < 0) elapsedSec = 0;
+            if (elapsedSec > 600) elapsedSec = 600; // 长时间无提交后别把窗口放得太大
             boolean sameSession = posSec >= 0 && lastPosSec >= 0
-                    && posSec >= lastPosSec && posSec - lastPosSec <= 20;
+                    && posSec >= lastPosSec && posSec - lastPosSec <= elapsedSec + 20;
             boolean fallbackQuiet = posSec < 0 && nowMs - lastFallbackTouch < 60000L;
             // 复审 P2-7: 同一 URI 且进度连续本身足以判定同一会话，元数据缺失不再作为"必须重复 touch"的理由。
             // 复审 P2-1(v3): 但首轮元数据（标题/时长）可能尚未就绪，永久 return 会让记录停在 (无标题)、
@@ -224,6 +284,12 @@ public class Poller implements Runnable {
         // CR-03: 服务销毁时会中断本线程。SOAP 单次最长可阻塞 4s+4s，
         // 这里先看中断标志，避免销毁后还多跑一整轮网络调用。
         if (Thread.currentThread().isInterrupted()) return "";
+        // build 118: 控制地址由 DlnaLocator 发现，不再硬编码 39620
+        String ctrlUrl = locator.controlUrl();
+        if (ctrlUrl == null || ctrlUrl.isEmpty()) {
+            logUnreachable("locator 未发现 DLNA 服务");
+            return "";
+        }
         String body = "<?xml version=\"1.0\"?>"
                 + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                 + "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"
@@ -231,7 +297,7 @@ public class Poller implements Runnable {
                 + "<InstanceID>0</InstanceID></u:" + action + "></s:Body></s:Envelope>";
         HttpURLConnection conn = null;
         try {
-            URL url = new URL("http://" + HOST + ":" + PORT + CTRL);
+            URL url = new URL(ctrlUrl);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(4000);
@@ -251,9 +317,22 @@ public class Poller implements Runnable {
             is.close();
             return new String(baos.toByteArray(), "UTF-8");
         } catch (Exception e) {
+            // build 118: 旧实现在这里完全静默 —— 端口漂移后每 10 秒空转且无任何日志，
+            // 排查时无从下手。现在按 1 分钟节流告警，并让 Locator 下次重新发现。
+            logUnreachable("soap " + action + " 失败: " + e.getMessage());
+            locator.invalidate();
             return "";
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** build 118: DLNA 不可达告警，按 1 分钟节流 */
+    private void logUnreachable(String msg) {
+        long now = System.currentTimeMillis();
+        if (now - lastUnreachableLog > 60L * 1000) {
+            lastUnreachableLog = now;
+            Log.w("CastList", "poll: DLNA unreachable — " + msg);
         }
     }
 
