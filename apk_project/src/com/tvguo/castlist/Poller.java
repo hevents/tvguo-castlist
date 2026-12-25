@@ -122,9 +122,12 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
     @Override
     public void onDlnaEvent(String lastChangeXml) {
         // 事件里没有 CurrentTrackURI（实测），只当触发器——唤醒后 pollOnce 会拉 GetMediaInfo
-        eventPending = true;
-        eventCount++;
-        synchronized (pollLock) { pollLock.notifyAll(); }
+        // v22: 回调可能由多个 NOTIFY Handler 线程并发进入，计数与唤醒放在同一临界区
+        synchronized (pollLock) {
+            eventPending = true;
+            eventCount++;
+            pollLock.notifyAll();
+        }
     }
 
     /** 轮询一次：取直链 + 元数据 + 入库 */
@@ -231,7 +234,7 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
         boolean isNew = store.add(info);
         if (store.lastAddFailed()) {
             // HHZ.3 S1: 写盘失败已回滚 → **不更新**去重状态，下次轮询必须重试
-            Log.w("CastList", "poll: 入库写盘失败，保留去重状态待重试: " + uri);
+            Log.w("CastList", "poll: 入库写盘失败，保留去重状态待重试: " + uriHash(uri));
             return;
         }
         if (isNew) {
@@ -242,7 +245,7 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
             lastFallbackTouch = nowMs;
             // P2-4B: 局域网投屏只记录不下载
             if (info.optBoolean("lan_only", false)) {
-                Log.i("CastList", "LAN cast #" + info.optInt("id") + " — 只记录不下载: " + uri);
+                Log.i("CastList", "LAN cast #" + info.optInt("id") + " — 只记录不下载: " + uriHash(uri));
             } else if (webServer != null) {
                 String newId = String.valueOf(info.optInt("id"));
                 Log.i("CastList", "auto download triggered for #" + newId);

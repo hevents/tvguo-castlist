@@ -77,6 +77,8 @@ public class DlnaLocator {
     /** 当前监听 socket 的引用：stop() 时 close 掉，让阻塞中的 receive 立即抛异常退出 */
     private volatile MulticastSocket listenSocket;
     private WifiManager.MulticastLock multicastLock;
+    /** v22 P3-3: 监听实例各自持有组播锁，字段读写仅用于 stop() 收尾与所有权判断 */
+    private final Object multicastLockLock = new Object();
 
     // ---- build 119: 事件订阅状态 ----
     /** 本机回调地址（DLNA 服务把 NOTIFY 推到这里，由 WebServer 的 NOTIFY 路由接收） */
@@ -86,6 +88,15 @@ public class DlnaLocator {
     private volatile long subExpireMs = 0;
     private volatile Thread subThread;
     private volatile EventListener eventListener;
+    /** v21 P2-1: 当前 SID 对应的订阅地址；地址变化（服务重启/端口漂移）时旧 SID 作废、立即重订阅 */
+    private volatile String subEventUrl = "";
+    /** v21 P2-1: 订阅线程休眠锁与唤醒序号（等待前快照序号，避免丢失唤醒） */
+    private final Object subLock = new Object();
+    private long subWakeSeq = 0;
+    /** v22 P3-1: 订阅线程代次；stopSubscription() 自增，旧代次线程返回后不得回写任何共享字段 */
+    private long subGen = 0;
+    /** v21 P3-6: 回调去重/计数的临界区锁 */
+    private final Object notifyLock = new Object();
     /** 回调去重：同一份 LastChange 不重复触发（服务可能重推） */
     private volatile String lastEventKey = "";
     private volatile long lastEventMs = 0;
@@ -109,9 +120,15 @@ public class DlnaLocator {
      */
     public void start() {
         // START_STICKY 重建时旧线程可能还没退出：先让它收尾，避免两个监听线程同时抢 1900
-        if (notifyThread != null && notifyThread.isAlive()) {
+        // v21 P3-7: 同时检查旧订阅线程——stop() 会清空 subThread 引用并中断旧线程，
+        // 后续 startSubscription() 总是能创建新线程，不再因旧 subThread 仍 isAlive 而跳过。
+        Thread oldNotify = notifyThread;
+        Thread oldSub = subThread;
+        if ((oldNotify != null && oldNotify.isAlive()) || (oldSub != null && oldSub.isAlive())) {
             stop();
-            try { notifyThread.join(2000); } catch (InterruptedException e) { /* ignore */ }
+            if (oldNotify != null) {
+                try { oldNotify.join(2000); } catch (InterruptedException e) { /* ignore */ }
+            }
         }
         stopping = false;
         // 立即解析一次：NOTIFY 可能几十秒才来，开机不能干等
@@ -142,18 +159,36 @@ public class DlnaLocator {
         if (ms != null) {
             try { ms.close(); } catch (Exception e) { /* ignore */ }
         }
-        releaseMulticastLock();
+        WifiManager.MulticastLock lk;
+        synchronized (multicastLockLock) {
+            lk = multicastLock;
+            multicastLock = null;
+        }
+        releaseMulticastLock(lk);
         stopSubscription();
     }
 
     /** 调用方（Poller / soapDlna）连续失败时调用，下次访问触发重新发现 */
     public void invalidate() {
-        controlUrl = null;
-        eventSubUrl = null;
-        port = -1;
-        // build 119: 地址变了，旧订阅必然失效，让订阅线程重新订阅
-        sid = "";
-        subExpireMs = 0;
+        String oldSid;
+        String oldEvt;
+        synchronized (subLock) {
+            oldSid = sid;
+            String ep = eventSubUrl;
+            oldEvt = (subEventUrl != null && !subEventUrl.isEmpty()) ? subEventUrl : ep;
+            controlUrl = null;
+            eventSubUrl = null;
+            port = -1;
+            // build 119: 地址变了，旧订阅必然失效，让订阅线程重新订阅
+            sid = "";
+            subExpireMs = 0;
+            subEventUrl = "";
+            // v21 P2-1: 必须唤醒休眠中的订阅线程（否则最长 240s 无事件、只剩 60s 兜底轮询）
+            subWakeSeq++;
+            subLock.notifyAll();
+        }
+        // v22 P3-2: 丢弃 SID 前先异步 UNSUBSCRIBE，避免每次 SOAP 瞬态失败都在服务端留下孤儿订阅
+        unsubscribeAsync(oldSid, oldEvt);
     }
 
     /** build 119: 注册事件监听者（Poller 注册后，收到 NOTIFY 会被回调） */
@@ -317,6 +352,8 @@ public class DlnaLocator {
             this.controlUrl = ctrl;
             this.eventSubUrl = evt;
             try { this.port = new URL(ctrl).getPort(); } catch (Exception e) { this.port = -1; }
+            // v21 P2-1: 解析出新地址后立即唤醒订阅线程（首次订阅 / 服务重启或端口漂移后重订阅）
+            wakeSubscription();
             return true;
         } catch (Exception e) {
             return false;
@@ -384,8 +421,9 @@ public class DlnaLocator {
         Log.i(TAG, "locator: NOTIFY listener started");
         while (!stopping && !Thread.currentThread().isInterrupted()) {
             MulticastSocket ms = null;
+            WifiManager.MulticastLock lk = null;
             try {
-                acquireMulticastLock();
+                lk = acquireMulticastLock();
                 ms = new MulticastSocket(null);
                 ms.setReuseAddress(true);   // 必须先于 bind：本机 DLNA 服务已占 :::1900
                 ms.bind(new InetSocketAddress(SSDP_PORT));
@@ -418,11 +456,12 @@ public class DlnaLocator {
             } catch (Exception e) {
                 if (!stopping) Log.w(TAG, "locator NOTIFY loop error: " + e);
             } finally {
-                listenSocket = null;
+                // v22 P3-3: 只清理本线程持有的对象；快速 stop/start 后旧线程退出不得清掉新监听器的状态
+                if (listenSocket == ms) listenSocket = null;
                 if (ms != null) {
                     try { ms.close(); } catch (Exception e) { /* ignore */ }
                 }
-                releaseMulticastLock();
+                releaseMulticastLock(lk);
             }
             if (stopping) break;
             // 绑定失败（端口被独占等）退避后重试
@@ -432,25 +471,30 @@ public class DlnaLocator {
     }
 
     /** WiFi 场景下不加 MulticastLock 会收不到组播包（有线 eth1 实测不需要，但保持兼容） */
-    private void acquireMulticastLock() {
+    private WifiManager.MulticastLock acquireMulticastLock() {
         try {
-            if (multicastLock != null) return;
             WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
-            if (wm == null) return;
+            if (wm == null) return null;
             WifiManager.MulticastLock lk = wm.createMulticastLock("castlist-ssdp");
             lk.setReferenceCounted(false);
             lk.acquire();
-            multicastLock = lk;
+            synchronized (multicastLockLock) { multicastLock = lk; }
+            return lk;
         } catch (Throwable t) {
             // 无权限或无 WiFi 服务时忽略——有线环境不需要锁
+            return null;
         }
     }
 
-    private void releaseMulticastLock() {
+    /** v22 P3-3: 只释放调用方自己获取的那把锁；共享字段仅在仍指向它时清空 */
+    private void releaseMulticastLock(WifiManager.MulticastLock lk) {
+        if (lk == null) return;
         try {
-            if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+            if (lk.isHeld()) lk.release();
         } catch (Throwable t) { /* ignore */ }
-        multicastLock = null;
+        synchronized (multicastLockLock) {
+            if (multicastLock == lk) multicastLock = null;
+        }
     }
 
     /** 选一个 up 且支持组播的非回环网卡（实测设备只有 eth1 up） */
@@ -564,111 +608,255 @@ public class DlnaLocator {
     private void startSubscription() {
         Thread t = subThread;
         if (t != null && t.isAlive()) return;
-        subThread = new Thread(new Runnable() {
+        synchronized (subLock) {
+            subEventUrl = "";
+            subGen++; // v22 P3-1: 新订阅线程代次
+            subWakeSeq++;
+            subLock.notifyAll();
+        }
+        Thread nt = new Thread(new Runnable() {
             @Override public void run() { subscriptionLoop(); }
         }, "castlist-sub");
-        subThread.setDaemon(true);
-        subThread.start();
+        nt.setDaemon(true);
+        subThread = nt;
+        nt.start();
     }
 
     private void stopSubscription() {
         Thread t = subThread;
+        String oldSid;
+        String oldEvt;
+        synchronized (subLock) {
+            String ep = eventSubUrl;
+            oldSid = sid;
+            oldEvt = (subEventUrl != null && !subEventUrl.isEmpty()) ? subEventUrl : ep;
+            subThread = null; // v21 P3-7: 脱离引用，后续 startSubscription() 总能新建线程
+            subEventUrl = "";
+            sid = "";
+            subExpireMs = 0;
+            subGen++; // v22 P3-1: 旧订阅线程代次作废，返回后不得回写共享字段
+            subWakeSeq++; // 唤醒阻塞在 subWait 的订阅线程
+            subLock.notifyAll();
+        }
         if (t != null) t.interrupt();
-        // 尽力退订：失败无所谓，租约 300s 到期后服务自己会清
-        try { unsubscribe(); } catch (Exception e) { /* ignore */ }
-        sid = "";
-        subExpireMs = 0;
+        // v21 P3-2 / v22 P3-2: 退订改到后台线程（裸 socket 最坏阻塞数秒），onDestroy 主线程立即返回；
+        // 失败无所谓，租约 300s 到期后服务自己会清。
+        unsubscribeAsync(oldSid, oldEvt);
+    }
+
+    /**
+     * v22 P3-2: 异步退订旧 SID。SID 与订阅地址由调用方先捕获并清共享字段，本方法只发后台请求。
+     * 日志按实际响应区分（不再无条件打印 unsubscribed）。
+     */
+    private void unsubscribeAsync(final String oldSid, final String evt) {
+        if (oldSid == null || oldSid.isEmpty() || evt == null || evt.isEmpty()) return;
+        try {
+            Thread u = new Thread(new Runnable() {
+                @Override public void run() {
+                    String resp = rawEventRequest(evt, "UNSUBSCRIBE", "SID: " + oldSid + "\r\n");
+                    if (resp == null || resp.isEmpty()) {
+                        Log.w(TAG, "locator: unsubscribe no response (lease will expire)");
+                    } else if (!firstLine(resp).contains(" 200")) {
+                        Log.w(TAG, "locator: unsubscribe rejected: " + firstLine(resp));
+                    } else {
+                        Log.i(TAG, "locator: unsubscribed");
+                    }
+                }
+            }, "castlist-unsub");
+            u.setDaemon(true);
+            u.start();
+        } catch (Throwable th) {
+            Log.w(TAG, "locator: async unsubscribe spawn failed: " + th);
+        }
+    }
+
+    /** 订阅线程是否应放弃当前动作（stop 后旧线程带中断标志，不能把新 SID 写回共享字段） */
+    private boolean subAborted() {
+        return stopping || Thread.currentThread().isInterrupted();
+    }
+
+    /** v22 P3-1: 当前订阅线程代次（与 subLock 同锁读写） */
+    private long subGenSnapshot() {
+        synchronized (subLock) { return subGen; }
+    }
+
+    /** 增加唤醒序号并通知所有等待者；由 invalidate()/resolveFromLocation()/stop() 调用 */
+    private void bumpSubWake() {
+        synchronized (subLock) {
+            subWakeSeq++;
+            subLock.notifyAll();
+        }
+    }
+
+    /** 唤醒订阅线程；stopping 期间由 stop() 收尾，不再触发重订阅 */
+    private void wakeSubscription() {
+        if (!stopping) bumpSubWake();
+    }
+
+    /** 订阅线程可被提前唤醒的休眠。seq 为进入临界区前快照的唤醒序号，变化即提前返回重新判断。 */
+    private void subWait(long ms, long seq) {
+        long end = System.currentTimeMillis() + ms;
+        synchronized (subLock) {
+            while (!stopping && !Thread.currentThread().isInterrupted() && subWakeSeq == seq) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) break;
+                try {
+                    subLock.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
     }
 
     private void subscriptionLoop() {
         Log.i(TAG, "locator: subscription thread started");
         while (!stopping && !Thread.currentThread().isInterrupted()) {
+            long seq;
+            long gen;
+            synchronized (subLock) {
+                gen = subGen;
+                seq = subWakeSeq;
+            }
             try {
                 String evt = eventSubUrl();
+                // v22 P3-1: 旧代次（已被 stopSubscription 替换）立即退出，不碰任何共享字段
+                if (gen != subGenSnapshot()) break;
                 if (evt == null || evt.isEmpty()) {
-                    // 还没发现 DLNA（或已被 invalidate），等下一轮
-                    sleepQuiet(5000);
+                    // 还没发现 DLNA（或已被 invalidate），等下一轮或被唤醒
+                    subWait(5000L, seq);
                     continue;
                 }
                 long now = System.currentTimeMillis();
+                boolean urlChanged = !evt.equals(subEventUrl);
                 // build 119: 必须在**到期前**续订。旧写法是 `now >= subExpireMs`（过期才续），
                 // 会导致最后 60s 每 5s 空转一次，且真过期那一刻到续订成功之间有断档窗口。
-                if (sid.isEmpty()) {
-                    subscribe(evt);
+                // v21 P2-1: 订阅地址变化（服务重启/端口漂移）时旧 SID 必然失效，立即重新 SUBSCRIBE，
+                // 不再等最长 240s 的休眠到期。
+                if (sid.isEmpty() || urlChanged) {
+                    String oldSid = sid;
+                    String oldEvt = subEventUrl;
+                    synchronized (subLock) {
+                        if (gen != subGen) break;
+                        sid = "";
+                        subExpireMs = 0; // 订阅失败时等待落在 5s 重试分支，不沿用旧租约
+                        subEventUrl = "";
+                    }
+                    // v22 P3-2: 地址变化/重订前先异步退订旧 SID，避免服务端孤儿订阅
+                    unsubscribeAsync(oldSid, oldEvt);
+                    subscribe(evt, gen);
                 } else if (now >= subExpireMs - RENEW_AHEAD_MS) {
-                    renew(evt);
+                    renew(evt, gen);
                 }
-                // 睡到「该续订的时刻」；租约未知时按 240s
+                // v22 P3-1: 调用返回后若代次已变，立即退出，不再读写任何共享字段
+                if (gen != subGenSnapshot()) break;
+                // 睡到「该续订的时刻」；租约未知/订阅失败时按 5s 快速重试
                 long waitMs = subExpireMs - RENEW_AHEAD_MS - System.currentTimeMillis();
                 if (waitMs < 5000L) waitMs = 5000L;
                 if (waitMs > 240000L) waitMs = 240000L;
-                sleepQuiet(waitMs);
+                subWait(waitMs, seq);
             } catch (Exception e) {
                 if (!stopping) Log.w(TAG, "locator subscription loop error: " + e);
-                sleepQuiet(5000);
+                subWait(5000L, seq);
             }
-            // sleepQuiet 被打断时会重新置位中断标志，这里再确认一次让线程及时退出
+            // subWait 被打断时会重新置位中断标志，这里再确认一次让线程及时退出
             if (Thread.currentThread().isInterrupted()) break;
+            // v22 P3-1: 即使中断标志被清掉，代次作废的旧线程也不得继续循环
+            if (gen != subGenSnapshot()) break;
         }
         Log.i(TAG, "locator: subscription thread stopped");
     }
 
-    private static void sleepQuiet(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /** 首次订阅：带 CALLBACK + NT；成功后记录 SID 与租约 */
-    private void subscribe(String evtUrl) {
+    /**
+     * 首次订阅：带 CALLBACK + NT；成功后记录 SID / 租约 / subEventUrl。
+     * v22 P3-1: 只有本次调用在代次未变时成功才写共享字段；旧代次拿到的新 SID 顺手退订。
+     * @return 本次订阅结果是否被采纳
+     */
+    private boolean subscribe(String evtUrl, long gen) {
         String callback = "http://127.0.0.1:" + WebServer.HTTP_PORT + CALLBACK_PATH;
         String resp = rawEventRequest(evtUrl, "SUBSCRIBE",
                 "CALLBACK: <" + callback + ">\r\n"
                         + "NT: upnp:event\r\n"
                         + "TIMEOUT: Second-300\r\n");
+        boolean aborted = subAborted() || gen != subGenSnapshot();
         if (resp == null || resp.isEmpty()) {
-            Log.w(TAG, "locator: SUBSCRIBE no response");
-            return;
+            if (!aborted) Log.w(TAG, "locator: SUBSCRIBE no response");
+            return false;
         }
         String newSid = headerOf(resp, "SID");
         if (newSid.isEmpty()) {
-            Log.w(TAG, "locator: SUBSCRIBE rejected: " + firstLine(resp));
-            return;
+            if (!aborted) Log.w(TAG, "locator: SUBSCRIBE rejected: " + firstLine(resp));
+            return false;
         }
-        sid = newSid;
-        subExpireMs = System.currentTimeMillis() + parseTimeoutMs(resp, 300);
-        Log.i(TAG, "locator: subscribed, timeout="
-                + (subExpireMs - System.currentTimeMillis()) / 1000 + "s");
+        long exp = System.currentTimeMillis() + parseTimeoutMs(resp, 300);
+        boolean accepted = false;
+        synchronized (subLock) {
+            if (gen == subGen && !stopping && !Thread.currentThread().isInterrupted()) {
+                sid = newSid;
+                subExpireMs = exp;
+                subEventUrl = evtUrl;
+                accepted = true;
+            }
+        }
+        if (accepted) {
+            Log.i(TAG, "locator: subscribed, timeout="
+                    + (exp - System.currentTimeMillis()) / 1000 + "s");
+            return true;
+        }
+        // stop 后旧线程不得把新 SID 写回共享字段；已成功的服务端订阅顺手退订，避免孤儿
+        unsubscribeAsync(newSid, evtUrl);
+        return false;
     }
 
-    /** 续订：带 SID，不带 CALLBACK/NT */
-    private void renew(String evtUrl) {
+    /**
+     * 续订：带 SID，不带 CALLBACK/NT。
+     * v22 P3-1: 返回本次调用是否被采纳；失败时仅在代次未变时清 SID 触发重订阅。
+     */
+    private boolean renew(String evtUrl, long gen) {
+        String curSid;
+        synchronized (subLock) {
+            if (gen != subGen) return false;
+            curSid = sid;
+        }
         String resp = rawEventRequest(evtUrl, "SUBSCRIBE",
-                "SID: " + sid + "\r\nTIMEOUT: Second-300\r\n");
+                "SID: " + curSid + "\r\nTIMEOUT: Second-300\r\n");
+        boolean aborted = subAborted() || gen != subGenSnapshot();
+        if (aborted) return false;
         if (resp == null || resp.isEmpty()) {
             Log.w(TAG, "locator: renew no response — will resubscribe");
-            sid = "";
-            return;
+            synchronized (subLock) {
+                if (gen == subGen) { sid = ""; subExpireMs = 0; }
+            }
+            return false;
         }
         String newSid = headerOf(resp, "SID");
         if (newSid.isEmpty()) {
             // 服务不认这个 SID 了（重启/超时），清掉重新订阅
             Log.w(TAG, "locator: renew rejected (" + firstLine(resp) + ") — resubscribe");
-            sid = "";
-            return;
+            synchronized (subLock) {
+                if (gen == subGen) { sid = ""; subExpireMs = 0; }
+            }
+            return false;
         }
-        sid = newSid;
-        subExpireMs = System.currentTimeMillis() + parseTimeoutMs(resp, 300);
-        Log.i(TAG, "locator: renewed, timeout="
-                + (subExpireMs - System.currentTimeMillis()) / 1000 + "s");
-    }
-
-    private void unsubscribe() {
-        String s = sid;
-        String evt = eventSubUrl;
-        if (s.isEmpty() || evt == null || evt.isEmpty()) return;
-        rawEventRequest(evt, "UNSUBSCRIBE", "SID: " + s + "\r\n");
-        Log.i(TAG, "locator: unsubscribed");
+        long exp = System.currentTimeMillis() + parseTimeoutMs(resp, 300);
+        boolean accepted = false;
+        synchronized (subLock) {
+            if (gen == subGen && !stopping && !Thread.currentThread().isInterrupted()) {
+                sid = newSid;
+                subExpireMs = exp;
+                subEventUrl = evtUrl;
+                accepted = true;
+            }
+        }
+        if (accepted) {
+            Log.i(TAG, "locator: renewed, timeout="
+                    + (exp - System.currentTimeMillis()) / 1000 + "s");
+            return true;
+        }
+        // 代次已变：旧 SID 由 stop/invalidate 路径负责退订；仅当服务端换了新 SID 时退订它
+        if (!newSid.equals(curSid)) unsubscribeAsync(newSid, evtUrl);
+        return false;
     }
 
     /**
@@ -681,8 +869,8 @@ public class DlnaLocator {
             URL u = new URL(evtUrl);
             int p = u.getPort() > 0 ? u.getPort() : 80;
             sock = new Socket();
-            sock.connect(new InetSocketAddress(u.getHost(), p), 4000);
-            sock.setSoTimeout(5000);
+            sock.connect(new InetSocketAddress(u.getHost(), p), 2000);
+            sock.setSoTimeout(1500);
             String req = method + " " + u.getPath() + " HTTP/1.1\r\n"
                     + "HOST: " + u.getHost() + ":" + p + "\r\n"
                     + extraHeaders + "\r\n";
@@ -697,9 +885,11 @@ public class DlnaLocator {
                 while ((n = is.read(buf)) > 0) {
                     bo.write(buf, 0, n);
                     if (bo.size() > 8192) break;
+                    // 服务回完响应头常不关连接（实测如此）：读到空行即返回，不再白等读超时
+                    if (headersComplete(bo)) break;
                 }
             } catch (SocketTimeoutException e) {
-                // 服务回完头就挂住是常态（实测如此），已读到的内容足够解析 SID
+                // 超时后已读到的内容足够解析 SID
             }
             return new String(bo.toByteArray(), "UTF-8");
         } catch (Exception e) {
@@ -709,6 +899,14 @@ public class DlnaLocator {
                 try { sock.close(); } catch (Exception e) { /* ignore */ }
             }
         }
+    }
+
+    /** 已读字节是否以 HTTP 头结束符 CRLFCRLF 收尾 */
+    private static boolean headersComplete(ByteArrayOutputStream bo) {
+        byte[] b = bo.toByteArray();
+        int n = b.length;
+        return n >= 4 && b[n - 4] == '\r' && b[n - 3] == '\n'
+                && b[n - 2] == '\r' && b[n - 1] == '\n';
     }
 
     /** 解析 `TIMEOUT: Second-300`，返回毫秒；解析失败用默认值 */
@@ -746,16 +944,22 @@ public class DlnaLocator {
                 .replace("&quot;", "\"").replace("&apos;", "'")
                 .replace("&amp;", "&");
         // 去重：服务可能重推同一份事件；1 秒内相同内容只触发一次
-        long now = System.currentTimeMillis();
-        String key = ev.length() > 200 ? ev.substring(0, 200) : ev;
-        if (key.equals(lastEventKey) && now - lastEventMs < 1000) return;
-        lastEventKey = key;
-        lastEventMs = now;
-        // build 119: 事件计数 + 关键状态，便于确认事件链路真的通了（排查「订阅成功但没反应」）
-        eventCount++;
-        String state = attrOf(ev, "TransportState");
-        Log.i(TAG, "locator: event #" + eventCount + " state=" + (state.isEmpty() ? "?" : state)
-                + " listener=" + (l == null ? "null" : "ok"));
+        // v21 P3-6: 并发 NOTIFY 由不同 Handler 线程调用，判断与计数必须原子，避免重复派发/少计
+        String state;
+        int count;
+        synchronized (notifyLock) {
+            long now = System.currentTimeMillis();
+            String key = ev.length() > 200 ? ev.substring(0, 200) : ev;
+            if (key.equals(lastEventKey) && now - lastEventMs < 1000) return;
+            lastEventKey = key;
+            lastEventMs = now;
+            // build 119: 事件计数 + 关键状态，便于确认事件链路真的通了（排查「订阅成功但没反应」）
+            eventCount++;
+            count = eventCount;
+            state = attrOf(ev, "TransportState");
+        }
+        Log.i(TAG, "locator: event #" + count + " state=" + (state.isEmpty() ? "?" : state)
+                + " listener=ok");
         try {
             l.onDlnaEvent(ev);
         } catch (Throwable t) {

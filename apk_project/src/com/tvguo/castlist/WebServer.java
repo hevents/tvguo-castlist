@@ -60,7 +60,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "119";
+    private static final String BUILD_NO = "120";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -699,6 +699,8 @@ public class WebServer implements Runnable {
                                 return;
                             }
                             publishFile(out, finalOut);
+                            // v21 P3-4: 发布后最终校验，关闭「检查通过 → 发布」与删除记录之间的 TOCTOU
+                            if (discardIfOrphaned(id, j, finalOut)) return;
                             JSONObject done = new JSONObject();
                             done.put("status", "done");
                             done.put("file", fname);
@@ -732,6 +734,8 @@ public class WebServer implements Runnable {
                             return;
                         }
                         publishFile(out, finalOut);
+                        // v21 P3-4: 发布后最终校验，记录已删/任务取消则回收刚发布的正式文件
+                        if (discardIfOrphaned(id, j, finalOut)) return;
 
                         // v6 P2-7: 远端长度未知且无法确认完整性时，只把状态标为 partial，
                         // 绝不显示「完成」。文件仍已发布（requireNonEmpty 已保证非空），
@@ -797,6 +801,19 @@ public class WebServer implements Runnable {
     private boolean downloadOrphaned(String id, JSONObject job) {
         if (jobCanceled(job)) return true;
         try { return store.find(id) == null; } catch (Exception e) { return false; }
+    }
+
+    /** v21 P3-4: publishFile() 成功后复核记录/任务仍存在；否则删除刚发布的正式文件并移除任务，
+     *  避免「删除记录 + 删文件」与「下载完成发布」交错时留下无记录的孤儿片。 */
+    private boolean discardIfOrphaned(String id, JSONObject job, File finalOut) {
+        if (!downloadOrphaned(id, job)) return false;
+        if (finalOut.exists() && !finalOut.delete()) {
+            Log.w("CastList", "orphan published file delete failed: " + finalOut.getName());
+        }
+        jobs.remove(id);
+        Log.w("CastList", "record gone / canceled after publish, orphan removed: #" + id
+                + " " + finalOut.getName());
+        return true;
     }
 
     /** v20 P2-2b: 删除/清理前先给在途任务打取消标记（线程在下个读循环退出，不再发布孤儿）。 */
@@ -1677,6 +1694,8 @@ public class WebServer implements Runnable {
     private long downloadHls(String masterUrl, File out, String taskId, JSONObject job) throws IOException {
         String text = httpGetText(masterUrl);
         if (text == null || text.trim().isEmpty()) throw new IOException("m3u8 为空");
+        // v21 P3-1: httpGetText 现在把 HTTP 4xx/5xx、超时、超限等真实原因以 IOException 抛出，
+        // 不再被内部 catch-all 吞成 null 后统一报「m3u8 为空」。
         // v20 P3-3: master 里的 #EXT-X-SESSION-KEY 不会出现在 variant 文本中，必须在原始文本上先拦；
         // 否则选到同密钥的变体后 text.contains("#EXT-X-KEY") 不成立，加密流被当明文拼接成坏片。
         if (text.contains("#EXT-X-SESSION-KEY")) {
@@ -1696,7 +1715,7 @@ public class WebServer implements Runnable {
             if (first == null) throw new IOException("master playlist 无变体");
             mediaUrl = resolveUrl(masterUrl, first);
             text = httpGetText(mediaUrl);
-            if (text == null) throw new IOException("变体 playlist 拉取失败");
+            if (text == null || text.trim().isEmpty()) throw new IOException("变体 playlist 为空");
         }
         if (text.contains("#EXT-X-KEY")) throw new IOException("加密 HLS(EXT-X-KEY) 暂不支持");
         // v18 P2-5: fMP4 / BYTERANGE 明确拒绝——init 段藏在 #EXT-X-MAP 里、BYTERANGE 会把整文件重复下载，
@@ -1830,18 +1849,19 @@ public class WebServer implements Runnable {
         return total;
     }
 
-    /** HTTP GET 文本（m3u8），失败返回 null */
-    private String httpGetText(String url) {
+    /** HTTP GET 文本（m3u8）。v21 P3-1: 失败抛 IOException 并保留真实原因（HTTP 状态码/超时/超限），
+     *  不再吞成 null 让上层统一误报「m3u8 为空」。 */
+    private String httpGetText(String url) throws IOException {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(10000);
             c.setReadTimeout(10000);
             c.setRequestProperty("User-Agent", "Mozilla/5.0");
-            if (c.getResponseCode() >= 400) {
-                // v18 P3-3: 404/5xx 报真实状态码，不再统一吞成「m3u8 为空」——直链过期(403)/源站 404/真空可区分
-                try { c.getInputStream().close(); } catch (Exception ignored) {}
-                throw new IOException("m3u8 拉取失败: HTTP " + c.getResponseCode());
+            int code = c.getResponseCode();
+            if (code >= 400) {
+                // v18 P3-3: 404/5xx 报真实状态码——直链过期(403)/源站 404/真空可区分
+                throw new IOException("m3u8 拉取失败: HTTP " + code);
             }
             InputStream is = c.getInputStream();
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -1850,12 +1870,17 @@ public class WebServer implements Runnable {
             while ((n = is.read(b)) > 0) {
                 baos.write(b, 0, n);
                 // P3-13b: 2MB 上限，防错误源/恶意 m3u8 把内存打满；超限直接失败
-                if (baos.size() > 2L * 1024 * 1024) { try { is.close(); } catch (Exception ignored) {} return null; }
+                if (baos.size() > 2L * 1024 * 1024) {
+                    try { is.close(); } catch (Exception ignored) {}
+                    throw new IOException("m3u8 过大（超过 2MB 上限）");
+                }
             }
             is.close();
             return new String(baos.toByteArray(), "UTF-8");
+        } catch (IOException e) {
+            throw e;
         } catch (Exception e) {
-            return null;
+            throw new IOException("m3u8 拉取失败: " + e.getMessage());
         } finally {
             if (c != null) c.disconnect();
         }
@@ -3247,6 +3272,7 @@ public class WebServer implements Runnable {
             // v20 P2-2b: 服务中计数——ensureSpace() 不得删正在播放/下载的文件
             String serveName = f.getName();
             servingFiles.add(serveName);
+            RandomAccessFile raf = null;
             try {
             // inline=1 时浏览器内联播放（/play/ 页用）；否则 attachment 触发下载
             String disp = "1".equals(param(query, "inline")) ? "inline" : "attachment";
@@ -3267,7 +3293,7 @@ public class WebServer implements Runnable {
             OutputStream os = socket.getOutputStream();
             os.write(head.toString().getBytes("UTF-8"));
             if (headOnly) return; // 复审 P2-1: HEAD /file/xxx 返回头（含正确 Content-Length/Range），不传正文
-            RandomAccessFile raf = new RandomAccessFile(f, "r");
+            raf = new RandomAccessFile(f, "r");
             raf.seek(start);
             byte[] buf = new byte[262144];
             long left = length;
@@ -3277,8 +3303,13 @@ public class WebServer implements Runnable {
                 os.write(buf, 0, n);
                 left -= n;
             }
-            raf.close();
-            } finally { servingFiles.remove(serveName); }
+            } finally {
+                // v21 P3-3: 客户端中断/写失败也必须关闭 RandomAccessFile，避免泄漏 fd 与 inode 引用
+                if (raf != null) {
+                    try { raf.close(); } catch (Exception ignored) {}
+                }
+                servingFiles.remove(serveName);
+            }
         }
 
         // ===== v41 安全：CSRF 防护 =====

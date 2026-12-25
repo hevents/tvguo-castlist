@@ -5,8 +5,12 @@
     android:versionCode="17"
     android:versionName="1.8">
 
-    <!-- 局域网 HTTP + 访问本机 DLNA(127.0.0.1:39620) + 下载视频 -->
+    <!-- 局域网 HTTP + 访问本机 DLNA + 下载视频 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- build 118: SSDP 发现需要收组播包（WiFi 场景不加 MulticastLock 会被网卡过滤；
+         有线 eth1 实测不需要，但保持兼容）。两个都是普通权限，无需运行时授权。 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- v27: 允许安装电脑上传的 APK（电视果已用 adb appops allow 授权） -->
