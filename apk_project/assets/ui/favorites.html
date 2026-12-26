@@ -1,11 +1,16 @@
 <h2>⭐ 收藏列表 <span class="pill fav" id="favCount">{{FAV_COUNT}} 条</span></h2>
-<div class="bar2">收藏的视频<b>不会被自动清理</b>。如有需要可在管理页手动删除。收藏状态重启后保留，卸载 TV 版将删除应用数据。</div>
 <!-- build 85: 卡片流与「播放列表 / 管理已下载」统一（原为 table 表格）。
      共用 .clips/.clip/.clip-info/.clip-actions 结构与 panel.css 样式。 -->
+<!-- build 121: 批量下载到电脑——下发脚本，双击后从 WebDAV 拉取收藏到脚本所在目录；
+     build 123: 与收藏规则说明合并进同一提示条，不再被排序栏隔开。 -->
+<div class="bar2">收藏的视频<b>不会被自动清理</b>。如有需要可在管理页手动删除。收藏状态重启后保留，卸载 TV 版将删除应用数据。
+<div style="margin-top:8px">💾 <b>批量下载到电脑</b>：<a class="btn" href="/api/favpack">⬇ 下载脚本</a>
+解压后双击 <b>收藏视频下载.bat</b>，自动把收藏的视频拉到脚本所在目录；有进度，已存在的自动跳过，中断可续传。</div></div>
 <div class="toolbar">排序：
 <a href="#" class="on" onclick="return favSort(this)" data-s="favdate" title="再点一次切换正序/倒序">按收藏时间 <span class="sdir">↓</span></a>
 <a href="#" onclick="return favSort(this)" data-s="name" title="再点一次切换正序/倒序">按文件名 <span class="sdir">↑</span></a>
-</div><section id="favList" class="clips loading" aria-label="收藏的视频">加载中…</section>
+</div>
+<section id="favList" class="clips loading" aria-label="收藏的视频">加载中…</section>
 <script>
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}

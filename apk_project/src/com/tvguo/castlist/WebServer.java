@@ -24,6 +24,8 @@ import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.regex.*;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * 局域网 HTTP 服务（纯 ServerSocket 实现，零第三方依赖）。
@@ -60,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "120";
+    private static final String BUILD_NO = "126";
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -674,7 +676,13 @@ public class WebServer implements Runnable {
                         File out = new File(dlDir, fname + ".part." + id);
 
                         // v12: HLS 分片流 → 单独走 m3u8 合并逻辑（传 id 做临时文件名，防同标题并发冲突）
-                        if (url.toLowerCase(Locale.US).contains("m3u8")) {
+                        // build 125: HLS 判定只看 URL 路径部分（去掉 ?query）。原实现对整个 URL contains("m3u8")，
+                        // 会把 query 里 base64 参数恰好含 "M3U8" 子串的普通 mp4 直链误判为 HLS（实测西瓜 rc= 参数命中，
+                        // 把 241MB mp4 当 m3u8 文本读 → 撞 2MB 上限报「m3u8 过大」）。去 query 后路径含 m3u8 才走 HLS。
+                        String urlPath = url;
+                        int urlQuery = urlPath.indexOf('?');
+                        if (urlQuery >= 0) urlPath = urlPath.substring(0, urlQuery);
+                        if (urlPath.toLowerCase(Locale.US).contains("m3u8")) {
                             long size = downloadHls(url, out, id, j);
                             requireNonEmpty(out, size);
                             // v20 P2-2b: 记录已被删除 / 任务已取消 → 不发布孤儿文件
@@ -2414,6 +2422,10 @@ public class WebServer implements Runnable {
                 // v18: 收藏记录列表（JSON），供收藏页排序展示
                 sendJson(favoritesJson(param(query, "sort")).toString());
 
+            } else if (path.equals("/api/favpack")) {
+                // build 121: 收藏批量下载脚本包（zip = bat 启动器 + favpull.ps1，内嵌当前访问地址）
+                sendFavPack();
+
             } else if (path.equals("/api/files")) {
                 // v18: 已下载文件清单（含收藏标记），供管理页按名称/大小/日期排序
                 sendJson(filesJson(param(query, "sort")).toString());
@@ -3398,9 +3410,17 @@ public class WebServer implements Runnable {
             addr = addr.replace("%25", "%"); // 浏览器把 IPv6 scope 的 % 编成 %25
             int pct = addr.indexOf('%');
             if (pct > 0) addr = addr.substring(0, pct); // 剥离 scope 再比较
-            if ("localhost".equals(addr) || "127.0.0.1".equals(addr) || "::1".equals(addr)) return false;
+            return !isLocalDeviceHost(addr); // build 124: 身份判定抽成共用方法（sendFavPack 防注入复用）
+        }
+
+        /** build 124 (P3-1): addr 已去端口、去 scope。判定是否为本机合法身份
+         *  （回环 / HOST_ALLOW_NAMES 白名单名 / 本机某网卡 IP 字面量）。
+         *  共享给 hostIsForeign（写接口 DNS Rebinding 防线）与 sendFavPack
+         *  （防 Host 头被插值进 PowerShell 造成脚本注入 / Rebinding）。 */
+        private boolean isLocalDeviceHost(String addr) {
+            if ("localhost".equals(addr) || "127.0.0.1".equals(addr) || "::1".equals(addr)) return true;
             if (!looksLikeIpLiteral(addr)) {
-                return !HOST_ALLOW_NAMES.contains(addr); // 显式白名单，不解析 DNS
+                return HOST_ALLOW_NAMES.contains(addr); // 显式白名单，不解析 DNS
             }
             try {
                 java.net.InetAddress target = java.net.InetAddress.getByName(addr);
@@ -3413,11 +3433,11 @@ public class WebServer implements Runnable {
                         String ha = addrs.nextElement().getHostAddress();
                         int hp = ha.indexOf('%');
                         if (hp > 0) ha = ha.substring(0, hp); // 本机地址也去 scope
-                        if (target.equals(java.net.InetAddress.getByName(ha))) return false;
+                        if (target.equals(java.net.InetAddress.getByName(ha))) return true;
                     }
                 }
             } catch (Exception ignored) {}
-            return true;
+            return false;
         }
 
         private boolean csrfBlocked() {
@@ -3576,6 +3596,71 @@ public class WebServer implements Runnable {
                 Log.w("CastList", "readAsset " + name + ": " + e.getMessage());
                 return null;
             }
+        }
+
+        /** build 124 (P3-1): 把 Host 头解析成「可安全写入下载脚本」的 ip/port。
+         *  只接受 isLocalDeviceHost 认可的身份（回环 / 白名单名 / 本机网卡 IP），
+         *  port 必须是纯数字且等于 PORT；任一项不满足就回退 localIp()/PORT。
+         *  确保 __IP__/__PORT__ 插值进 favpull.ps1 时不可能含引号 / 分号，也不会指向外部主机。 */
+        private String[] safeFavEndpoint() {
+            String ip = localIp();
+            String port = String.valueOf(PORT);
+            String host = headers.get("host");
+            if (host != null && !host.isEmpty()) {
+                String raw = host.trim().toLowerCase(Locale.US);
+                String addr = raw;
+                int colon = raw.lastIndexOf(':');
+                // 单个冒号才是 host:port 分隔；裸 IPv6（fe80::1）有多个冒号，整体当 host
+                if (colon >= 0 && raw.indexOf(':') == colon) {
+                    addr = raw.substring(0, colon);
+                    String p = raw.substring(colon + 1).trim();
+                    if (p.matches("[0-9]+") && Integer.parseInt(p) == PORT) port = p;
+                }
+                addr = stripScope(addr);
+                if (isLocalDeviceHost(addr)) ip = addr; // 校验通过才采用，否则回退 localIp()
+            }
+            if (ip.startsWith("[") && ip.endsWith("]")) ip = ip.substring(1, ip.length() - 1);
+            return new String[]{ip, port};
+        }
+
+        /**
+         * build 121: 收藏批量下载脚本包。
+         * 产出 zip（双击启动器 + favpull.ps1），把当前访问地址与端口固化进脚本，
+         * 用户解压双击即可把收藏视频拉到脚本所在目录；纯只读，不删设备文件。
+         * build 124 (P3-1): 地址/端口由 safeFavEndpoint 校验后取值，不再原样插值 Host 头。
+         */
+        private void sendFavPack() throws IOException {
+            String[] ep = safeFavEndpoint();
+            String ip = ep[0];
+            String port = ep[1];
+            byte[] ps1Tpl = readAsset("ui/favpull.ps1");
+            byte[] bat = readAsset("ui/favdl.bat");
+            if (ps1Tpl == null || bat == null) {
+                sendJson("{\"ok\":false,\"msg\":\"脚本资源缺失，请重装 APK\"}");
+                return;
+            }
+            String ps1 = new String(ps1Tpl, "UTF-8")
+                    .replace("__IP__", ip)
+                    .replace("__PORT__", port);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            ZipOutputStream zos = new ZipOutputStream(bos);
+            try {
+                zos.putNextEntry(new ZipEntry("收藏视频下载.bat"));
+                zos.write(bat);
+                zos.closeEntry();
+                zos.putNextEntry(new ZipEntry("favpull.ps1"));
+                // PowerShell 5.1 需 BOM 才按 UTF-8 读中文；模板本身不带 BOM
+                zos.write(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+                zos.write(ps1.getBytes("UTF-8"));
+                zos.closeEntry();
+            } finally {
+                zos.close();
+            }
+            byte[] zip = bos.toByteArray();
+            String utf8Name = urlEncode("收藏视频下载.zip").replace("+", "%20");
+            String disp = "Content-Disposition: attachment; filename=\"favdownload.zip\""
+                    + "; filename*=UTF-8''" + utf8Name + "\r\n";
+            sendBytes(zip, "application/zip", disp);
         }
 
         /** 读外置覆盖文件的原始字节 */
@@ -4240,20 +4325,77 @@ public class WebServer implements Runnable {
         return names;
     }
 
+    /** build 122: /api/files 并发请求合并状态（详见 coalescedFilesScan）。非缓存：结果只在
+     *  「扫描进行期间到达的请求」间共享，新突发一律全新扫描，无失效问题，不碰统计缓存禁区。 */
+    private final Object filesScanLock = new Object();
+    private boolean filesScanActive = false;
+    private int filesScanWaiting = 0;
+    private List<DlStat> filesScanResult = null;
+
+    /** build 122: 一次目录扫描的产物；name/size/mtime 在 worker 线程一次性 stat 取齐，
+     *  共享者拿副本后各自排序，不再重复打磁盘。 */
+    private static final class DlStat {
+        final String name;
+        final long size;
+        final long mtime;
+        DlStat(String n, long s, long m) { name = n; size = s; mtime = m; }
+    }
+
+    /**
+     * build 122: /api/files 的目录扫描并发合并。
+     * SSE 刷新风暴下同时到达的多个请求共享同一次扫描（含逐文件 stat），
+     * 把「N 个请求各扫一遍」变成「一次扫描 + N-1 个等待者」。数据永远新鲜：
+     * 只有在扫描进行中到达的请求才能拿到本次结果；扫描结束后的新请求必然触发全新扫描。
+     * 磁盘饱和时旧实测 /api/files 单次 14s，N 并发各扫一遍会互相拖慢磁盘；合并后只扫一遍。
+     */
+    private List<DlStat> coalescedFilesScan() {
+        while (true) {
+            synchronized (filesScanLock) {
+                if (filesScanActive) {
+                    filesScanWaiting++;
+                    while (filesScanActive) {
+                        try { filesScanLock.wait(1000); }
+                        catch (InterruptedException e) { break; }
+                    }
+                    if (filesScanResult != null) return new ArrayList<DlStat>(filesScanResult);
+                    filesScanWaiting--; // worker 失败：重新走状态机（可能自己当 worker）
+                    continue;
+                }
+                filesScanActive = true;
+                filesScanResult = null;
+                filesScanWaiting = 0;
+            }
+            List<DlStat> res = new ArrayList<DlStat>();
+            try {
+                File[] fs = dlDir.listFiles();
+                if (fs != null) for (File f : fs) {
+                    if (!f.isFile()) continue;
+                    if (isTransientFile(f.getName())) continue;
+                    res.add(new DlStat(f.getName(), f.length(), f.lastModified()));
+                }
+            } catch (Throwable ignored) {}
+            synchronized (filesScanLock) {
+                filesScanActive = false;
+                filesScanResult = res;
+                if (filesScanWaiting > 0)
+                    Log.i("CastList", "files scan coalesced: shared with " + filesScanWaiting + " request(s)");
+                filesScanLock.notifyAll();
+            }
+            return res;
+        }
+    }
+
     /** 已下载文件清单：sort=name(默认)|size|date，供管理页排序 */
     private JSONArray filesJson(String sort) {
         JSONArray out = new JSONArray();
-        File[] fs = dlDir.listFiles();
-        List<File> list = new ArrayList<File>();
-        // 复审 P2-3: 与 WebDAV 一致过滤 .part/.restart/.old，避免管理页把半成品当视频展示/删除
-        if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) list.add(f);
+        List<DlStat> list = coalescedFilesScan(); // build 122: 并发合并，同一突发共享一次扫描
         Set<String> partialNames = partialFileNames(); // v7 P2-3: 只算一次
         final String s = (sort == null || sort.isEmpty()) ? "name" : sort.toLowerCase(Locale.US);
-        Collections.sort(list, new Comparator<File>() {
-            public int compare(File a, File b) {
-                if ("size".equals(s)) return Long.compare(a.length(), b.length());
-                if ("date".equals(s)) return Long.compare(b.lastModified(), a.lastModified());
-                return a.getName().compareToIgnoreCase(b.getName());
+        Collections.sort(list, new Comparator<DlStat>() {
+            public int compare(DlStat a, DlStat b) {
+                if ("size".equals(s)) return Long.compare(a.size, b.size);
+                if ("date".equals(s)) return Long.compare(b.mtime, a.mtime);
+                return a.name.compareToIgnoreCase(b.name);
             }
         });
         Set<String> favNames = favoriteFileNames(); // v21: 只算一次，避免 N×M 嵌套
@@ -4267,19 +4409,19 @@ public class WebServer implements Runnable {
             String fn = recFileName(r);
             if (!nameToId.containsKey(fn)) nameToId.put(fn, r.optInt("id"));
         }
-        for (File f : list) {
+        for (DlStat d : list) {
             JSONObject o = new JSONObject();
             try {
-                o.put("name", f.getName());
-                o.put("size", f.length());
-                o.put("date", f.lastModified());
-                o.put("favorite", favNames.contains(f.getName()));
+                o.put("name", d.name);
+                o.put("size", d.size);
+                o.put("date", d.mtime);
+                o.put("favorite", favNames.contains(d.name));
                 // build 83: 有对应投屏记录才带 id；文件仍在但历史记录已删除时不带
-                Integer rid = nameToId.get(f.getName());
+                Integer rid = nameToId.get(d.name);
                 if (rid != null) o.put("id", rid.intValue());
                 // v7 P2-3: 完整性未验证（远端长度未知、标 partial）的文件透出给手机端，
                 // 手机列表据此把「播放 / 下载到手机」置灰；普通文件不带该字段（默认 false）。
-                if (partialNames.contains(f.getName())) o.put("partial", true);
+                if (partialNames.contains(d.name)) o.put("partial", true);
             } catch (Exception ignored) {}
             out.put(o);
         }
