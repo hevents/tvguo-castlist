@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "126";
+    private static final String BUILD_NO = "129"; // build 129: v2.0 发版（versionCode 19 / versionName 2.0），内容同 build 128
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -2423,7 +2423,7 @@ public class WebServer implements Runnable {
                 sendJson(favoritesJson(param(query, "sort")).toString());
 
             } else if (path.equals("/api/favpack")) {
-                // build 121: 收藏批量下载脚本包（zip = bat 启动器 + favpull.ps1，内嵌当前访问地址）
+                // build 121: 收藏批量下载脚本包（zip = bat 启动器 + tvguo-favpull.ps1，内嵌当前访问地址）
                 sendFavPack();
 
             } else if (path.equals("/api/files")) {
@@ -3601,7 +3601,7 @@ public class WebServer implements Runnable {
         /** build 124 (P3-1): 把 Host 头解析成「可安全写入下载脚本」的 ip/port。
          *  只接受 isLocalDeviceHost 认可的身份（回环 / 白名单名 / 本机网卡 IP），
          *  port 必须是纯数字且等于 PORT；任一项不满足就回退 localIp()/PORT。
-         *  确保 __IP__/__PORT__ 插值进 favpull.ps1 时不可能含引号 / 分号，也不会指向外部主机。 */
+         *  确保 __IP__/__PORT__ 插值进 tvguo-favpull.ps1 时不可能含引号 / 分号，也不会指向外部主机。 */
         private String[] safeFavEndpoint() {
             String ip = localIp();
             String port = String.valueOf(PORT);
@@ -3625,7 +3625,7 @@ public class WebServer implements Runnable {
 
         /**
          * build 121: 收藏批量下载脚本包。
-         * 产出 zip（双击启动器 + favpull.ps1），把当前访问地址与端口固化进脚本，
+         * 产出 zip（双击启动器 + tvguo-favpull.ps1），把当前访问地址与端口固化进脚本，
          * 用户解压双击即可把收藏视频拉到脚本所在目录；纯只读，不删设备文件。
          * build 124 (P3-1): 地址/端口由 safeFavEndpoint 校验后取值，不再原样插值 Host 头。
          */
@@ -3633,7 +3633,7 @@ public class WebServer implements Runnable {
             String[] ep = safeFavEndpoint();
             String ip = ep[0];
             String port = ep[1];
-            byte[] ps1Tpl = readAsset("ui/favpull.ps1");
+            byte[] ps1Tpl = readAsset("ui/tvguo-favpull.ps1");
             byte[] bat = readAsset("ui/favdl.bat");
             if (ps1Tpl == null || bat == null) {
                 sendJson("{\"ok\":false,\"msg\":\"脚本资源缺失，请重装 APK\"}");
@@ -3648,7 +3648,7 @@ public class WebServer implements Runnable {
                 zos.putNextEntry(new ZipEntry("收藏视频下载.bat"));
                 zos.write(bat);
                 zos.closeEntry();
-                zos.putNextEntry(new ZipEntry("favpull.ps1"));
+                zos.putNextEntry(new ZipEntry("tvguo-favpull.ps1"));
                 // PowerShell 5.1 需 BOM 才按 UTF-8 读中文；模板本身不带 BOM
                 zos.write(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
                 zos.write(ps1.getBytes("UTF-8"));

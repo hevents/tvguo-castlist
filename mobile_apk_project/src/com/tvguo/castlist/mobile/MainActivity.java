@@ -702,6 +702,7 @@ public class MainActivity extends Activity {
                 + "· 关于：本说明。\n\n"
                 + "刷新与删除\n"
                 + "· 列表和收藏页下拉即可刷新；\n"
+                + "· 电视果重启 / 换 IP 后下拉刷新会自动重新查找设备；\n"
                 + "· 删除会删除该视频的下载文件，以及所有指向同一文件的播放历史（不可恢复）。\n\n"
                 + "下载到手机\n"
                 + "· 视频保存到手机公共「影片 / Movies」目录，可在相册、文件管理器或播放器中直接打开；\n"
@@ -1038,12 +1039,25 @@ public class MainActivity extends Activity {
                     if (gen != dataGen) return; // 已过期就不再顺带刷收藏
                     loadFavs(); // 顺带刷新收藏数据
                 } catch (final Exception e) {
-                    runOnUiThread(new Runnable() {
+                    // v14: 刷新失败先探活——设备在线属瞬时错误，只提示；
+                    // 不可达/超时则自动重新查找设备（电视果重启 / DHCP 换 IP 后无需重开 App）
+                    pool().execute(new Runnable() {
                         @Override
                         public void run() {
-                            if (gen != dataGen) return;
-                            pullHint.setVisibility(View.GONE);
-                            toast("加载失败：" + e.getMessage());
+                            final int st = c == null ? ApiClient.PROBE_UNREACHABLE : c.probe();
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (gen != dataGen) return;
+                                    pullHint.setVisibility(View.GONE);
+                                    if (st == ApiClient.PROBE_ALIVE) {
+                                        toast("加载失败：" + e.getMessage());
+                                    } else {
+                                        recoverFromRefreshFailure(st == ApiClient.PROBE_TIMEOUT
+                                                ? "连接超时" : "设备不可达");
+                                    }
+                                }
+                            });
                         }
                     });
                 }
@@ -1091,11 +1105,90 @@ public class MainActivity extends Activity {
                         }
                     });
                 } catch (final Exception e) {
+                    // v14: 与 loadData 同口径——收藏页下拉刷新失败也先探活再决定是否自动重连
+                    pool().execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            final int st = c == null ? ApiClient.PROBE_UNREACHABLE : c.probe();
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (gen != favGen) return;
+                                    pullHint.setVisibility(View.GONE);
+                                    if (st == ApiClient.PROBE_ALIVE) {
+                                        toast("收藏加载失败：" + e.getMessage());
+                                    } else {
+                                        recoverFromRefreshFailure(st == ApiClient.PROBE_TIMEOUT
+                                                ? "连接超时" : "设备不可达");
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    // v14: 自动重连——电视果重启 / DHCP 换 IP 后，下拉刷新失败时自动重新查找设备，
+    // 不再需要杀掉 App 重开（旧版此时界面停在旧 IP，页签下「重新探测」按钮也不可见）。
+    // 15 秒冷却：防止「找到了但服务不稳」时失败→重连→再失败的无限循环。
+    private static final java.util.concurrent.atomic.AtomicBoolean recovering =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long lastRecoveryMs = 0L;
+
+    private void recoverFromRefreshFailure(final String why) {
+        final long now = System.currentTimeMillis();
+        if (now - lastRecoveryMs < 15000L) {
+            // 冷却中：不连环重连，提示用户稍后重试或手动操作
+            status.setText("电视果连接失败（" + why + "）· 请稍后下拉重试");
+            pullHint.setVisibility(View.GONE);
+            return;
+        }
+        if (!recovering.compareAndSet(false, true)) return; // 已有重连在途
+        lastRecoveryMs = now;
+        status.setText("电视果连接失败（" + why + "）· 正在重新查找设备…");
+        pullHint.setVisibility(View.GONE);
+        pool().execute(new Runnable() {
+            @Override
+            public void run() {
+                String ip = null;
+                try {
+                    ip = TvGuoDiscovery.discover(MainActivity.this, null);
+                } catch (Throwable ignored) {
+                } finally {
+                    final String found = ip;
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            if (gen != favGen) return;
-                            toast("收藏加载失败：" + e.getMessage());
+                            recovering.set(false);
+                            if (isFinishing() || isDestroyed()) return; // 生命周期守卫
+                            if (found != null) {
+                                String old = tvIp;
+                                invalidateCache(); // 换设备前先清旋转缓存，避免旋转回显旧设备
+                                tvIp = found;
+                                api = new ApiClient(found);
+                                setConnectedUI(true);
+                                status.setText("已连接电视果 " + found + " — 加载中…");
+                                if (old != null && !old.equals(found)) {
+                                    toast("电视果地址已变化：" + old + " → " + found);
+                                }
+                                switchTab(currentTab);
+                                loadData();
+                            } else {
+                                invalidateCache();
+                                dataGen++; favGen++; // 作废在途请求回调
+                                tvIp = null;
+                                api = null;
+                                records.clear();
+                                favRecords.clear();
+                                files.clear();
+                                adapter.notifyDataSetChanged();
+                                favAdapter.notifyDataSetChanged();
+                                setConnectedUI(false); // 回到未连接界面：露出「重新探测 / 输入IP」
+                                updateStatus();
+                                toast("未找到电视果：请确认它已开机并与手机同一 WiFi");
+                            }
                         }
                     });
                 }
