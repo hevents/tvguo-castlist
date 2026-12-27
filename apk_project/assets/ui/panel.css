@@ -161,9 +161,17 @@ transition:opacity .25s,transform .25s}
 color:var(--muted);margin:0 0 12px}.pager button{min-height:36px;padding:5px 12px}
 .pager .page-info{margin-right:auto}
 
-/* build 79: 列表末尾「回到顶端」按钮所在行 */
-.list-end{display:flex;justify-content:center;margin:16px 0 4px}
+/* build 79: 列表末尾「回到顶端」按钮所在行
+   build 136: 末尾这一行改为「到首页/上一页/下一页/到尾页 + ⬆回到顶端」，整行右对齐 */
+.list-end{display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;margin:16px 0 4px}
 .list-end .btn{min-height:40px;padding:8px 20px;font-size:14px}
+
+/* build 137: 播放列表「已下载 / 未下载」筛选 + 勾选批量删除 */
+.clip-filter{min-height:36px;padding:5px 10px;border:1px solid var(--line);border-radius:8px;
+background:#fff;color:var(--ink);font-size:13px}
+.clip-bulk{display:inline-flex;gap:8px;align-items:center}
+.clip-pick{display:inline-flex;align-items:center;margin-right:4px;vertical-align:middle}
+.clip-pick input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 
 /* 外观设置浮层 */
 .theme-mask{position:fixed;inset:0;z-index:10001;display:flex;align-items:center;justify-content:center;

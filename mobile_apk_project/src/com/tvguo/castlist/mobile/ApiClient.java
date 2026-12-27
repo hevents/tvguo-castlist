@@ -38,7 +38,11 @@ public final class ApiClient {
         c.setRequestMethod("GET");
         try {
             int code = c.getResponseCode();
-            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            // v26 P4-3: 4xx/5xx 必须把状态码带出来。原实现把错误响应体当正常正文返回，
+            // 再交给 json() 解析——TV 返回 403（text/plain）或 404/405（空正文）时，
+            // 界面上只剩「End of input at character 0」，分不清是 CSRF 拒绝、路由不存在还是服务异常。
+            if (code >= 400) throw new IOException("HTTP " + code + errorDetail(c));
+            InputStream in = c.getInputStream();
             if (in == null) throw new IOException("HTTP " + code);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
@@ -48,6 +52,37 @@ public final class ApiClient {
         } finally {
             c.disconnect();
         }
+    }
+
+    /** 错误响应里的可读原因：优先取 JSON 的 msg 字段，否则取正文前 120 字 */
+    private static String errorDetail(HttpURLConnection c) {
+        String body = "";
+        try {
+            InputStream ein = c.getErrorStream();
+            if (ein != null) {
+                try {
+                    ByteArrayOutputStream eb = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = ein.read(buf)) > 0) {
+                        eb.write(buf, 0, n);
+                        if (eb.size() > 4096) break;
+                    }
+                    body = new String(eb.toByteArray(), "UTF-8").trim();
+                } finally {
+                    try { ein.close(); } catch (Exception ignored) { }
+                }
+            }
+        } catch (Exception ignored) { }
+        String msg = body;
+        try {
+            JSONObject o = new JSONObject(body);
+            if (o.has("msg")) msg = o.optString("msg");
+        } catch (Exception ignored) { }
+        if (msg == null) msg = "";
+        msg = msg.replace('\n', ' ').replace('\r', ' ').trim();
+        if (msg.length() > 120) msg = msg.substring(0, 120);
+        return msg.isEmpty() ? "" : ": " + msg;
     }
 
     /** GET JSON 对象 */

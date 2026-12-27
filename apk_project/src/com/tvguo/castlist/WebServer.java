@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "129"; // build 129: v2.0 发版（versionCode 19 / versionName 2.0），内容同 build 128
+    private static final String BUILD_NO = "140"; // build 140: 接 v29 独立复审的 P4-2 —— ensureSpace 批量清理只在 deleteIds 真删掉记录（n>0）时才移除对应 jobs 状态（落盘失败回滚时记录仍在，job 状态必须留着）；v29 的 P4-1 / P4-3 经评估本批按用户拍板不做（结论留档见 v28 记录第十七节）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -105,8 +105,18 @@ public class WebServer implements Runnable {
             new ConcurrentHashMap<String, Boolean>());
     // v20 P2-2b: 正在被 /file/ 对外服务（播放/下载）的文件名。ensureSpace() 一律跳过，
     // 旧实现可能在电视/浏览器播放到一半时把本机文件删掉。
-    private final Set<String> servingFiles = Collections.newSetFromMap(
-            new ConcurrentHashMap<String, Boolean>());
+    // v26 P4-7: 改为「文件名 → 并发计数」。原 Set 在同名文件被两条连接同时服务时会出事：
+    // 先结束的那条把名字整个移除，另一条还在传输的文件就此失去保护，
+    // 碰上空间清理就会被删掉（列表里突然消失 / 续播 404）。
+    private final ConcurrentHashMap<String, Integer> servingFiles =
+            new ConcurrentHashMap<String, Integer>();
+    // v26 P4-4: 列表 HTML 的渲染缓存（按数据指纹）。
+    // SSE 每个客户端各自重渲染一次全量列表（561 条记录时每次约 1 秒级），
+    // N 个客户端 = N 次渲染。缓存键与 SSE 判定「要不要重推」用的是同一个 dataFingerprint()，
+    // 所以命中缓存不会改变页面的刷新时机与内容。
+    private final Object listBodyLock = new Object();
+    private String listBodyCache = null;
+    private String listBodyCacheKey = null;
 
     // ===== CR-06: job 对象跨线程读写同步 =====
     // ConcurrentHashMap 只保证 map 结构线程安全，值里的 JSONObject 内部是普通 LinkedHashMap。
@@ -654,8 +664,10 @@ public class WebServer implements Runnable {
                 String fname = snap.optString("title", "video");
                 try {
                     String url = snap.optString("video_url", "");
-                    // v20: HLS 无限流标记——前端据此估算「还能录约 X 分钟」
-                    try { if (url.toLowerCase(Locale.US).contains("m3u8")) j.put("site", "hls"); } catch (Exception ignored) {}
+                    // v26 P4-6: 原先这里写 job.site="hls"（整 URL contains("m3u8") 判定），
+                    // 但全仓没有任何读取方——前端「无限流」标签与 /api/jobs 进度都只看 j.live，
+                    // jobSnapshot() 的消费方也不读 site。该字段只剩「误导未来维护者」的副作用：
+                    // 整 URL 判定会重犯 v24「query 里含 m3u8 的普通 mp4 被标成 HLS」的误判，已删除。
                     // M1: 按「实际文件名」下载。同名不同片自动另存为「标题 (2).mp4」，永不覆盖旧片。
                     fname = allocFileName(id, snap);
                     // v20 P2-2a: 立即把最终文件名写进 job——ensureSpace() 需要它保护在途正式文件
@@ -1748,7 +1760,13 @@ public class WebServer implements Runnable {
         // VOD 的 m3u8 不再被一律当成无限流。
         if (job != null) { try { jobPut(job, "live", liveSnapshot); } catch (Exception ignored) {} }
 
-        if (!ensureSpace(segs.size() * 2L * 1024 * 1024, out, hlsSpaceTrigger())) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)"); // 粗估：每分片 2MB 预检
+        // v26 P3-1: 原实现按「分片数 × 2MB」预检——2 小时低码率片会预留 3.6GB，与真实体积无关；
+        // 空间不足时 ensureSpace 会删掉最旧的未收藏文件并级联删历史记录，而历史记录不可恢复
+        // （用户为一次可能失败的下载付出了不可逆代价）。
+        // 改为：首轮只做保守下限预检（最多 512MB），真实需求由首个分片落盘后的实测值复算，
+        // 之后仍由每 5 秒 ensureSpace(0, ...) 的实时守护按真实写入量兜底。
+        long roughNeed = Math.min(segs.size() * 2L * 1024 * 1024, 512L * 1024 * 1024);
+        if (!ensureSpace(roughNeed, out, hlsSpaceTrigger())) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)");
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
         // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
         // cleanupPartFiles()/isTransientFile() 都不认（后缀不再是纯数字）。
@@ -1767,6 +1785,11 @@ public class WebServer implements Runnable {
         final long trigger = hlsSpaceTrigger();
         // v19: 速度上报需要上一时刻的 size/tick——HLS 此前只报 size 不报 speed，界面永远没有 MB/s
         long lastSpeedSize = 0, lastSpeedTick = 0;
+        // build 135（A 方案）：前 N 片实测采样——剩余空间按实测均值外推，
+        // 不再用「第 0 片 × (片数-1) × 1.2」（旧公式假定各分片等大，实测误差 +78.5%）。
+        long sampleSum = 0;
+        int sampleCount = 0;
+        boolean estimateChecked = false;
         byte[] buf = new byte[65536];
         try {
             for (int i = 0; i < segs.size(); i++) {
@@ -1783,6 +1806,8 @@ public class WebServer implements Runnable {
                     }
                 }
                 HttpURLConnection c = null;
+                // build 135：本片起始字节位置——成功落盘后 total-segBegin 即本片实测大小（采样用）
+                long segBegin = total;
                 // 复审 P2-9: 分片失败重试 2 次（旧实现任一 5xx/超时就整体失败，
                 // 长视频几乎必然踩到一次抖动）。重试必须先把本片已写入的字节从 total 扣掉。
                 IOException lastErr = null;
@@ -1842,6 +1867,33 @@ public class WebServer implements Runnable {
                     }
                 }
                 if (lastErr != null) throw lastErr;
+                // build 135（A 方案）：剩余空间按「前 N 片实测均值」外推，替代 v26-P3-1 的
+                // 「第 0 片 × (片数-1) × 1.2」。旧公式假定各分片等大——实测《抓特务》第 0 片
+                // 比平均分片大 49%，预检误差 +78.5%，ensureSpace 因此误删 14 个旧文件。
+                // 新公式：均值对单片离群不敏感 + 余量 1.1，同片源误差 +11.1%（口径 ≤30%）。
+                // 语义不变：空间根本不够就别开始录、别留半截残片（ensureSpace 失败即中止录制）。
+                long segSize = total - segBegin;
+                if (i < HlsSpace.ESTIMATE_SAMPLES && segSize > 0) {
+                    sampleSum += segSize;
+                    sampleCount++;
+                }
+                if (!estimateChecked && sampleCount >= HlsSpace.samplesRequired(segs.size())
+                        && (i + 1) < segs.size()) {
+                    estimateChecked = true;
+                    int remaining = segs.size() - 1 - i;
+                    long avg = HlsSpace.averageSize(sampleSum, sampleCount);
+                    long need = HlsSpace.estimateRemaining(sampleSum, sampleCount, remaining);
+                    long projected = HlsSpace.projectTotal(total, need);
+                    Log.i("CastList", "HLS space estimate: samples=" + sampleCount
+                            + " avg=" + avg + "B remaining=" + remaining
+                            + " need=" + need + "B written=" + total + "B projected=" + projected + "B");
+                    if (!ensureSpace(need, out, trigger)) {
+                        long availNow = freeBytes();
+                        throw new IOException("空间不足：实测预计还需 " + fmtSize(need)
+                                + "，可用 " + fmtSize(availNow)
+                                + "，已清理旧记录仍不够——录制中止（可删除部分已下载视频后重新投屏续录）");
+                    }
+                }
             }
         } finally {
             fos.close();
@@ -1929,6 +1981,39 @@ public class WebServer implements Runnable {
     }
 
     /**
+     * v26 P4-7: 登记一个正在对外服务的文件。同名文件可能被多个连接同时服务（电视在播、
+     * 手机同时下载同一片），必须计数，不能用 Set 的「有 / 无」——先结束的连接会把名字
+     * 整个移除，另一条还在传输的文件随即失去保护。
+     * 实现约束：本工程用 android.jar 作 bootclasspath 编译，**不能用 lambda**
+     * （无 LambdaMetafactory），也不能用 API 24+ 才有的 java.util.function（minSdk 21），
+     * 因此这里用 synchronized 块 + Integer 计数；访问量极低，不构成瓶颈。
+     */
+    private void servingFilesAdd(String name) {
+        synchronized (servingFiles) {
+            Integer c = servingFiles.get(name);
+            servingFiles.put(name, c == null ? 1 : c + 1);
+        }
+    }
+
+    /** 取消登记：计数归零才真正移除，避免另一条在途连接失去保护 */
+    private void servingFilesRemove(String name) {
+        synchronized (servingFiles) {
+            Integer c = servingFiles.get(name);
+            if (c == null) return;
+            if (c <= 1) servingFiles.remove(name);
+            else servingFiles.put(name, c - 1);
+        }
+    }
+
+    /** 该文件当前是否仍有连接在服务 */
+    private boolean servingFilesBusy(String name) {
+        synchronized (servingFiles) {
+            Integer c = servingFiles.get(name);
+            return c != null && c > 0;
+        }
+    }
+
+    /**
      * 空间预检：若可用空间 - 本次需要 < 预留阈值，淘汰已下载文件直到空间足够。
      * build 49 (R4): 收藏文件一律不清理（兑现 UI「收藏可防止自动清理」承诺）；
      * 删除前一刻重新复核收藏状态，堵住「生成名单→删除」之间的竞态窗口。
@@ -1981,7 +2066,7 @@ public class WebServer implements Runnable {
                 // 活动集合再做一道保险（即便命名规则将来变化也不会误删在途任务）。
                 if (isTransientFile(f.getName()) || activePartFiles.contains(f.getName())) continue;
                 if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
-                if (servingFiles.contains(f.getName())) continue; // v20 P2-2b: 正在播放/下载的文件不删
+                if (servingFilesBusy(f.getName())) continue; // v20 P2-2b: 正在播放/下载的文件不删（v26 P4-7：按并发计数判断）
                 plain.add(f);
             }
             // v18 P2-3: 回收非活跃的 stale .part 残片——失败/被中止的 HLS 留的孤儿此前既不进清理名单
@@ -2010,6 +2095,25 @@ public class WebServer implements Runnable {
             // 删除前一刻重新取一次收藏快照：堵住「生成名单 → 实际删除」之间用户刚点收藏的竞态窗口。
             // 取整份快照一次（O(记录数)）而非逐文件 isFavoriteFile()（避免 N×M 性能退化）。
             Set<String> favBeforeDelete = favoriteFileNames();
+            // v26 P4-4: 先一次性建立「文件名 → 记录 id 列表」映射。
+            // 原实现每删一个文件就 store.all() 全量深拷贝一次、再 deleteIds() 一次全量落盘：
+            // 清 20 个文件 = 20 次全量序列化 + 20 次全量写盘（每次都 fsync + rename），
+            // 低端 SoC 上明显卡顿，且与 HLS 过度清理叠加。
+            // 现在：1 次快照 + 1 次批量 deleteIds（= 1 次落盘），删除语义不变。
+            Map<String, List<String>> idsByFile = new HashMap<String, List<String>>();
+            try {
+                JSONArray arr = store.all();
+                for (int k = 0; k < arr.length(); k++) {
+                    JSONObject rr = arr.optJSONObject(k);
+                    if (rr == null) continue;
+                    String fn = recFileName(rr);
+                    if (fn == null || fn.isEmpty()) continue;
+                    List<String> lst = idsByFile.get(fn);
+                    if (lst == null) { lst = new ArrayList<String>(); idsByFile.put(fn, lst); }
+                    lst.add(String.valueOf(rr.optInt("id")));
+                }
+            } catch (Exception ignored) {}
+            List<String> batchIds = new ArrayList<String>();
             for (File f : plain) {
                 if (avail - required >= reserve) break;
                 if (favBeforeDelete.contains(f.getName())) {
@@ -2021,25 +2125,29 @@ public class WebServer implements Runnable {
                     avail += sz;
                     // v21: 删文件连记录一起删——历史条数随清理真实下降（用户口径：删了就是删了）。
                     // 提醒方式 = 历史计数即时下降 + 条目从列表消失（页面 SSE 指纹变化自动重绘）。
-                    try {
-                        JSONArray arr = store.all();
-                        List<String> ids = new ArrayList<String>();
-                        for (int k = 0; k < arr.length(); k++) {
-                            JSONObject rr = arr.optJSONObject(k);
-                            if (rr == null || !f.getName().equals(recFileName(rr))) continue;
-                            String rid = String.valueOf(rr.optInt("id"));
+                    List<String> ids = idsByFile.get(f.getName());
+                    if (ids != null) {
+                        for (String rid : ids) {
                             // v20 P2-2a: 在途下载的记录不在这里删——否则线程会把片子发布成孤儿
                             JSONObject jb = jobs.get(rid);
                             if (jb != null && "downloading".equals(jobStatus(jb))) continue;
-                            ids.add(rid);
+                            batchIds.add(rid);
                         }
-                        if (!ids.isEmpty()) {
-                            store.deleteIds(ids);
-                            for (String rid : ids) jobs.remove(rid);
-                        }
-                    } catch (Exception ignored) {}
+                    }
                     Log.i("CastList", "space cleanup deleted [non-favorite]: " + f.getName() + " " + sz + "B (record removed)");
                 }
+            }
+            // v26 P4-4: 一次性落盘（原来每个文件一次全量写盘）
+            if (!batchIds.isEmpty()) {
+                try {
+                    int n = store.deleteIds(batchIds);
+                    Log.i("CastList", "space cleanup: " + n + " records removed in ONE save");
+                    // build 140 / v29 P4-2: 落盘失败时 deleteIds() 会整体回滚并返回 0
+                    // （记录仍在、rev 不变）。此时若照样 jobs.remove(rid)，就会出现
+                    // 「文件已删 / 记录还在 / 任务状态消失」三者不一致，且 rev 没变 → SSE 不会推送。
+                    // 与 /api/deletefull（L1470）、批量按名删除（L1498）两处的 recordCommitted 门控同写法。
+                    if (n > 0) for (String rid : batchIds) jobs.remove(rid);
+                } catch (Exception ignored) {}
             }
             if (avail - required < reserve) {
                 Log.w("CastList", "still low space: no more reclaimable files (favorites kept)");
@@ -2399,7 +2507,12 @@ public class WebServer implements Runnable {
                 }
                 boolean want = "1".equals(on) || "true".equalsIgnoreCase(on);
                 boolean ok = store.setFavorite(id, want);
-                sendJson("{\"ok\":" + ok + ",\"favorite\":" + store.isFavorite(id) + "}");
+                boolean nowFav = store.isFavorite(id);
+                // build 135: 收藏标记变更打点（id + on/off + 来源接口）——
+                // 此前「收藏标记丢了」无从查证：唯一写入路径就是这两个接口，没有日志就无法回溯。
+                Log.i("CastList", "fav change src=/api/favorite id=" + id + " on=" + (want ? 1 : 0)
+                        + " ok=" + ok + " now=" + (nowFav ? 1 : 0));
+                sendJson("{\"ok\":" + ok + ",\"favorite\":" + nowFav + "}");
 
             } else if (path.equals("/api/favfile")) {
                 // v24: 管理页按「文件名」切换收藏。同标题多次投屏可能有多条记录指向同一 mp4，
@@ -2408,13 +2521,21 @@ public class WebServer implements Runnable {
                 String on = param(query, "on");
                 boolean want = "1".equals(on) || "true".equalsIgnoreCase(on);
                 int n = 0;
+                StringBuilder touched = new StringBuilder();
                 JSONArray arr = store.all();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject r = arr.optJSONObject(i);
                     if (r == null) continue;
                     String fn = recFileName(r);
-                    if (fn.equals(name) && store.setFavorite(String.valueOf(r.optInt("id")), want)) n++;
+                    if (fn.equals(name) && store.setFavorite(String.valueOf(r.optInt("id")), want)) {
+                        n++;
+                        if (touched.length() > 0) touched.append(',');
+                        touched.append(r.optInt("id"));
+                    }
                 }
+                // build 135: 同上——按文件名切换收藏时把命中的记录 id 一并打点（查「标记丢了」的线索）
+                Log.i("CastList", "fav change src=/api/favfile name=" + name + " on=" + (want ? 1 : 0)
+                        + " count=" + n + " ids=" + touched);
                 // n=0 表示该文件没有对应投屏记录（手工拷入等），无法标记收藏，前端会提示
                 sendJson("{\"ok\":" + (n > 0) + ",\"count\":" + n + ",\"favorite\":" + want + "}");
 
@@ -2473,6 +2594,75 @@ public class WebServer implements Runnable {
                     return;
                 }
                 sendJson(performBatchCascadeDelete(names, ids).toString());
+
+            } else if (path.equals("/api/recordbatchpreview")
+                    || path.equals("/api/recordbatch")) {
+                // build 137: 按**记录 id** 批量删除「没有对应文件」的投屏历史条目。
+                // 为什么另起一套：现有批量删除全按文件名走（collectCascadeIds(fn)），
+                // 而「没下过 / 已被空间清理回收」的历史记录磁盘上根本没有文件 → 那边删不掉；
+                // 管理页又只列已下载文件，这些条目在页面上根本看不见，只能一条条点 ✕。
+                // 安全口径：只删**没有对应文件**的记录；有文件的直接跳过并回报，
+                // 绝不「顺手把用户的视频文件也删了」。收藏不额外保护（用户主动勾选即同意，
+                // 与既有 /api/deletefull 级联删记录的口径一致），但预览会报出收藏条数。
+                String rawIds = rawParam(query, "ids");
+                List<String> ids = RecordBatch.parseIds(rawIds);
+                if (ids.isEmpty()) {
+                    sendJson("{\"ok\":false,\"msg\":\"缺少 id 或 id 非法\"}");
+                    return;
+                }
+                List<String> found = new ArrayList<String>();
+                Set<String> withFile = new HashSet<String>();
+                int favCount = 0;
+                JSONArray titles = new JSONArray();
+                JSONArray skipTitles = new JSONArray();
+                for (int i = 0; i < ids.size(); i++) {
+                    String rid = ids.get(i);
+                    JSONObject rec = store.find(rid);
+                    if (rec == null) continue;          // 记录已不存在 → 忽略
+                    found.add(rid);
+                    String title = rec.optString("title", "");
+                    File f = new File(dlDir, recFileName(rec));
+                    boolean has = f.isFile() && f.length() > 0;
+                    if (has) {
+                        withFile.add(rid);
+                        try { skipTitles.put(title); } catch (Exception ignored) {}
+                    } else {
+                        try { titles.put(title); } catch (Exception ignored) {}
+                        if (rec.optBoolean("favorite", false)) favCount++;
+                    }
+                }
+                List<String> del = RecordBatch.deletable(found, withFile);
+                // sig 绑定「用户勾选的记录集合」：预览后集合变了 → 409；
+                // 若某条在这期间刚好下载完成 → 提交时自动跳过（保守，不会误删文件）。
+                String sig = cascadeSig(found);
+                if (path.equals("/api/recordbatchpreview")) {
+                    sendJson("{\"ok\":true,\"count\":" + del.size()
+                            + ",\"titles\":" + titles.toString()
+                            + ",\"favCount\":" + favCount
+                            + ",\"skipCount\":" + withFile.size()
+                            + ",\"skipTitles\":" + skipTitles.toString()
+                            + ",\"sig\":" + JSONObject.quote(sig) + "}");
+                    return;
+                }
+                String expectSig = param(query, "sig");
+                if (expectSig.isEmpty() || !expectSig.equals(sig)) {
+                    sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
+                            + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
+                    return;
+                }
+                if (del.isEmpty()) {
+                    sendJson("{\"ok\":true,\"deleted\":0,\"skipCount\":" + withFile.size()
+                            + ",\"msg\":\"没有可删除的记录（选中的都已有对应文件）\"}");
+                    return;
+                }
+                for (String rid : del) cancelJob(rid);
+                int n = store.deleteIds(del);
+                Log.i("CastList", "record batch delete: " + n + " records, skipped "
+                        + withFile.size() + " (has file)");
+                sendJson("{\"ok\":" + (n > 0) + ",\"deleted\":" + n
+                        + ",\"skipCount\":" + withFile.size()
+                        + ",\"msg\":\"已删除 " + n + " 条历史记录"
+                        + (withFile.isEmpty() ? "" : "，跳过 " + withFile.size() + " 条（已有对应文件）") + "\"}");
 
             } else if (path.equals("/api/deletebatch")) {
                 // build 86: 旧版文件-only 批删，保留给旧页面/手工调用；管理页已改用
@@ -3102,12 +3292,24 @@ public class WebServer implements Runnable {
             return cachedBuiltinMobileSign;
         }
 
+        /** 关闭流但不抛异常（finally 统一收尾用）。注意：Handler 是非静态内部类，方法不能带 static */
+        private void closeQuietly(Closeable c) {
+            if (c == null) return;
+            try { c.close(); } catch (Exception ignored) { }
+        }
+
         /**
          * 用 PackageInstaller 静默安装 APK（电视果已 appops allow REQUEST_INSTALL_PACKAGES）。
          * 同包名同签名覆盖安装可免确认；装其它包名会弹系统确认框（Android 安全限制，网页绕不过）。
          * 返回 null 表示已提交，返回字符串表示失败原因。
          */
         private String installApk(File apk) {
+            // v26 P4-1: session / out / fin 提到 try 之外，由 finally 统一收尾——
+            // 写入中途抛异常（磁盘满 / APK 被删 / 读失败）时也能 abandon 掉残留会话。
+            PackageInstaller.Session session = null;
+            OutputStream out = null;
+            FileInputStream fin = null;
+            boolean committed = false;
             try {
                 PackageInstaller pm = ctx.getPackageManager().getPackageInstaller();
                 PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -3115,15 +3317,17 @@ public class WebServer implements Runnable {
                 // 注：setRequireUserAction / USER_ACTION_DUMMY 在部分 android.jar 版本不存在，
                 // 为兼容编译环境这里不调用；同签名覆盖安装默认仍可免确认
                 int sessionId = pm.createSession(params);
-                PackageInstaller.Session session = pm.openSession(sessionId);
-                OutputStream out = session.openWrite("base.apk", 0, apk.length());
-                FileInputStream fin = new FileInputStream(apk);
+                session = pm.openSession(sessionId);
+                out = session.openWrite("base.apk", 0, apk.length());
+                fin = new FileInputStream(apk);
                 byte[] buf = new byte[64 * 1024];
                 int n;
                 while ((n = fin.read(buf)) > 0) out.write(buf, 0, n);
                 fin.close();
+                fin = null;
                 session.fsync(out);
                 out.close();
+                out = null;
 
                 Intent intent = new Intent(INSTALL_ACTION);
                 intent.setPackage(ctx.getPackageName());
@@ -3135,12 +3339,27 @@ public class WebServer implements Runnable {
                 }
                 PendingIntent pi = PendingIntent.getBroadcast(ctx, 0, intent, flags);
                 session.commit(pi.getIntentSender());
+                committed = true;
                 session.close();
+                session = null;
                 Log.i("CastList", "APK install submitted: " + apk.length() + "B");
                 return null;
             } catch (Exception e) {
                 Log.w("CastList", "installApk: " + e.getMessage());
                 return e.getMessage();
+            } finally {
+                // v26 P4-1: 原实现写入中途抛异常（磁盘满 / APK 被删 / 读失败）时
+                // fin / out / session 全都不关、也没有 abandon——残留 session 占着
+                // PackageInstaller 配额，反复失败后后续安装直接报错，要重启系统服务才恢复。
+                closeQuietly(fin);
+                closeQuietly(out);
+                if (session != null) {
+                    try {
+                        // 已 commit 的会话不能再 abandon（会抛 IllegalStateException）
+                        if (!committed) session.abandon();
+                    } catch (Exception ignored) { }
+                    try { session.close(); } catch (Exception ignored) { }
+                }
             }
         }
 
@@ -3176,7 +3395,7 @@ public class WebServer implements Runnable {
                 if (!fp.equals(lastFp)) {
                     lastFp = fp;
                     // 收藏/管理页只需要“数据变了”的信号，不传输主页卡片 HTML，避免每次更新都白跑 20KB+ 渲染。
-                    String data = light ? "1" : listBodyHtml().replace("\n", "");
+                    String data = light ? "1" : listBodyHtml(fp).replace("\n", ""); // v26 P4-4: 按指纹命中渲染缓存
                     os.write(("event: update\ndata: " + data + "\n\n").getBytes("UTF-8"));
                     os.flush();
                 }
@@ -3283,7 +3502,7 @@ public class WebServer implements Runnable {
             long length = end - start + 1;
             // v20 P2-2b: 服务中计数——ensureSpace() 不得删正在播放/下载的文件
             String serveName = f.getName();
-            servingFiles.add(serveName);
+            servingFilesAdd(serveName); // v26 P4-7：按并发计数登记（同名多连接）
             RandomAccessFile raf = null;
             try {
             // inline=1 时浏览器内联播放（/play/ 页用）；否则 attachment 触发下载
@@ -3320,7 +3539,7 @@ public class WebServer implements Runnable {
                 if (raf != null) {
                     try { raf.close(); } catch (Exception ignored) {}
                 }
-                servingFiles.remove(serveName);
+                servingFilesRemove(serveName); // v26 P4-7：计数归零才移除
             }
         }
 
@@ -3330,6 +3549,7 @@ public class WebServer implements Runnable {
             return path.equals("/api/download") || path.equals("/api/delete")
                     || path.equals("/api/deletefull") || path.equals("/api/deletebatch")
                     || path.equals("/api/deletebatchfull")
+                    || path.equals("/api/recordbatch")
                     || path.equals("/api/setresume") || path.equals("/api/favorite")
                     || path.equals("/api/favfile") || path.equals("/api/playontv")
                     || path.equals("/api/setadb") || path.equals("/api/installapk")
@@ -3584,17 +3804,21 @@ public class WebServer implements Runnable {
 
         /** 读 assets 下的原始字节 */
         private byte[] readAsset(String name) {
+            InputStream is = null;
             try {
-                InputStream is = ctx.getAssets().open(name);
+                is = ctx.getAssets().open(name);
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 byte[] b = new byte[8192];
                 int n;
                 while ((n = is.read(b)) > 0) bos.write(b, 0, n);
-                is.close();
                 return bos.toByteArray();
             } catch (Exception e) {
                 Log.w("CastList", "readAsset " + name + ": " + e.getMessage());
                 return null;
+            } finally {
+                // v26 P4-8: 原实现只在正常路径关流，读中途抛异常（坏 APK / 内存压力）时
+                // 流没关，只能等 GC 回收。统一在 finally 里关。
+                closeQuietly(is);
             }
         }
 
@@ -4034,7 +4258,27 @@ public class WebServer implements Runnable {
         }
 
         /** UI-2 build 56：主页卡片流 + 搜索 + 可分页开关；首屏与 SSE 推送共用，静态提示/二维码仍在 dyn 外。build 65 删 eyebrow/大标题，build 67 删 intro，build 68 删「全部投屏」标题行并把导出 JSON 移到工具行。 */
-        private String listBodyHtml() {
+        private String listBodyHtml() { return listBodyHtml(dataFingerprint()); }
+
+        /**
+         * v26 P4-4: 列表 HTML 按数据指纹缓存。
+         * SSE 每个客户端各自重渲染一次全量列表（561 条记录时每次约 1 秒级），
+         * N 个客户端 = N 次渲染。缓存键与 SSE 判定「要不要重推」用的是同一个
+         * dataFingerprint()（记录版本号 + 任务状态 + 目录 mtime + 重试态），
+         * 所以命中缓存不会改变刷新时机，也不会显示过期内容。
+         */
+        private String listBodyHtml(String fpKey) {
+            synchronized (listBodyLock) {
+                if (listBodyCache != null && fpKey.equals(listBodyCacheKey)) return listBodyCache;
+                String html = buildListBodyHtml();
+                listBodyCache = html;
+                listBodyCacheKey = fpKey;
+                return html;
+            }
+        }
+
+        /** 真正渲染列表主体（缓存未命中时调用） */
+        private String buildListBodyHtml() {
             JSONArray arr = store.all();
             StringBuilder cards = new StringBuilder();
             for (int i = arr.length() - 1; i >= 0; i--) {
@@ -4126,9 +4370,18 @@ public class WebServer implements Runnable {
                 }
                 String searchText = esc(rawTitle + " " + r.optString("site_id", "") + " "
                         + r.optString("record_date", "") + " " + id);
-                cards.append("<article class=\"clip\" data-search=\"").append(searchText).append("\">")
-                        .append("<div class=\"clip-info\"><p class=\"clip-meta\">").append(date)
-                        .append(" · #").append(id);
+                // build 137: 卡片带 data-dl（是否有对应文件）与 data-id —— 前端据此做
+                // 「已下载 / 未下载」筛选与勾选。只有**没有对应文件**的记录才给勾选框：
+                // 批量删除只清理「没视频的列表项」，绝不牵扯任何已下载的视频。
+                cards.append("<article class=\"clip\" data-search=\"").append(searchText)
+                        .append("\" data-dl=\"").append(hasFile ? "1" : "0")
+                        .append("\" data-id=\"").append(id).append("\">")
+                        .append("<div class=\"clip-info\"><p class=\"clip-meta\">");
+                if (!hasFile) {
+                    cards.append("<label class=\"clip-pick\" title=\"勾选后可批量删除这条历史记录（电视果上没有对应文件）\">"
+                            + "<input type=\"checkbox\" class=\"rpick\" value=\"").append(id).append("\"></label> ");
+                }
+                cards.append(date).append(" · #").append(id);
                 if (!site.isEmpty()) cards.append(" · ").append(site);
                 cards.append("</p><h3>").append(title).append("</h3><p class=\"clip-state\">")
                         .append(esc(state)).append("</p></div><div class=\"clip-actions\">")
@@ -4141,7 +4394,14 @@ public class WebServer implements Runnable {
                     + "\"><h3>还没有投屏记录</h3><p>从手机向电视果投屏后，片库会在下次轮询时更新。</p></section>";
 
             // build 79: 列表末尾「回到顶端」。放在 clips 之后（#dyn 内，SSE 重建时内联 onclick 仍有效）。
-            clips += "<div class=\"list-end\"><button type=\"button\" class=\"btn\" id=\"backToTop\""
+            // build 136: 末尾这一行同时放分页导航（到首页/上一页/下一页/到尾页），整行右对齐（CSS .list-end）。
+            // 换页后要滚回分页条位置，否则用户点了「下一页」还停在页尾，看不到新的一页 —— libNav(...,true)。
+            clips += "<div class=\"list-end\">"
+                    + "<button type=\"button\" class=\"btn\" id=\"endFirst\" onclick=\"window.libNav('first',true)\">到首页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"endPrev\" onclick=\"window.libNav('prev',true)\">上一页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"endNext\" onclick=\"window.libNav('next',true)\">下一页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"endLast\" onclick=\"window.libNav('last',true)\">到尾页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"backToTop\""
                     + " onclick=\"window.scrollTo({top:0,behavior:'smooth'})\">⬆ 回到顶端</button></div>";
 
             // v17 P3-2: 磁盘统计复用 diskStatsJson()（与 /api/list 同一实现），不再单独遍历两遍。
@@ -4164,6 +4424,15 @@ public class WebServer implements Runnable {
             // build 65 删 eyebrow/大标题，build 67 删副标题与「⭐ 查看收藏」，build 68 删「全部投屏」标题行；导出 JSON 移到工具行（导航里没有的入口）
             String tools = "<div class=\"library-tools\">"
                     + "<input id=\"clipSearch\" class=\"clip-search\" type=\"search\" placeholder=\"搜索标题、站点、日期或 #编号\" aria-label=\"搜索投屏记录\">"
+                    // build 137: 按下载状态筛选 + 批量删除（只针对「没有对应文件」的记录）。
+                    // 勾选框由服务端只在无文件的卡片上渲染，批量删因此永远碰不到已下载的视频。
+                    + "<select id=\"clipFilter\" class=\"clip-filter\" title=\"按下载状态筛选历史条目\">"
+                    + "<option value=\"all\">全部状态</option>"
+                    + "<option value=\"dl\">已下载</option>"
+                    + "<option value=\"nodl\">未下载</option></select>"
+                    + "<span id=\"clipBulk\" class=\"clip-bulk\" hidden>"
+                    + "<button type=\"button\" class=\"btn\" id=\"clipSelAll\">☐ 全选本页</button>"
+                    + "<button type=\"button\" class=\"btn del\" id=\"clipDelSel\">✕ 删除选中</button></span>"
                     + "<label class=\"resume\" title=\"关闭后一次显示全部搜索结果\"><input type=\"checkbox\" id=\"pageToggle\" checked> 分页显示（每页 50 条）</label>"
                     + "<a class=\"btn\" href=\"/api/export\" title=\"导出全部投屏记录为 JSON 原始数据\">⬇ 导出 JSON</a>"
                     + "</div>";
@@ -4172,8 +4441,11 @@ public class WebServer implements Runnable {
                     + "<input type=\"checkbox\" id=\"resumeOnBoot\" onchange=\"setResume(this)\"" + (resumeOn ? " checked" : "")
                     + "> 重启后自动播放上次视频</label></div>"
                     + "<div id=\"clipPager\" class=\"pager\"><span class=\"page-info\" id=\"pageInfo\"></span>"
+                    // build 136: 分页导航补「到首页 / 到尾页」——条目多时不必一页页点。
+                    + "<button type=\"button\" class=\"btn\" id=\"pageFirst\">到首页</button>"
                     + "<button type=\"button\" class=\"btn\" id=\"pagePrev\">← 上一页</button>"
                     + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页 →</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"pageLast\">到尾页</button>"
                     // build 79: 跳到页尾的「连接手机」二维码卡片。#mobileQrCard 在 #dyn 之外，
                     // 用按钮 + scrollIntoView 而不是 <a href="#...">——panel.js 会拦截同源链接做软导航。
                     + "<button type=\"button\" class=\"btn\" id=\"pageMobile\" onclick=\"window.scrollToMobile()\">📱 到页尾安装手机端</button></div>";

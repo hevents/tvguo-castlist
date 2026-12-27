@@ -23,6 +23,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -103,6 +105,15 @@ public class MainActivity extends Activity {
     private List<JSONObject> searchRecords = new ArrayList<JSONObject>(); // 搜索结果（同一列表引用）
     private String searchQuery = "";          // 当前搜索词（旋转后恢复）
     private static final String K_SEARCH_QUERY = "rot.searchQuery";
+    // build 137: 搜索页「全部 / 已下载 / 未下载」筛选 + 勾选批量删除「没有对应文件的历史条目」
+    private static final String K_SEARCH_FILTER = "rot.searchFilter";
+    private String searchFilter = "all";
+    private final Set<Integer> selectedIds = new HashSet<Integer>();
+    private Button filterBtnAll, filterBtnDl, filterBtnNodl, delSelBtn, selAllBtn;
+    // build 138: 搜索页空态提示（没有匹配结果时显示，区分「没数据」与「没搜到」）
+    private TextView searchEmpty;
+    // build 139: 当前结果里可勾选（电视果上没有对应文件）的条目数 ——「全选」按钮的依据
+    private int selectableCount = 0;
     private TextView aboutText;               // 关于页正文（换主题时一并换色）
     private Theme theme = new Theme();        // 方案 A：TV 主题只读镜像，启动/刷新时查询
     /** A09: 请求代次——每次刷新自增，只有最新代次允许更新界面（防旧请求晚到覆盖新结果） */
@@ -180,6 +191,8 @@ public class MainActivity extends Activity {
             pendingTab      = savedInstanceState.getInt(K_TAB, -1);
             // build 80: 搜索词随旋转恢复；onCreate 末尾写回输入框并重新过滤
             searchQuery     = savedInstanceState.getString(K_SEARCH_QUERY, "");
+            // build 137: 搜索页的下载状态筛选随旋转恢复
+            searchFilter    = savedInstanceState.getString(K_SEARCH_FILTER, "all");
             pendingListPos  = savedInstanceState.getInt(K_LIST_POS, -1);
             pendingListTop  = savedInstanceState.getInt(K_LIST_TOP, 0);
             pendingListId   = savedInstanceState.getInt(K_LIST_ID, -1);
@@ -317,12 +330,57 @@ public class MainActivity extends Activity {
         searchUnderline.setBackgroundColor(theme.accent);
         searchView.addView(searchUnderline, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(2)));
+        // build 137: 筛选行（全部 / 已下载 / 未下载）+ 批量删除按钮。
+        // 「未下载」= 电视果上**没有对应文件**的历史条目（没下过、或已被空间清理回收）——
+        // 这正是用户在管理页里看不见、只能一条条点 ✕ 的那批。
+        LinearLayout filterBar = new LinearLayout(this);
+        filterBar.setOrientation(LinearLayout.HORIZONTAL);
+        filterBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        filterBtnAll = mkChip("全部", new View.OnClickListener() {
+            @Override public void onClick(View v) { setSearchFilter("all"); }
+        });
+        filterBtnDl = mkChip("已下载", new View.OnClickListener() {
+            @Override public void onClick(View v) { setSearchFilter("dl"); }
+        });
+        filterBtnNodl = mkChip("未下载", new View.OnClickListener() {
+            @Override public void onClick(View v) { setSearchFilter("nodl"); }
+        });
+        filterBar.addView(filterBtnAll);
+        filterBar.addView(filterBtnDl);
+        filterBar.addView(filterBtnNodl);
+        // build 139: 筛选行只留三档筛选；「全选 / 删除选中」挪到列表下方的底部操作栏
+        searchView.addView(filterBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        paintFilterButtons();
+        // build 138: 空态提示 View（筛选行下方、列表上方；无结果时显示并隐藏列表）
+        searchEmpty = new TextView(this);
+        searchEmpty.setTextSize(14);
+        searchEmpty.setTextColor(theme.muted);
+        searchEmpty.setPadding(dp(16), dp(18), dp(16), dp(18));
+        searchEmpty.setVisibility(View.GONE);
+        searchView.addView(searchEmpty, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         searchListView = new ListView(this);
-        searchAdapter = new RecordAdapter(searchRecords, false);
+        searchAdapter = new RecordAdapter(searchRecords, false, true); // build 137: 可勾选未下载条目做批量删
         searchListView.setAdapter(searchAdapter);
         attachPullRefresh(searchListView);
         searchView.addView(searchListView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        // build 139: 底部批量操作栏 ——「☐ 全选」+「✕ 删除选中（N）」，固定在列表下方
+        LinearLayout bulkBar = new LinearLayout(this);
+        bulkBar.setOrientation(LinearLayout.HORIZONTAL);
+        bulkBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        selAllBtn = mkChip("☐ 全选", new View.OnClickListener() {
+            @Override public void onClick(View v) { selectAll(); }
+        });
+        delSelBtn = mkChip("✕ 删除选中", new View.OnClickListener() {
+            @Override public void onClick(View v) { deleteSelected(); }
+        });
+        bulkBar.addView(selAllBtn);
+        bulkBar.addView(delSelBtn);
+        searchView.addView(bulkBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        updateSelCount();
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -397,6 +455,9 @@ public class MainActivity extends Activity {
         files.putAll(cachedFiles);
         partialFiles.clear();
         partialFiles.addAll(cachedPartial);
+        // build 137: 旋转重建后立刻按当前筛选重算搜索结果（否则新 Activity 的搜索列表是空的，
+        // 且「已下载/未下载」筛选要等下一次刷新才对得上缓存里的文件表）
+        applySearchFilter();
         if (cachedFavs != null) {
             favRecords.clear();
             favRecords.addAll(cachedFavs);
@@ -514,6 +575,8 @@ public class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         out.putInt(K_TAB, currentTab);
         out.putString(K_SEARCH_QUERY, searchQuery);
+        // build 137: 筛选状态随旋转保存
+        out.putString(K_SEARCH_FILTER, searchFilter);
         saveScroll(out, listView, adapter, K_LIST_POS, K_LIST_TOP, K_LIST_ID);
         saveScroll(out, favListView, favAdapter, K_FAV_POS, K_FAV_TOP, K_FAV_ID);
         // build 81: 搜索结果位置也随旋转保存
@@ -558,20 +621,128 @@ public class MainActivity extends Activity {
     private void applySearchFilter() {
         if (searchAdapter == null) return;
         searchRecords.clear();
-        String q = searchQuery == null ? "" : searchQuery.trim().toLowerCase(Locale.ROOT);
-        if (q.length() > 0) {
-            for (int i = 0; i < records.size(); i++) {
-                JSONObject r = records.get(i);
-                StringBuilder hay = new StringBuilder();
-                hay.append("#").append(r.optInt("id")).append(' ')
-                   .append(r.optString("title", "")).append(' ')
-                   .append(r.optString("site_id", "")).append(' ')
-                   .append(r.optString("record_date", "")).append(' ')
-                   .append(recFileName(r));
-                if (hay.toString().toLowerCase(Locale.ROOT).contains(q)) searchRecords.add(r);
-            }
+        String q = SearchFilter.norm(searchQuery);
+        for (int i = 0; i < records.size(); i++) {
+            JSONObject r = records.get(i);
+            // build 137: 叠加「已下载 / 未下载」筛选（按磁盘上有没有对应文件判定）
+            if (!searchFilterOk(r)) continue;
+            // build 138: 关键词为空 → 文本匹配直接通过（不过滤）；非空才做 contains。
+            // 改之前是 build 80 的「必须输入关键词才出结果」——空关键词时整页空白，
+            // 连带三个筛选按钮全部失效（手机端与网页端行为不一致的根因）。
+            if (!SearchFilter.textOk(SearchFilter.haystack(r, recFileName(r)), q)) continue;
+            searchRecords.add(r);
         }
         searchAdapter.notifyDataSetChanged();
+        // build 139: 当前结果里可勾选的条目数（「全选」按钮的依据）
+        selectableCount = SearchFilter.selectableCount(searchRecords, files.keySet());
+        // build 138: 顺带刷新筛选按钮上的实时计数 + 空态提示
+        paintFilterButtons();
+        updateEmptyState();
+        updateSelCount();
+    }
+
+    /** build 137: 下载状态筛选——磁盘上有没有对应文件为准（与服务端批量删的口径一致） */
+    private boolean searchFilterOk(JSONObject r) {
+        if (r == null) return false;
+        return SearchFilter.statusOk(searchFilter, files.containsKey(recFileName(r)));
+    }
+
+    /** build 137: 切换筛选并重算结果（顺手清掉勾选，避免删到看不见的条目） */
+    private void setSearchFilter(String f) {
+        searchFilter = f;
+        selectedIds.clear();
+        applySearchFilter();   // build 138: 内部会刷新按钮高亮与计数
+        updateSelCount();
+    }
+
+    /** build 137: 筛选按钮的选中态（当前项高亮）；build 138: 顺带刷新按钮上的实时计数 */
+    private void paintFilterButtons() {
+        // build 138: 计数按当前关键词口径（文本命中里各状态多少条）。
+        // 关键词为空时 = 片库全量分布：全部 / 有文件 / 没文件。
+        int[] c = SearchFilter.counts(records, files.keySet(), SearchFilter.norm(searchQuery));
+        if (filterBtnAll != null) {
+            filterBtnAll.setText("全部 " + c[0]);
+            filterBtnAll.setTextColor("all".equals(searchFilter) ? theme.accent : theme.muted);
+            filterBtnAll.setAlpha("all".equals(searchFilter) ? 1f : 0.6f);
+        }
+        if (filterBtnDl != null) {
+            filterBtnDl.setText("已下载 " + c[1]);
+            filterBtnDl.setTextColor("dl".equals(searchFilter) ? theme.accent : theme.muted);
+            filterBtnDl.setAlpha("dl".equals(searchFilter) ? 1f : 0.6f);
+        }
+        if (filterBtnNodl != null) {
+            filterBtnNodl.setText("未下载 " + c[2]);
+            filterBtnNodl.setTextColor("nodl".equals(searchFilter) ? theme.accent : theme.muted);
+            filterBtnNodl.setAlpha("nodl".equals(searchFilter) ? 1f : 0.6f);
+        }
+    }
+
+    /**
+     * build 138: 搜索页空态提示——有结果就隐藏，没结果就说清楚是「没搜到」还是「没数据」。
+     * 改之前手机端完全没有空态，一搜不到就一片白，用户分不清原因。
+     */
+    private void updateEmptyState() {
+        if (searchEmpty == null) return;
+        boolean empty = searchRecords.isEmpty();
+        searchEmpty.setVisibility(empty ? View.VISIBLE : View.GONE);
+        if (searchListView != null) searchListView.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (!empty) return;
+        String q = searchQuery == null ? "" : searchQuery.trim();
+        if (q.length() > 0) {
+            searchEmpty.setText("没有匹配的记录 —— 换个关键词，或把筛选切到「全部」。");
+        } else if (records.isEmpty()) {
+            searchEmpty.setText("还没有投屏记录 —— 从手机向电视果投屏后，片库会自动出现在这里。");
+        } else {
+            searchEmpty.setText("没有符合当前筛选条件的记录。");
+        }
+    }
+
+    /** build 137: 「删除选中」按钮上的数量与可用状态；build 139: 同时刷新「全选」按钮 */
+    private void updateSelCount() {
+        int n = selectedIds.size();
+        if (delSelBtn != null) {
+            delSelBtn.setText(n > 0 ? ("✕ 删除选中（" + n + "）") : "✕ 删除选中");
+            delSelBtn.setEnabled(n > 0);
+        }
+        if (selAllBtn != null) {
+            boolean all = selectableCount > 0 && n >= selectableCount;
+            selAllBtn.setText(all ? "☑ 取消全选" : "☐ 全选");
+            selAllBtn.setEnabled(selectableCount > 0);
+        }
+    }
+
+    /**
+     * build 139: 全选 / 取消全选 —— 只作用于**当前结果里「电视果上没有对应文件」的条目**。
+     * 有文件的条目本来就没有勾选框，选中也选不到它们，批量删不会碰到已下载的视频。
+     * 单次上限 500（与服务端 RecordBatch 一致），超出时提示分批删除。
+     */
+    private void selectAll() {
+        int[] ids = SearchFilter.selectableIds(searchRecords, files.keySet(), 500);
+        if (ids.length == 0) {
+            toast("当前结果里没有可勾选的记录（已下载的条目不能批量删）");
+            return;
+        }
+        if (selectableCount > 0 && selectedIds.size() >= selectableCount) {
+            selectedIds.clear();   // 已经全选 → 再点一次取消
+        } else {
+            selectedIds.clear();
+            for (int i = 0; i < ids.length; i++) selectedIds.add(ids[i]);
+            if (selectableCount > ids.length) {
+                toast("一次最多选 " + ids.length + " 条（当前可选 " + selectableCount + " 条），请分批删除");
+            }
+        }
+        if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
+        updateSelCount();
+    }
+
+    /** build 137: 勾选的记录 id 拼成 ids=1,2,3 */
+    private String joinIds() {
+        StringBuilder sb = new StringBuilder();
+        for (Integer id : selectedIds) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(id);
+        }
+        return sb.toString();
     }
 
     /** build 81: dp → px，搜索框高度/下划线用固定 dp，不同屏幕密度下光标都不会贴线 */
@@ -999,8 +1170,6 @@ public class MainActivity extends Activity {
                             // clear+addAll 保持同一 List 对象，否则适配器仍持旧引用导致列表空白
                             records.clear();
                             records.addAll(tmp);
-                            // build 80: 全量列表更新后同步刷新搜索结果（搜索页下拉刷新靠这里）
-                            applySearchFilter();
                             // build 81: 搜索页旋转重建后滚回原来那条；结果与列表/收藏同口径
                             if (pendingSearchPos >= 0) {
                                 restoreListPos(searchListView, searchRecords,
@@ -1011,6 +1180,10 @@ public class MainActivity extends Activity {
                             files.putAll(fileMap); // 保持同一 Map 对象，适配器 getView 每次读字段
                             partialFiles.clear();
                             partialFiles.addAll(partialSet); // v1.31 P2-3: 同一 Set 引用，保持同步
+                            // build 80: 全量列表更新后同步刷新搜索结果（搜索页下拉刷新靠这里）。
+                            // build 137: 必须放在 files/partialFiles 更新之后 —— 筛选「已下载/未下载」
+                            // 依赖 files（磁盘上有没有对应文件），提前调用会拿上一轮的旧文件表判定。
+                            applySearchFilter();
                             // 旋转缓存：供下次旋转直接渲染，不重新拉数据
                             cachedRecords = new ArrayList<JSONObject>(records);
                             cachedFiles = new HashMap<String, Long>(files);
@@ -1221,24 +1394,15 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "%.2f GB", gb);
     }
 
-    /** 与电视果 WebServer.safeFilename 完全一致，用于反查下载文件名 */
-    private static String safeFilename(String s) {
-        if (s == null || s.isEmpty()) s = "video";
-        String cleaned = s.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
-        if (cleaned.length() > 80) cleaned = cleaned.substring(0, 80);
-        return cleaned;
-    }
-
     /**
      * M1: 记录**实际落盘文件名**。同名不同片在电视端会另存为「标题 (2).mp4」，
      * 手机端必须读记录里的 file 字段，否则会去请求一个不存在的旧名字。
      * 旧记录没有 file 字段时回退到标题规则，保证升级后仍能正常播放/下载。
      */
     private static String recFileName(JSONObject r) {
-        if (r == null) return "video.mp4";
-        String f = r.optString("file", "");
-        if (f != null && !f.isEmpty()) return new File(f).getName(); // getName 防路径穿越
-        return safeFilename(r.optString("title", "video")) + ".mp4";
+        // build 138: 文件名口径统一收口到 SearchFilter.fileName
+        // （筛选判定、计数、勾选、播放、转存全部走同一个函数，不会各算各的）
+        return SearchFilter.fileName(r);
     }
 
     /** 播放：让电视果系统播放器播已下载文件 */
@@ -1644,14 +1808,113 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** build 137: 筛选/批量操作用的轻量按钮（与列表项里的 mkBtn 同风格，但字号略大便于点） */
+    private Button mkChip(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(12);
+        b.setTextColor(theme.accent);
+        b.setPadding(dp(10), dp(2), dp(10), dp(2));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    /**
+     * build 137: 批量删除勾选的「没有对应文件」的历史记录。
+     * 走服务端新接口 /api/recordbatchpreview（预览 + 签名）→ /api/recordbatch（提交），
+     * 与网页端同一套语义：只删历史记录，绝不动已下载的视频文件。
+     */
+    private void deleteSelected() {
+        if (selectedIds.isEmpty()) { toast("请先勾选要删除的记录"); return; }
+        final String ids = joinIds();
+        final ApiClient c = api;
+        pool().execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (c == null) { toast("未连接电视果"); return; }
+                    String pv = c.get("/api/recordbatchpreview?ids=" + ids);
+                    final JSONObject p = new JSONObject(pv);
+                    if (!p.optBoolean("ok")) {
+                        toast(p.optString("msg", "无法确认删除范围"));
+                        return;
+                    }
+                    final int count = p.optInt("count", 0);
+                    final int fav = p.optInt("favCount", 0);
+                    final int skip = p.optInt("skipCount", 0);
+                    final String sig = p.optString("sig", "");
+                    final JSONArray titles = p.optJSONArray("titles");
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            StringBuilder sb = new StringBuilder();
+                            if (titles != null) {
+                                int n = Math.min(5, titles.length());
+                                for (int i = 0; i < n; i++) {
+                                    sb.append("· ").append(titles.optString(i, "")).append('\n');
+                                }
+                                if (titles.length() > 5) sb.append("… 共 ").append(titles.length()).append(" 条\n");
+                            }
+                            String msg = "确定删除选中的 " + count + " 条历史记录？\n" + sb
+                                    + "\n这些记录在电视果上没有对应文件，删除只清理播放历史，不影响已下载的视频。\n删除后不可恢复。";
+                            if (fav > 0) msg += "\n⚠️ 其中 " + fav + " 条是收藏记录，删除后收藏也会一并消失。";
+                            if (skip > 0) msg += "\n另有 " + skip + " 条已有对应文件，将被跳过。";
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("批量删除历史记录")
+                                    .setMessage(msg)
+                                    .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(android.content.DialogInterface d, int which) {
+                                            pool().execute(new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    try {
+                                                        if (c == null) { toast("未连接电视果"); return; }
+                                                        String s = c.get("/api/recordbatch?ids=" + ids
+                                                                + "&sig=" + ApiClient.enc(sig));
+                                                        JSONObject j = new JSONObject(s);
+                                                        if (j.optInt("code") == 409) {
+                                                            toast(j.optString("msg", "列表已更新，请下拉刷新后重试"));
+                                                            loadData();
+                                                            return;
+                                                        }
+                                                        toast(j.optString("msg", "已删除"));
+                                                        selectedIds.clear();
+                                                        updateSelCount();
+                                                        loadData();
+                                                    } catch (Exception e) {
+                                                        toast("请求失败：" + e.getMessage());
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    })
+                                    .setNegativeButton("取消", null)
+                                    .show();
+                        }
+                    });
+                } catch (Exception e) {
+                    toast("无法确认删除范围：" + e.getMessage());
+                }
+            }
+        });
+    }
+
     /** 列表适配器：纯代码构建每条目的四个按钮；收藏模式下收藏按钮显示"取消收藏" */
     private class RecordAdapter extends BaseAdapter {
         private final List<JSONObject> data;
         private final boolean favMode;
+        // build 137: 搜索页可勾选「电视果上没有对应文件」的条目，批量清理没视频的列表项
+        private final boolean selectable;
 
         RecordAdapter(List<JSONObject> data, boolean favMode) {
+            this(data, favMode, false);
+        }
+
+        RecordAdapter(List<JSONObject> data, boolean favMode, boolean selectable) {
             this.data = data;
             this.favMode = favMode;
+            this.selectable = selectable;
         }
 
         @Override
@@ -1671,18 +1934,40 @@ public class MainActivity extends Activity {
 
             final JSONObject rec = data.get(position);
 
-            TextView tvTitle = new TextView(MainActivity.this);
-            tvTitle.setText("#" + rec.optInt("id") + "  " + rec.optString("title", "(无标题)"));
-            tvTitle.setTextSize(15);
-            tvTitle.setTextColor(theme.ink);
-            item.addView(tvTitle);
-
             String fn = recFileName(rec);
             Long size = files.get(fn); // 有体积记录即表示电视果上确有该文件
             boolean has = size != null || rec.optBoolean("downloaded", false);
             // v1.31 P2-3: 完整性未验证的文件即使已下载也不可播放 / 转存，避免把截断片当完整片
             boolean partial = partialFiles.contains(fn);
             boolean ready = has && !partial;
+
+            TextView tvTitle = new TextView(MainActivity.this);
+            tvTitle.setText("#" + rec.optInt("id") + "  " + rec.optString("title", "(无标题)"));
+            tvTitle.setTextSize(15);
+            tvTitle.setTextColor(theme.ink);
+            // build 137: 搜索页可勾选「电视果上没有对应文件」的条目做批量清理。
+            // 已有文件的条目不给勾选框 —— 批量删只动历史记录，绝不牵扯已下载的视频。
+            if (selectable && !files.containsKey(fn)) {
+                LinearLayout head = new LinearLayout(MainActivity.this);
+                head.setOrientation(LinearLayout.HORIZONTAL);
+                head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                final CheckBox cb = new CheckBox(MainActivity.this);
+                final int rid = rec.optInt("id");
+                cb.setChecked(selectedIds.contains(rid));
+                cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean checked) {
+                        if (checked) selectedIds.add(rid); else selectedIds.remove(rid);
+                        updateSelCount();
+                    }
+                });
+                head.addView(cb);
+                head.addView(tvTitle, new LinearLayout.LayoutParams(0,
+                        LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                item.addView(head);
+            } else {
+                item.addView(tvTitle);
+            }
             TextView meta = new TextView(MainActivity.this);
             String extra = favMode && rec.has("fav_date")
                     ? " · 收藏于 " + rec.optString("fav_date", "") : "";

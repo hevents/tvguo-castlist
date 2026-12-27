@@ -223,7 +223,12 @@ public final class TvGuoDiscovery {
                     if (!(a instanceof java.net.Inet4Address) || a.isLoopbackAddress()
                             || a.isLinkLocalAddress()) continue;
                     String ip = a.getHostAddress();
-                    if (local24.isEmpty()) local24 = ip.substring(0, ip.lastIndexOf('.') + 1); // 本机 /24
+                    // v26 P3-2: 原实现带尾点（"192.168.5."），而 segsFor() 生成的前缀不带尾点（"192.168.5"），
+                    // 于是下面 prefixes.contains(local24) 恒为 false —— v18 P3-4 的「本机网段置顶」从未生效：
+                    // 排序 + subList(0,4) 封顶后，本机所在 /24 可能被截掉，手机先扫错的 4 个网段，
+                    // 企业/校园 Wi-Fi（/21、/16、客户端隔离）下直接表现为「探测不到电视果」。
+                    // 与本方法末尾 WifiManager 兜底分支的写法（不带尾点）保持一致。
+                    if (local24.isEmpty()) local24 = ip.substring(0, ip.lastIndexOf('.')); // 本机 /24（不带尾点）
                     if (!(ip.startsWith("192.168.") || ip.startsWith("10.")
                             || (ip.startsWith("172.") && isPrivate172(ip)))) continue;
                     short plen = ifa.getNetworkPrefixLength();

@@ -63,6 +63,27 @@ function Get-RemoteSize([string]$name) {
     } catch { return 0 }
 }
 
+# 文件名净化：设备返回的 file / title 一律当作不可信输入。
+# 只保留最后一段文件名（丢掉 ../ 与 \ 目录成分），再替换 Windows 非法字符，
+# 避免 "..\..\evil.bat" 这类名字沿 .. 逃出下载目录、在用户权限下写出任意文件。
+# 口径与手机端 new File(f).getName()、download_favorites.py 的 win_name() 一致。
+function Get-SafeFileName([string]$raw) {
+    if ($null -eq $raw) { return "" }
+    $n = [string]$raw
+    if ([string]::IsNullOrWhiteSpace($n)) { return "" }
+    # 1) 去掉目录成分（含 ../ 与 /）
+    try { $n = [IO.Path]::GetFileName($n) } catch { }
+    # 2) 兜底：仍含分隔符或 Windows 非法字符就替换成 _
+    $n = $n -replace '[\\/]', '_'
+    $n = $n -replace '[:\*?"<>|]', '_'
+    # 3) 去掉首尾空白与点（"." / ".." 会被清空）
+    $n = $n.Trim().Trim('.')
+    if ([string]::IsNullOrWhiteSpace($n)) { return "" }
+    # 4) 过长截断（与手机端 safeFilename 的 80 字上限一致）
+    if ($n.Length -gt 80) { $n = $n.Substring(0, 80) }
+    return $n
+}
+
 # ================= 方案A：地址自动发现 =================
 
 # 300ms 快速 TCP 探活：不可达的内网 IP（旧地址）不必等 HTTP 超时，立即淘汰
@@ -267,8 +288,9 @@ function Resolve-Device {
 
 # ================= 下载（与旧版一致） =================
 
-function Save-One([string]$name, [int64]$want, [int]$idx, [int]$total) {
-    $dest = Join-Path $Dir $name
+# $remote = 设备上的文件名（用于 /dav/ 请求）；$safe = 净化后的本地文件名（用于落盘）
+function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string]$safe) {
+    $dest = Join-Path $Dir $safe
     $part = $dest + ".part"
     if (-not $Force -and (Test-Path $dest)) {
         $len = (Get-Item $dest).Length
@@ -277,12 +299,21 @@ function Save-One([string]$name, [int64]$want, [int]$idx, [int]$total) {
     $have = 0
     if (Test-Path $part) { $have = (Get-Item $part).Length }
     if ($have -gt $want) { Remove-Item $part -Force; $have = 0 }
+    # v27 P4-1: .part 已经是完整大小（上次 Move-Item 失败 / 两次运行撞车留下）时直接转正，
+    # 不要再带 Range 续传——服务端会回 416，连续 3 次重试全失败，
+    # 用户重跑脚本还是同一条路径，只能手工删 .part 才能恢复。
+    if ($have -gt 0 -and $want -gt 0 -and $have -eq $want) {
+        try {
+            Move-Item -Force $part $dest
+            return "ok"
+        } catch { }
+    }
     $err = $null
     for ($try = 1; $try -le 3; $try++) {
         $fs = $null
         $resp = $null
         try {
-            $req = [Net.HttpWebRequest]::Create($Base + "/dav/" + [uri]::EscapeDataString($name))
+            $req = [Net.HttpWebRequest]::Create($Base + "/dav/" + [uri]::EscapeDataString($remote))
             $req.Proxy = $null
             $req.Timeout = 30000
             $req.ReadWriteTimeout = 60000
@@ -295,7 +326,7 @@ function Save-One([string]$name, [int64]$want, [int]$idx, [int]$total) {
             $buf = New-Object byte[] 65536
             $got = $have
             $lastPct = -1
-            $label = $name
+            $label = $safe
             if ($label.Length -gt 22) { $label = $label.Substring(0, 10) + "…" + $label.Substring($label.Length - 11) }
             while ($true) {
                 $n = $resp.GetResponseStream().Read($buf, 0, $buf.Length)
@@ -319,6 +350,10 @@ function Save-One([string]$name, [int64]$want, [int]$idx, [int]$total) {
             if ($fs) { try { $fs.Close() } catch {} }
             if ($resp) { try { $resp.Close() } catch {} }
             if (Test-Path $part) { $have = (Get-Item $part).Length } else { $have = 0 }
+            # v27 P4-1: 服务端回 416（请求范围超出文件）但 .part 已经够大 —— 视为已下完，直接转正
+            if ($err -match '416' -and $have -gt 0 -and $want -gt 0 -and $have -ge $want) {
+                try { Move-Item -Force $part $dest; return "ok" } catch { }
+            }
             [Console]::WriteLine()
             Say ("  重试 {0}/3：{1}" -f $try, $err) "DarkYellow"
             Start-Sleep -Seconds 2
@@ -379,15 +414,24 @@ $sumNew = 0L; $t0 = Get-Date
 $i = 0
 foreach ($r in $recs) {
     $i++
-    $name = [string]$r.file
-    if ([string]::IsNullOrWhiteSpace($name)) { $name = ([string]$r.title) + ".mp4" }
+    # 远端文件名（用于 /dav/ 请求）与本地文件名（用于落盘）分开处理：
+    # 设备返回的 file / title 一律是不可信输入，本地落盘前必须净化，
+    # 否则 "..\..\evil.bat" 会沿 .. 逃出下载目录、在用户权限下写出任意文件。
+    $remoteName = [string]$r.file
+    if ([string]::IsNullOrWhiteSpace($remoteName)) { $remoteName = ([string]$r.title) + ".mp4" }
+    $name = Get-SafeFileName $remoteName
+    if (-not $name) {
+        $fail++
+        Say ("[{0}/{1}] 失败：文件名非法，已跳过  {2}" -f $i, $recs.Count, $remoteName) "Red"
+        continue
+    }
     if (-not $r.downloaded) {
         $notOnDev++
         Say ("[{0}/{1}] 跳过：设备上尚未下载  {2}" -f $i, $recs.Count, $name) "DarkYellow"
         continue
     }
     $want = [int64]$r.size
-    if ($want -le 0) { $want = Get-RemoteSize $name }
+    if ($want -le 0) { $want = Get-RemoteSize $remoteName }
     if ($want -le 0) {
         $fail++
         Say ("[{0}/{1}] 失败：取不到远端大小  {2}" -f $i, $recs.Count, $name) "Red"
@@ -400,7 +444,7 @@ foreach ($r in $recs) {
         continue
     }
     Say ("[{0}/{1}] 下载 {2} MB  {3}" -f $i, $recs.Count, (Mb $want), $name) "Green"
-    $res = Save-One $name $want $i $recs.Count
+    $res = Save-One $remoteName $want $i $recs.Count $name
     if ($res -eq "ok") { $okNew++; $sumNew += $want }
     elseif ($res -eq "skip") { $okSkip++ }
     else { $fail++; Say ("  失败：{0}  {1}" -f $res, $name) "Red" }

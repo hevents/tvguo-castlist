@@ -5,6 +5,78 @@
 <p id="foot"><small>服务运行在电视果本机 · 下载文件保存在 {{DL_DIR}} · 订阅模式：数据变化自动更新，页面不刷新</small></p>
 <script>
 var libQuery='',libPage=1,libPaging=true;
+/* build 137: 「已下载 / 未下载」筛选 + 勾选批量删除（只针对没有对应文件的历史记录）。
+   libFilter: all / dl / nodl；libPicked: 已勾选的记录 id 集合。
+   服务端只在**没有对应文件**的卡片上渲染勾选框（.rpick），所以批量删除永远碰不到已下载的视频。 */
+var libFilter='all';
+window.libPicked={};
+window.libFilterOk=function(el){
+var m=window.libFilter;
+if(m==='dl')return el.getAttribute('data-dl')==='1';
+if(m==='nodl')return el.getAttribute('data-dl')==='0';
+return true;};
+/* build 138: 按当前关键词口径统计三档条数 {全部, 已下载, 未下载} —— 给筛选下拉做实时计数。
+   与手机端 SearchFilter.counts 同口径：关键词为空 = 片库全量分布。 */
+window.libCounts=function(list,q){
+q=(q==null?window.libQuery:q).trim().toLowerCase();
+var c=[0,0,0];
+for(var i=0;i<list.length;i++){var el=list[i];
+if(q&&el.getAttribute('data-search').toLowerCase().indexOf(q)<0)continue;
+c[0]++;
+if(el.getAttribute('data-dl')==='1')c[1]++;else c[2]++;}
+return c;
+};
+window.libPickBoxes=function(){
+var out=[],boxes=document.querySelectorAll('#clipList .rpick');
+for(var i=0;i<boxes.length;i++){var b=boxes[i],a=b;
+while(a&&a.className!=='clip')a=a.parentNode;
+if(a&&!a.hidden)out.push(b);}
+return out;};
+window.libSelAll=function(on){
+var bs=window.libPickBoxes();
+for(var i=0;i<bs.length;i++){bs[i].checked=on;var id=bs[i].value;
+if(on)window.libPicked[id]=1;else delete window.libPicked[id];}
+window.libBulkSync();};
+window.libBulkSync=function(){
+var boxes=document.querySelectorAll('#clipList .rpick'),has=boxes.length>0,n=0;
+for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))n++;}
+var btn=document.getElementById('clipDelSel');
+if(btn)btn.textContent=n?('✕ 删除选中（'+n+'）'):'✕ 删除选中';
+var bulk=document.getElementById('clipBulk');
+if(bulk)bulk.hidden=!(window.libFilter==='nodl'&&has);};
+window.libDelSel=function(){
+var ids=[];for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))ids.push(k);}
+if(!ids.length){showToast('请先勾选要删除的记录','err');return;}
+var q='ids='+ids.join(',');
+pageFetch('/api/recordbatchpreview?'+q).then(function(r){return r.json();}).then(function(p){
+if(!p||!p.ok){showToast((p&&p.msg)||'无法确认删除范围','err');return null;}
+var t=p.titles||[],names=t.slice(0,5).map(function(x){return '· '+x;}).join('\n');
+var more=t.length>5?('\n… 共 '+t.length+' 条'):'';
+var msg='确定删除选中的 '+p.count+' 条历史记录？\n'+(names+more)
++'\n\n这些记录在电视果上没有对应文件，删除只清理播放历史，不影响任何已下载的视频。\n删除后不可恢复。';
+if(p.favCount>0)msg+='\n⚠️ 其中 '+p.favCount+' 条是收藏记录，删除后收藏也会一并消失。';
+if(p.skipCount>0)msg+='\n另有 '+p.skipCount+' 条已有对应文件（可能刚下载完成），将被跳过。';
+return askConfirm(msg).then(function(yes){if(!yes)return null;
+return pageFetch('/api/recordbatch?'+q+'&sig='+encodeURIComponent(p.sig||'')).then(function(r){return r.json();})
+.then(function(j){if(j&&j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');
+setTimeout(function(){location.reload();},1200);return null;}
+showToast((j&&j.msg)||'删除完成',(j&&j.ok)?'ok':'err');
+window.libPicked={};
+setTimeout(function(){location.reload();},600);});});}).catch(function(){showToast('删除请求失败','err');});};
+/* build 136: 分页导航（到首页 / 上一页 / 下一页 / 到尾页）——页首分页条与列表末尾导航行共用。
+   libPage / libPaging 是本页顶层 var（= window.*）；apply() 是 initLibrary 内部的局部函数，
+   而末尾导航按钮在 #dyn 里（SSE 重建 #dyn 后会被换掉），故把 apply 与总页数挂到 window 上，
+   页面内任意按钮都能调用。scrollTop=true 时滚回分页条位置（换页后要看新的一页）。 */
+window.libPages=1;window.libApply=null;
+window.libNav=function(kind,scrollTop){
+var ap=window.libApply;if(!ap)return;
+var pages=window.libPages,p=window.libPage;
+if(kind==='first')p=1;else if(kind==='prev')p=p-1;else if(kind==='next')p=p+1;else if(kind==='last')p=pages;
+if(p<1)p=1;if(p>pages)p=pages;
+if(p!==window.libPage){window.libPage=p;ap();}
+if(scrollTop){var pg=document.getElementById('clipPager');
+if(pg&&pg.scrollIntoView)pg.scrollIntoView({behavior:'smooth',block:'start'});
+else window.scrollTo({top:0,behavior:'smooth'});}};
 /* build 79: 分页器「到页尾安装手机端」——平滑滚到页尾二维码卡片。
    #mobileQrCard 在 #dyn 之外，SSE 重建 #dyn 不会影响它；卡片缺失时回退滚到页底。 */
 window.scrollToMobile=function(){
@@ -18,12 +90,22 @@ var all=list.querySelectorAll('.clip'),search=document.getElementById('clipSearc
 var toggle=document.getElementById('pageToggle'),empty=document.getElementById('clipEmpty');
 var pager=document.getElementById('clipPager'),info=document.getElementById('pageInfo');
 var prev=document.getElementById('pagePrev'),next=document.getElementById('pageNext');
+/* build 136: 首尾两处导航按钮（页首 pageFirst/pageLast，页尾 endFirst/endLast…） */
+var first=document.getElementById('pageFirst'),last=document.getElementById('pageLast');
 if(!search||!toggle||!empty||!pager)return;
 try{var saved=localStorage.getItem('tvguo-page-mode');if(saved!==null)libPaging=saved==='1';}catch(e){}
 toggle.checked=libPaging;search.value=libQuery;
 function apply(){
 var q=libQuery.trim().toLowerCase(),matches=[];
-for(var i=0;i<all.length;i++){if(!q||all[i].getAttribute('data-search').toLowerCase().indexOf(q)>=0)matches.push(all[i]);}
+for(var i=0;i<all.length;i++){var el=all[i];
+if(!q||el.getAttribute('data-search').toLowerCase().indexOf(q)>=0){
+if(window.libFilterOk(el))matches.push(el);}}
+/* build 138: 筛选下拉带上实时计数（按当前关键词口径，关键词为空时=全量分布） */
+var cnt=window.libCounts(all,libQuery),sel=document.getElementById('clipFilter');
+if(sel&&sel.options&&sel.options.length>=3){
+sel.options[0].text='全部状态 ('+cnt[0]+')';
+sel.options[1].text='已下载 ('+cnt[1]+')';
+sel.options[2].text='未下载 ('+cnt[2]+')';}
 var pages=libPaging?Math.max(1,Math.ceil(matches.length/50)):1;
 if(libPage>pages)libPage=pages;if(libPage<1)libPage=1;
 var start=libPaging?(libPage-1)*50:0,end=libPaging?Math.min(libPage*50,matches.length):matches.length;
@@ -35,14 +117,34 @@ if(h)h.textContent=q?'没有匹配的记录':'还没有投屏记录';
 if(p)p.textContent=q?'换个关键词，或关闭搜索后再试。':'从手机向电视果投屏后，片库会在下次轮询时更新。';}
 pager.style.display=matches.length?'flex':'none';
 if(info)info.textContent=libPaging?('共 '+matches.length+' 条 · 显示 '+(start+1)+'–'+end+' / '+matches.length+' 条 · 第 '+libPage+' / '+pages+' 页'):('共 '+matches.length+' 条 · 全部显示');
-if(prev)prev.disabled=!libPaging||libPage<=1;if(next)next.disabled=!libPaging||libPage>=pages;}
+if(prev)prev.disabled=!libPaging||libPage<=1;if(next)next.disabled=!libPaging||libPage>=pages;
+if(first)first.disabled=!libPaging||libPage<=1;if(last)last.disabled=!libPaging||libPage>=pages;
+window.libPages=pages;window.libBulkSync();}
 search.oninput=function(){libQuery=search.value;libPage=1;apply();};
 toggle.onchange=function(){libPaging=toggle.checked;libPage=1;
 try{localStorage.setItem('tvguo-page-mode',libPaging?'1':'0');}catch(e){}apply();};
-if(prev)prev.onclick=function(){if(libPage>1){libPage--;apply();}};
-if(next)next.onclick=function(){var q=libQuery.trim().toLowerCase(),n=0;
-for(var i=0;i<all.length;i++)if(!q||all[i].getAttribute('data-search').toLowerCase().indexOf(q)>=0)n++;
-if(libPage<Math.ceil(n/50)){libPage++;apply();}};apply();startDownloadProgress();}
+/* build 136: 四个翻页按钮统一走 window.libNav（页尾按钮带 scrollTop=true 换页后滚回顶部）。
+   原 next 按钮自己重算匹配数（与 apply 内的 pages 逻辑重复），改为用 apply 算出的 window.libPages。 */
+if(prev)prev.onclick=function(){window.libNav('prev',false);};
+if(next)next.onclick=function(){window.libNav('next',false);};
+if(first)first.onclick=function(){window.libNav('first',false);};
+if(last)last.onclick=function(){window.libNav('last',false);};
+/* build 137: 筛选下拉 + 批量删除按钮。筛选值存在 window.libFilter，
+   SSE 重建 #dyn 后新 select 也要恢复当前筛选值，所以每次 init 都要回填。 */
+var filter=document.getElementById('clipFilter');
+if(filter){filter.value=window.libFilter;filter.onchange=function(){
+window.libFilter=filter.value;libPage=1;window.libPicked={};apply();};}
+var selAll=document.getElementById('clipSelAll'),delSel=document.getElementById('clipDelSel');
+if(selAll)selAll.onclick=function(){window.libSelAll(true);};
+if(delSel)delSel.onclick=function(){window.libDelSel();};
+/* 勾选框事件委托到 document —— 卡片会被 SSE 整棵换掉，绑在元素上会失效；
+   事件监听器只装一次（__libPickBound），避免每次 init 叠加。 */
+if(!window.__libPickBound){window.__libPickBound=true;
+document.addEventListener('change',function(e){var t=e.target;
+if(t&&t.className==='rpick'){var id=t.value;
+if(t.checked)window.libPicked[id]=1;else delete window.libPicked[id];
+window.libBulkSync();}});}
+window.libApply=apply;apply();startDownloadProgress();}
 function dlFmt(b){
 /* build 80: 原来 <1MB 一律显示裸 B（801781B/s 很难读）→ 改为 >=1024 就用 KB。
    体积与速度共用这个函数，所以「8.9MB / 147.5MB」保持不变。 */

@@ -42,6 +42,11 @@ public class Store {
     private volatile boolean lastSaveOk = true;
     /** v5 P2-5: 坏文件只读保护的原因摘要，供 /api/list 传给前端显示，便于远程排查 */
     private volatile String loadError = "";
+    /** v26 P4-4: all() 的深拷贝快照缓存（按 rev 判定）。
+     *  原实现每次都「全量序列化 + 全量重新解析」——561 条记录时 /api/list 平均近 500ms、
+     *  主页渲染更慢，而同一次数据变更会被多个调用方反复索要同一份快照。 */
+    private JSONArray allCache = null;
+    private long allCacheRev = -1;
 
     public long revision() { return rev; }
 
@@ -214,6 +219,9 @@ public class Store {
             lastSaveOk = false;
             return false;
         }
+        // v26 P4-4: 落盘打点——排查「清理一次删 N 个文件要写几次盘」时用
+        // （改前清理 20 个文件 = 20 次全量写盘，改后 = 1 次）。
+        Log.d("CastList", "Store.save() records=" + records.size());
         File tmp = new File(file.getPath() + ".tmp");
         FileOutputStream fos = null;
         boolean ok = false;
@@ -374,10 +382,25 @@ public class Store {
         }
     }
 
-    /** 返回全部记录的快照（JSONArray） */
+    /**
+     * 返回全部记录的快照（JSONArray）。
+     *
+     * v26 P4-4: 同一个 rev 下复用同一份深拷贝快照，不再每次「全量序列化 + 全量重新解析」。
+     * 缓存有效性：所有写路径都以 save() 收尾——成功则 rev++、失败则整体回滚，
+     * 因此 rev 变化即代表数据变化，缓存不会过期；尚未落盘的中间态不会进缓存。
+     *
+     * ⚠ 返回的是共享快照，调用方只能读：不要修改数组本身或其元素。
+     *   现有 12 处调用方（列表渲染 / /api/list / /api/files / 清理映射 / 级联删除 等）
+     *   已逐个核对为只读遍历。
+     */
     public synchronized JSONArray all() {
-        try { return new JSONArray(records.toString()); }
-        catch (Exception e) { return new JSONArray(); }
+        if (allCache != null && allCacheRev == rev) return allCache;
+        try {
+            JSONArray snap = new JSONArray(records.toString());
+            allCache = snap;
+            allCacheRev = rev;
+            return snap;
+        } catch (Exception e) { return new JSONArray(); }
     }
 
     /** P0-1: 按 id 查「活对象」，仅供 Store 内部写路径使用。
