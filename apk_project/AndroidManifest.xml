@@ -2,8 +2,16 @@
 <!-- 电视果投屏列表 APK 清单：开机自启 + 前台服务 + 局域网 HTTP 服务 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tvguo.castlist"
-    android:versionCode="20"
-    android:versionName="2.1">
+    android:versionCode="21"
+    android:versionName="2.2">
+
+    <!-- v26 P4-2: 显式声明 SDK 级别，不再完全依赖 build.sh 注入。
+         用 IDE / 手工 aapt2 link 构建时 targetSdkVersion 会退化成旧默认值，
+         行为回到 legacy（隐式 PendingIntent、明文流量、通知策略等），
+         Android 14+ 还会直接拒绝安装 targetSdk 低于 23 的包。
+         数值必须与 apk_project/build.sh 的 min-sdk-version 21 / target-sdk-version 30 一致。
+         （注：XML 注释里不能出现连续两个连字符，也不能出现裸的尖括号，写注释时避开） -->
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
 
     <!-- 局域网 HTTP + 访问本机 DLNA + 下载视频 -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -53,8 +61,19 @@
             </intent-filter>
         </receiver>
 
-        <!-- 开机自启广播接收器：部分国产固件会砍 BOOT_COMPLETED，加了多重 action 兜底 -->
-        <receiver android:name=".BootReceiver" android:enabled="true" android:exported="true">
+        <!-- 开机自启广播接收器：部分国产固件会砍 BOOT_COMPLETED，加了多重 action 兜底。
+             v26 P4-5: 自定义 action com.tvguo.castlist.START 不能对同机任意应用开放
+             （否则谁都能把常驻服务拉起来）。这里要求发送方持有
+             android.permission.INTERACT_ACROSS_USERS_FULL —— 该权限是 signature|privileged，
+             只有系统与特权应用（如 adb 的 com.android.shell，实测 granted=true）能持有，
+             普通第三方应用拿不到 → 第三方 APK 发 START 会被系统直接拒收。
+             （实测：manifest receiver 里 Binder.getCallingUid() 返回的是应用自己的 uid，
+               无法据此判断发送方，所以只能走系统权限门禁） -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />

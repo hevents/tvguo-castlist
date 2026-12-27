@@ -43,10 +43,31 @@ for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))n++;}
 var btn=document.getElementById('clipDelSel');
 if(btn)btn.textContent=n?('✕ 删除选中（'+n+'）'):'✕ 删除选中';
 var bulk=document.getElementById('clipBulk');
-if(bulk)bulk.hidden=!(window.libFilter==='nodl'&&has);};
+/* build 142 (P4-1): 原来只在「未下载」筛选下显示批量栏，但勾选框在所有筛选下都渲染，
+   「全部 / 已下载」里能勾上却找不到操作入口（手机端底部操作栏是常显的，两端不一致）。
+   改为「DOM 里有勾选框就显示」，勾得上就一定删得掉。 */
+if(bulk)bulk.hidden=!has;};
+/* build 141 (P3-C): SSE 整段重建 #dyn 后，勾选框都是新的未选中态，而 libPicked 还留着 id，
+   于是「按钮显示已选 2 条，复选框却全空」。apply() 每次渲染后调用本函数：
+   仍在 DOM 里的 id 勾回去；已从 DOM 消失的 id（记录被删 / 换页后重渲染丢失）剔除，
+   否则按钮计数会一直虚高、libDelSel 还会拿不存在的 id 去请求。 */
+window.libRestorePicked=function(){
+var boxes=document.querySelectorAll('#clipList .rpick'),live={},i;
+for(i=0;i<boxes.length;i++)live[String(boxes[i].value)]=boxes[i];
+for(var k in window.libPicked){if(!window.libPicked.hasOwnProperty(k))continue;
+if(live.hasOwnProperty(k))live[k].checked=true;else delete window.libPicked[k];}
+window.libBulkSync();};
 window.libDelSel=function(){
 var ids=[];for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))ids.push(k);}
 if(!ids.length){showToast('请先勾选要删除的记录','err');return;}
+/* build 142 (P4-2): 服务端 RecordBatch.MAX_IDS=500 且超限静默截断，保留的是 id 升序里的
+   前 500（最旧的一批）；而列表按「新→旧」展示、按钮却报 800 条，用户既看不出一致性，
+   也不知道实际删哪一半。这里先按 id 降序（最新优先）截到 500，让删除集合与用户先看到的
+   那批对齐，并把「本次未提交多少条」写进确认框——不再让服务端偷偷丢掉一半。 */
+var dropped=0;
+if(ids.length>500){
+ids.sort(function(a,b){return Number(b)-Number(a);});
+dropped=ids.length-500;ids=ids.slice(0,500);}
 var q='ids='+ids.join(',');
 pageFetch('/api/recordbatchpreview?'+q).then(function(r){return r.json();}).then(function(p){
 if(!p||!p.ok){showToast((p&&p.msg)||'无法确认删除范围','err');return null;}
@@ -56,13 +77,16 @@ var msg='确定删除选中的 '+p.count+' 条历史记录？\n'+(names+more)
 +'\n\n这些记录在电视果上没有对应文件，删除只清理播放历史，不影响任何已下载的视频。\n删除后不可恢复。';
 if(p.favCount>0)msg+='\n⚠️ 其中 '+p.favCount+' 条是收藏记录，删除后收藏也会一并消失。';
 if(p.skipCount>0)msg+='\n另有 '+p.skipCount+' 条已有对应文件（可能刚下载完成），将被跳过。';
+if(dropped>0)msg+='\n⚠️ 一次最多删除 500 条：本次按「最新优先」只处理前 500 条，另有 '+dropped+' 条本次未提交（请分批删除）。';
 return askConfirm(msg).then(function(yes){if(!yes)return null;
 return pageFetch('/api/recordbatch?'+q+'&sig='+encodeURIComponent(p.sig||'')).then(function(r){return r.json();})
 .then(function(j){if(j&&j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');
 setTimeout(function(){location.reload();},1200);return null;}
 showToast((j&&j.msg)||'删除完成',(j&&j.ok)?'ok':'err');
 window.libPicked={};
-setTimeout(function(){location.reload();},600);});});}).catch(function(){showToast('删除请求失败','err');});};
+setTimeout(function(){location.reload();},600);});});})
+.catch(function(){showToast('删除请求失败','err');});
+};
 /* build 136: 分页导航（到首页 / 上一页 / 下一页 / 到尾页）——页首分页条与列表末尾导航行共用。
    libPage / libPaging 是本页顶层 var（= window.*）；apply() 是 initLibrary 内部的局部函数，
    而末尾导航按钮在 #dyn 里（SSE 重建 #dyn 后会被换掉），故把 apply 与总页数挂到 window 上，
@@ -119,7 +143,7 @@ pager.style.display=matches.length?'flex':'none';
 if(info)info.textContent=libPaging?('共 '+matches.length+' 条 · 显示 '+(start+1)+'–'+end+' / '+matches.length+' 条 · 第 '+libPage+' / '+pages+' 页'):('共 '+matches.length+' 条 · 全部显示');
 if(prev)prev.disabled=!libPaging||libPage<=1;if(next)next.disabled=!libPaging||libPage>=pages;
 if(first)first.disabled=!libPaging||libPage<=1;if(last)last.disabled=!libPaging||libPage>=pages;
-window.libPages=pages;window.libBulkSync();}
+window.libPages=pages;window.libRestorePicked();}
 search.oninput=function(){libQuery=search.value;libPage=1;apply();};
 toggle.onchange=function(){libPaging=toggle.checked;libPage=1;
 try{localStorage.setItem('tvguo-page-mode',libPaging?'1':'0');}catch(e){}apply();};

@@ -722,7 +722,11 @@ public class MainActivity extends Activity {
             toast("当前结果里没有可勾选的记录（已下载的条目不能批量删）");
             return;
         }
-        if (selectableCount > 0 && selectedIds.size() >= selectableCount) {
+        // build 142 (P4-3): 判断「是否已全选」必须用**本次实际能选中的条数** min(可选数, 500)。
+        // 原来拿 selectableCount 判：可选 800 条时 selectedIds 最多 500，n>=800 恒假，
+        // 按钮永远显示「☐ 全选」，再点只是清空重选同样 500 条，没法一键取消。
+        int cap = Math.min(selectableCount, ids.length);
+        if (cap > 0 && selectedIds.size() >= cap) {
             selectedIds.clear();   // 已经全选 → 再点一次取消
         } else {
             selectedIds.clear();
@@ -1847,6 +1851,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (isFinishing() || isDestroyed()) return; // build 141: 生命周期守卫
                             StringBuilder sb = new StringBuilder();
                             if (titles != null) {
                                 int n = Math.min(5, titles.length());
@@ -1875,12 +1880,16 @@ public class MainActivity extends Activity {
                                                         JSONObject j = new JSONObject(s);
                                                         if (j.optInt("code") == 409) {
                                                             toast(j.optString("msg", "列表已更新，请下拉刷新后重试"));
+                                                            // build 142 (P4-3): 409 = 勾选集合已失效，
+                                                            // 留着旧勾选再点一次只会重复吃到同一份脏 sig。
+                                                            clearSelectionUi();
                                                             loadData();
                                                             return;
                                                         }
                                                         toast(j.optString("msg", "已删除"));
-                                                        selectedIds.clear();
-                                                        updateSelCount();
+                                                        // build 141: updateSelCount 是直接 setText，
+                                                        // 这里是 pool() 工作线程，必须回主线程再改 UI。
+                                                        clearSelectionUi();
                                                         loadData();
                                                     } catch (Exception e) {
                                                         toast("请求失败：" + e.getMessage());
@@ -1896,6 +1905,21 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     toast("无法确认删除范围：" + e.getMessage());
                 }
+            }
+        });
+    }
+
+    /**
+     * build 142 (P4-3): 批删成功后 / 409 失效后统一清空勾选。
+     * 调用方都在 pool() 工作线程，而 updateSelCount() 是直接 setText，必须回主线程并带生命周期守卫。
+     */
+    private void clearSelectionUi() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                selectedIds.clear();
+                updateSelCount();
             }
         });
     }

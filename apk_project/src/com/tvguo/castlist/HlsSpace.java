@@ -38,6 +38,24 @@ public final class HlsSpace {
         return Math.max(1, segCount / 2);
     }
 
+    /**
+     * build 142 (P4-4): 这一片处理完之后该不该做估算。
+     *
+     * 判据看「已处理片数」而不是「有效样本数」：前 20 片里只要有 1 片是 0 字节，
+     * 旧条件（sampleCount &gt;= samplesRequired）就永远不成立，估算点整个丢失
+     * （之后 i &lt; ESTIMATE_SAMPLES 也不再采样，只剩每 5 秒 ensureSpace 的兜底）。
+     * 均值仍只用有效样本；sampleCount == 0（前 N 片全是 0 字节）确实没有数据可估，交给兜底。
+     *
+     * @param processedSegments 含当前片在内、已经处理过的片数（1 基）
+     * @param segCount          整个播放列表的片数
+     * @param sampleCount       已采到的有效（非 0 字节）样本数
+     */
+    public static boolean estimateDue(int processedSegments, int segCount, int sampleCount) {
+        if (sampleCount <= 0) return false;
+        if (processedSegments >= segCount) return false; // 已是最后一片，没有「剩余」可外推
+        return processedSegments >= samplesRequired(segCount);
+    }
+
     /** 前 sampleCount 片的实测平均分片大小（向下取整；无有效样本返回 0）。 */
     public static long averageSize(long sampleSum, int sampleCount) {
         if (sampleCount <= 0 || sampleSum <= 0) return 0;

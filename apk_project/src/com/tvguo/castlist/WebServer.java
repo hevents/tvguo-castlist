@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "140"; // build 140: 接 v29 独立复审的 P4-2 —— ensureSpace 批量清理只在 deleteIds 真删掉记录（n>0）时才移除对应 jobs 状态（落盘失败回滚时记录仍在，job 状态必须留着）；v29 的 P4-1 / P4-3 经评估本批按用户拍板不做（结论留档见 v28 记录第十七节）
+    private static final String BUILD_NO = "142"; // build 142: v30 复审 5 个 P4 里的 4 个代码项 —— P4-1 网页批量栏改为「有勾选框就显示」；P4-2 网页批删先按 id 降序截到 500（与页面新→旧一致）并在确认框明示未提交条数；P4-3 手机端全选用 min(可选数,500) 判定 + 409 后清勾选；P4-4 HLS 估算触发改看「已处理片数」（HlsSpace.estimateDue），前 20 片含 0 字节分片也不再漏估。P4-5（文档/归档过期）留到发版收尾统一刷新
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1877,8 +1877,10 @@ public class WebServer implements Runnable {
                     sampleSum += segSize;
                     sampleCount++;
                 }
-                if (!estimateChecked && sampleCount >= HlsSpace.samplesRequired(segs.size())
-                        && (i + 1) < segs.size()) {
+                // build 142 (P4-4): 触发条件从「有效样本够数」改成「已处理片数够数」——
+                // 前 20 片里只要有 1 片 0 字节，sampleCount 到 i=19 时最多 19，
+                // 旧条件 sampleCount>=20 永远不成立，估算点整个丢失（之后也不再多采）。
+                if (!estimateChecked && HlsSpace.estimateDue(i + 1, segs.size(), sampleCount)) {
                     estimateChecked = true;
                     int remaining = segs.size() - 1 - i;
                     long avg = HlsSpace.averageSize(sampleSum, sampleCount);
@@ -2656,7 +2658,21 @@ public class WebServer implements Runnable {
                     return;
                 }
                 for (String rid : del) cancelJob(rid);
+                // build 141 (P3-D): 记录删掉后必须同步收尾 job 状态与 .part 残留，
+                // 否则 /api/jobs 里留着永远不动的任务、磁盘上留着删不掉的半成品。
+                // 文件名要在 deleteIds 之前取——删完就查不到记录了。
+                List<String> delNames = new ArrayList<String>();
+                for (int i = 0; i < del.size(); i++) {
+                    JSONObject rec = store.find(del.get(i));
+                    if (rec != null) delNames.add(new File(recFileName(rec)).getName());
+                }
                 int n = store.deleteIds(del);
+                // 与 performBatchCascadeDelete / ensureSpace 同口径：只有真删掉记录（n>0）才收尾。
+                // deleteIds 落盘失败会整体回滚并返回 0，此时记录仍在，job 状态必须留着。
+                if (n > 0) {
+                    for (String rid : del) jobs.remove(rid);
+                    for (String fn : delNames) cleanupPartFiles(fn);
+                }
                 Log.i("CastList", "record batch delete: " + n + " records, skipped "
                         + withFile.size() + " (has file)");
                 sendJson("{\"ok\":" + (n > 0) + ",\"deleted\":" + n

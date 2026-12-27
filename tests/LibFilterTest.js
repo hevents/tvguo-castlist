@@ -39,6 +39,7 @@ eval(extract('libFilterOk'));
 eval(extract('libPickBoxes'));
 eval(extract('libSelAll'));
 eval(extract('libBulkSync'));
+eval(extract('libRestorePicked'));
 const W=global.window;
 let pass=0,fail=0;
 function ok(n,c,d){if(c){pass++;console.log('PASS '+n+(d?' ('+d+')':''));}else{fail++;console.log('FAIL '+n+' '+(d||''));}}
@@ -73,7 +74,57 @@ W.libBulkSync();
 ok('勾选后按钮带数量',delBtn.textContent==='✕ 删除选中（1）',delBtn.textContent);
 W.libFilter='dl';
 W.libBulkSync();
-ok('已下载筛选下隐藏批量按钮',bulk.hidden===true,'');
+ok('已下载筛选下也显示批量栏（build 142 P4-1）',bulk.hidden===false,'');
+boxes=[];
+W.libBulkSync();
+ok('没有勾选框时隐藏批量栏',bulk.hidden===true,'');
+
+// ---- 4) build 141: SSE 重建 #dyn 后勾选态还原（libRestorePicked） ----
+const art3=clip('0',31,false), art4=clip('0',32,false);
+boxes=[box(art3,31),box(art4,32)];
+W.libFilter='nodl';W.libPicked={'31':1};
+W.libRestorePicked();
+ok('重建后勾选态按 libPicked 还原',boxes[0].checked===true&&boxes[1].checked===false,'');
+ok('还原后按钮计数不虚高',delBtn.textContent==='✕ 删除选中（1）',delBtn.textContent);
+W.libPicked={'31':1,'32':1};
+W.libRestorePicked();
+ok('多条勾选全部还原',boxes[0].checked===true&&boxes[1].checked===true,'');
+// 记录已被删/已不在 DOM：id 必须剔除，否则按钮计数虚高、批删请求带幽灵 id
+boxes=[box(art3,31)];
+W.libPicked={'31':1,'99':1};
+W.libRestorePicked();
+ok('DOM 中已消失的 id 被剔除',Object.keys(W.libPicked).length===1&&W.libPicked['31']===1,JSON.stringify(W.libPicked));
+ok('剔除后按钮计数同步',delBtn.textContent==='✕ 删除选中（1）',delBtn.textContent);
+// 全选 → 重建：勾选与计数都要对得上
+boxes=[box(art3,31),box(art4,32)];
+W.libPicked={};
+W.libSelAll(true);
+boxes=[box(art3,31),box(art4,32)];   // SSE 重建：新的未选中勾选框
+W.libRestorePicked();
+ok('全选后重建仍保持全选',boxes[0].checked===true&&boxes[1].checked===true,'');
+ok('全选后重建计数为 2',delBtn.textContent==='✕ 删除选中（2）',delBtn.textContent);
+
+// ---- 5) build 142: 批删请求的 500 条上限（P4-2） ----
+let capturedUrl='';
+function thenable(){return {then:function(){return thenable();},catch:function(){return thenable();}};}
+global.showToast=function(){};
+global.pageFetch=function(url){capturedUrl=url;return thenable();};
+eval(extract('libDelSel'));
+function sentIds(){
+  const q=(capturedUrl.split('?')[1]||'').split('&')[0];
+  return decodeURIComponent(q).replace(/^ids=/,'').split(',');
+}
+W.libPicked={};
+for(let i=1;i<=800;i++)W.libPicked[String(i)]=1;
+W.libDelSel();
+let sent=sentIds();
+ok('超 500 条时只提交 500 个 id',sent.length===500,String(sent.length));
+ok('截断保留最新（id 降序）',sent[0]==='800'&&sent[499]==='301','首 '+sent[0]+' 末 '+sent[499]);
+W.libPicked={};
+for(let i=1;i<=500;i++)W.libPicked[String(i)]=1;
+W.libDelSel();
+sent=sentIds();
+ok('恰好 500 条不截断',sent.length===500,String(sent.length));
 
 console.log('---');
 console.log('LibFilterTest: '+pass+' passed / '+fail+' failed');

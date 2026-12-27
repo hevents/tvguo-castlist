@@ -100,6 +100,19 @@ public class HlsSpaceTest {
         ok("余量常量 = 1.1", HlsSpace.MARGIN_NUM == 11 && HlsSpace.MARGIN_DEN == 10, "");
         ok("采样上限 = 20", HlsSpace.ESTIMATE_SAMPLES == 20, "");
 
+        // ---- 7. build 142 (P4-4): 估算触发条件看「已处理片数」而非「有效样本数」----
+        // 长流 1411 片，前 20 片里第 3 片是 0 字节 → 到第 20 片时 sampleCount 只有 19。
+        ok("长流有 0 字节分片仍按时触发估算", HlsSpace.estimateDue(20, 1411, 19), "");
+        ok("对照：旧判据（样本数够）在此场景会漏估", 19 < HlsSpace.samplesRequired(1411), "");
+        ok("处理片数不够时不提前估", !HlsSpace.estimateDue(19, 1411, 19), "");
+        ok("最后一片不再估（没有剩余可外推）", !HlsSpace.estimateDue(21, 21, 20), "");
+        ok("短流 20 片：第 10 片触发", HlsSpace.estimateDue(10, 20, 9), "");
+        ok("短流 20 片：第 9 片不触发", !HlsSpace.estimateDue(9, 20, 9), "");
+        ok("前 N 片全 0 字节：无样本不估", !HlsSpace.estimateDue(20, 1411, 0), "");
+        ok("单片流永不估", !HlsSpace.estimateDue(1, 1, 1), "");
+        long need19 = HlsSpace.estimateRemaining(19L * AVG, 19, 1411 - 20);
+        ok("19 个有效样本仍能算出非零 need", need19 > 0, "need=" + need19);
+
         System.out.println("--------------------------------");
         System.out.println("HlsSpaceTest: " + pass + " passed / " + fail + " failed");
         if (fail > 0) System.exit(1);
