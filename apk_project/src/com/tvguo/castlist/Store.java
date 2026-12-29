@@ -591,6 +591,64 @@ public class Store {
         }
     }
 
+    /**
+     * build 147 (OPT-04): 批量切换收藏——持锁内改完所有命中记录后只 save() 一次。
+     * 语义与逐条 setFavorite() 相同：命中即重写 favorite/fav_date（on=true 时刷新收藏时间），
+     * 落盘失败整体回滚并返回空列表；返回实际生效的 id（按传入顺序）。
+     */
+    public synchronized List<String> setFavoriteBatch(List<String> ids, boolean on) {
+        List<String> done = new ArrayList<String>();
+        if (ids == null || ids.isEmpty()) return done;
+        List<JSONObject> touched = new ArrayList<JSONObject>();
+        List<Boolean> oldFav = new ArrayList<Boolean>();
+        List<String> oldDate = new ArrayList<String>();
+        try {
+            for (int i = 0; i < ids.size(); i++) {
+                String id = ids.get(i);
+                JSONObject o = findLive(id);
+                if (o == null) continue;
+                oldFav.add(o.optBoolean("favorite", false));
+                oldDate.add(o.optString("fav_date", ""));
+                o.put("favorite", on);
+                if (on) {
+                    synchronized (FAV_DATE_FMT) {
+                        o.put("fav_date", FAV_DATE_FMT.format(new Date()));
+                    }
+                } else {
+                    o.put("fav_date", "");
+                }
+                touched.add(o);
+                done.add(id);
+            }
+        } catch (Exception e) {
+            rollbackFavorites(touched, oldFav, oldDate);
+            done.clear();
+            Log.w("CastList", "setFavoriteBatch: " + e.getMessage());
+            return done;
+        }
+        if (touched.isEmpty()) return done;
+        // A04 同款：落盘失败必须回滚，避免「点了收藏返回成功、刷新后却没收藏」
+        if (!save()) {
+            rollbackFavorites(touched, oldFav, oldDate);
+            done.clear();
+            Log.e("CastList", "setFavoriteBatch rolled back: 落盘失败，" + touched.size() + " 条已恢复");
+            return done;
+        }
+        for (String id : done) Log.i("CastList", "favorite #" + id + " = " + on);
+        return done;
+    }
+
+    /** build 147 (OPT-04): 批量收藏落盘失败时逐条恢复 favorite/fav_date（倒序）。 */
+    private void rollbackFavorites(List<JSONObject> touched, List<Boolean> oldFav, List<String> oldDate) {
+        for (int k = touched.size() - 1; k >= 0; k--) {
+            try {
+                JSONObject o = touched.get(k);
+                o.put("favorite", oldFav.get(k));
+                o.put("fav_date", oldDate.get(k));
+            } catch (Exception ignored) {}
+        }
+    }
+
     /** 该记录是否已收藏 */
     public synchronized boolean isFavorite(String id) {
         JSONObject o = find(id);

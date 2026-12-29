@@ -17,6 +17,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.util.Enumeration;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -437,7 +438,7 @@ public class DlnaLocator {
                         DatagramPacket p = new DatagramPacket(buf, buf.length);
                         ms.receive(p);
                         String t = new String(p.getData(), 0, p.getLength(), "UTF-8");
-                        if (!t.toUpperCase().startsWith("NOTIFY")) continue;
+                        if (!t.toUpperCase(Locale.US).startsWith("NOTIFY")) continue;
                         String loc = headerOf(t, "LOCATION");
                         if (loc.isEmpty() || !isLocalLocation(loc)) continue;
                         // 端口没变就不重复解析（NOTIFY 每几秒一条，避免无谓 IO）
@@ -525,25 +526,40 @@ public class DlnaLocator {
 
     // ------------------------------------------------------------------ 工具
 
-    /** 取 HTTP 报文头字段值（大小写不敏感），无则空串 */
+    /** 取 HTTP 报文头字段值（大小写不敏感），无则空串。build 148 (OPT-10): indexOf 扫描替代 split 正则，
+     *  并统一 toUpperCase(Locale.US)（避免非英语 Locale 下 i/İ 大小写差异影响匹配）。 */
     private static String headerOf(String msg, String name) {
         if (msg == null) return "";
-        String up = name.toUpperCase();
-        String[] lines = msg.split("\r\n");
-        for (int i = 0; i < lines.length; i++) {
-            String l = lines[i];
-            int c = l.indexOf(':');
-            if (c <= 0) continue;
-            if (l.substring(0, c).trim().toUpperCase().equals(up)) {
-                return l.substring(c + 1).trim();
+        String up = name.toUpperCase(Locale.US);
+        int pos = 0;
+        int len = msg.length();
+        while (pos < len) {
+            int e = msg.indexOf("\r\n", pos);
+            if (e < 0) e = len;
+            int c = msg.indexOf(':', pos);
+            if (c > pos && c < e) {
+                if (msg.substring(pos, c).trim().toUpperCase(Locale.US).equals(up)) {
+                    return msg.substring(c + 1, e).trim();
+                }
             }
+            if (e >= len) break;
+            pos = e + 2;
         }
         return "";
     }
 
+    /** build 147 (OPT-06): extractTag 的正则缓存——tag 名有限（URLBase / LastChange / 各字段名），不再每次编译。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Pattern> TAG_PATTERN_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<String, Pattern>();
+
     private static String extractTag(String xml, String tag) {
-        Matcher m = Pattern.compile("<" + Pattern.quote(tag) + "(?:\\s[^>]*)?>(.*?)</"
-                + Pattern.quote(tag) + ">", Pattern.DOTALL).matcher(xml);
+        Pattern p = TAG_PATTERN_CACHE.get(tag);
+        if (p == null) {
+            p = Pattern.compile("<" + Pattern.quote(tag) + "(?:\\s[^>]*)?>(.*?)</"
+                    + Pattern.quote(tag) + ">", Pattern.DOTALL);
+            TAG_PATTERN_CACHE.put(tag, p);
+        }
+        Matcher m = p.matcher(xml);
         return m.find() ? m.group(1).trim() : "";
     }
 
@@ -881,12 +897,16 @@ public class DlnaLocator {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
+            // build 148 (OPT-10): 滚动记录末尾 4 字节（CRLFCRLF = 0x0D0A0D0A），
+            // 不再每读到一块就 bo.toByteArray() 复制整个已累积响应。
+            int tail = 0;
             try {
                 while ((n = is.read(buf)) > 0) {
                     bo.write(buf, 0, n);
                     if (bo.size() > 8192) break;
                     // 服务回完响应头常不关连接（实测如此）：读到空行即返回，不再白等读超时
-                    if (headersComplete(bo)) break;
+                    for (int i = 0; i < n; i++) tail = (tail << 8) | (buf[i] & 0xFF);
+                    if (tail == 0x0D0A0D0A) break;
                 }
             } catch (SocketTimeoutException e) {
                 // 超时后已读到的内容足够解析 SID
@@ -899,14 +919,6 @@ public class DlnaLocator {
                 try { sock.close(); } catch (Exception e) { /* ignore */ }
             }
         }
-    }
-
-    /** 已读字节是否以 HTTP 头结束符 CRLFCRLF 收尾 */
-    private static boolean headersComplete(ByteArrayOutputStream bo) {
-        byte[] b = bo.toByteArray();
-        int n = b.length;
-        return n >= 4 && b[n - 4] == '\r' && b[n - 3] == '\n'
-                && b[n - 2] == '\r' && b[n - 1] == '\n';
     }
 
     /** 解析 `TIMEOUT: Second-300`，返回毫秒；解析失败用默认值 */

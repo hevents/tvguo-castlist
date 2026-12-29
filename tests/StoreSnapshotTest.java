@@ -177,6 +177,51 @@ public class StoreSnapshotTest {
         // 收尾：撤掉占位目录，不影响后续
         if (idx.exists()) idx.delete();
 
+        // ---------- 7) build 147 (OPT-04): setFavoriteBatch 批量切换收藏 = 1 次落盘 ----------
+        List<String> ids4 = seed(store, 5, "d");
+        Log.saveCalls = 0;
+        winRenameFix();
+        List<String> done = store.setFavoriteBatch(ids4.subList(0, 3), true);
+        ok("setFavoriteBatch 返回生效 id 数=3", done.size() == 3, "done=" + done.size());
+        ok("setFavoriteBatch = ONE save (OPT-04)", Log.saveCalls == 1, "saveCalls=" + Log.saveCalls);
+        JSONArray s5 = store.all();
+        boolean allFav = true, dateOk = true;
+        for (int i = 0; i < 3; i++) {
+            JSONObject o = byId(s5, ids4.get(i));
+            if (o == null || !o.optBoolean("favorite", false)) allFav = false;
+            if (o == null || o.optString("fav_date", "").isEmpty()) dateOk = false;
+        }
+        ok("setFavoriteBatch 3 条全部 favorite=true", allFav, "ids=" + ids4.subList(0, 3));
+        ok("setFavoriteBatch 写入 fav_date", dateOk, "");
+        JSONObject untouched = byId(s5, ids4.get(3));
+        ok("setFavoriteBatch 不改未命中记录", untouched != null && !untouched.optBoolean("favorite", false), "");
+        // 取消收藏同样一次落盘（命中即重写，与逐条 setFavorite 的口径一致）
+        Log.saveCalls = 0;
+        winRenameFix();
+        List<String> off = store.setFavoriteBatch(ids4, false);
+        ok("setFavoriteBatch 取消收藏 5 条 = ONE save", off.size() == 5 && Log.saveCalls == 1,
+                "done=" + off.size() + " saveCalls=" + Log.saveCalls);
+
+        // 落盘失败 → 返回空列表、全部回滚、rev 不变
+        int sizeBeforeFavFail = store.size();
+        long revBeforeFavFail = store.revision();
+        File idx2 = new File(dir, "cast_playlist.json");
+        if (idx2.exists()) idx2.delete();
+        idx2.mkdirs();
+        List<String> failIds = store.setFavoriteBatch(ids4, true);
+        ok("save 失败时 setFavoriteBatch 返回空", failIds.size() == 0, "done=" + failIds.size());
+        ok("save 失败时 setFavoriteBatch rev 不变", store.revision() == revBeforeFavFail,
+                revBeforeFavFail + " -> " + store.revision());
+        ok("save 失败时 setFavoriteBatch 记录不变", store.size() == sizeBeforeFavFail, "size=" + store.size());
+        JSONArray s6 = store.all();
+        boolean rolled = true;
+        for (int i = 0; i < 5; i++) {
+            JSONObject o = byId(s6, ids4.get(i));
+            if (o != null && o.optBoolean("favorite", false)) rolled = false;
+        }
+        ok("save 失败时 setFavoriteBatch 收藏回滚", rolled, "");
+        if (idx2.exists()) idx2.delete();
+
         System.out.println("---");
         System.out.println("passed=" + pass + " failed=" + fail);
         if (fail > 0) System.exit(1);

@@ -4,6 +4,8 @@ import android.graphics.Color;
 
 import org.json.JSONObject;
 
+import java.util.regex.Pattern;
+
 /**
  * TV 端外观主题的只读镜像（方案 A：TV 是唯一权威，手机端不提供设置界面）。
  *
@@ -50,9 +52,18 @@ public final class Theme {
         return new Theme(vars);
     }
 
+    /** build 147 (OPT-02): 5 个颜色字段完全相等——手机端 applyTheme 据此跳过无谓的三列表全量重绘。 */
+    public boolean sameAs(Theme o) {
+        return o != null && accent == o.accent && accentInk == o.accentInk
+                && brandLight == o.brandLight && ink == o.ink && muted == o.muted;
+    }
+
+    /** build 147 (OPT-06): 颜色白名单正则预编译——原先每个字段 pick() 都 matches() 重编一次。 */
+    private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("#[0-9a-fA-F]{6}");
+
     private static int pick(JSONObject o, String key, String fallback) {
         String v = (o == null) ? null : o.optString(key, null);
-        if (v == null || !v.matches("#[0-9a-fA-F]{6}")) v = fallback;
+        if (v == null || !HEX_COLOR_PATTERN.matcher(v).matches()) v = fallback;
         try {
             return Color.parseColor(v);
         } catch (Exception e) {

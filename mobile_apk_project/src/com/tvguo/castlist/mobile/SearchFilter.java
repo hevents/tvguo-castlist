@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * build 138: 搜索页「关键词 + 下载状态」筛选逻辑（纯函数，无 Android 依赖，可 JVM 单测）。
@@ -67,10 +68,13 @@ public final class SearchFilter {
         return safeFilename(r.optString("title", "video")) + ".mp4";
     }
 
+    /** build 147 (OPT-06): 文件名净化正则预编译（与电视果 WebServer.SAFE_FILENAME_PATTERN 同口径）。 */
+    private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("[\\\\/:*?\"<>|\\r\\n]");
+
     /** 与电视果 WebServer.safeFilename 完全一致，用于反查下载文件名 */
     public static String safeFilename(String s) {
         if (s == null || s.isEmpty()) s = "video";
-        String cleaned = s.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        String cleaned = SAFE_FILENAME_PATTERN.matcher(s).replaceAll("_").trim();
         if (cleaned.length() > 80) cleaned = cleaned.substring(0, 80);
         return cleaned;
     }

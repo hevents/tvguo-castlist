@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "146"; // build 146: v32 复审 P4-1 加固——DurationProbe.boxEnd 普通分支补下界 size<HEADER 夹到 EOF（非法 size 2..7 不再以 2~7 字节步进慢扫畸形文件）；DurationProbeTest 补 4 例（size4/size7 重复、size2/size7 头后接 moov）
+    private static final String BUILD_NO = "149"; // build 147 = 优化批次 A；build 148 = 优化批次 B；build 149 = 102 复审非阻塞收尾（N-1 首页单 scan+单 statPair、N-2 readLoads 复用 WHITESPACE_PATTERN、重复 javadoc）+ v2.4 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -73,6 +73,25 @@ public class WebServer implements Runnable {
     private static final Map<String, String> UI_CACHE = new ConcurrentHashMap<>();
     /** UI-4: 模板占位符 {{KEY}}，一次性替换，注入内容不再二次解析 */
     private static final Pattern UI_TOKEN = Pattern.compile("\\{\\{([A-Z_]+)\\}\\}");
+    /** build 148 (OPT-12): ensureSpace 按 mtime 升序排序用的比较器（原先每次新建匿名实例）。 */
+    private static final Comparator<File> OLDEST_FIRST = new Comparator<File>() {
+        public int compare(File a, File b) {
+            return Long.compare(a.lastModified(), b.lastModified());
+        }
+    };
+
+    /** build 148 (OPT-11): looksLikeMedia 的容器头字符解码用常量——原先每次新下载最多 Charset.forName 3 次。 */
+    private static final java.nio.charset.Charset ISO_8859_1 = java.nio.charset.Charset.forName("ISO-8859-1");
+    /** build 147 (OPT-06/OPT-17): 常用正则预编译——原先每次调用都重新 Pattern.compile（每页渲染/每请求/每条搜索）。 */
+    private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("#[0-9a-fA-F]{6}");
+    private static final Pattern DIGITS_PATTERN = Pattern.compile("[0-9]+");
+    private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+    private static final Pattern NON_PRINTABLE_ASCII_PATTERN = Pattern.compile("[^\\x20-\\x7E]");
+
+    /** build 147 (OPT-06): themeVarsCss() / themeVarsJson() / /api/settheme 共用的 6 位 hex 颜色白名单校验。 */
+    private static boolean isHexColor(String v) {
+        return v != null && HEX_COLOR_PATTERN.matcher(v).matches();
+    }
     /** 外观设置允许覆盖的 CSS 变量白名单（防止 CSS 注入） */
     private static final Set<String> THEME_KEYS = new HashSet<>(Arrays.asList(
             "--accent", "--accent-2", "--accent-ink", "--brand-deep", "--brand-mid",
@@ -1032,21 +1051,13 @@ public class WebServer implements Runnable {
         return -1;
     }
 
-    private long probeContentLength(String url) {
-        return probeContentLength(url, null);
-    }
-
     /**
      * 执行一次 HTTP(S) 下载。exist>0 时带 Range 续写。
      * @return 最终文件总字节数；-1 表示收到 416（调用方删除残片重试）
-     */
-    private long doHttpDownload(String url, File out, long exist) throws IOException {
-        return doHttpDownload(url, out, exist, null);
-    }
-
-    /**
-     * v18: 带进度回调的下载。j 非空时每 ~1 秒写入 size/speed/progress，
+     *
+     * v18: j 非空时每 ~1 秒写入 size/speed/progress，
      * 供「设备状态」页展示：已下多少、网速、进度百分比。失败/中断不影响返回语义。
+     * build 148 (OPT-13): 删除未使用的无 job 重载 probeContentLength(url) / doHttpDownload(url,out,exist)。
      */
     private long doHttpDownload(String url, File out, long exist, JSONObject j) throws IOException {
         HttpURLConnection conn = null;
@@ -1669,14 +1680,14 @@ public class WebServer implements Runnable {
                     && (b3 == 0xBA || b3 == 0xB3)) return true;                  // MPEG-PS / MPEG-1/2
         }
         if (len >= 8) {
-            String box = new String(h, 4, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
+            String box = new String(h, 4, 4, ISO_8859_1);
             if ("ftyp".equals(box) || "moov".equals(box) || "mdat".equals(box)
                     || "free".equals(box) || "skip".equals(box) || "wide".equals(box)
                     || "styp".equals(box)) return true;                          // MP4 / MOV / 3GP / fMP4
         }
         if (len >= 12) {
-            String riff = new String(h, 0, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
-            String avi = new String(h, 8, 4, java.nio.charset.Charset.forName("ISO-8859-1"));
+            String riff = new String(h, 0, 4, ISO_8859_1);
+            String avi = new String(h, 8, 4, ISO_8859_1);
             if ("RIFF".equals(riff) && "AVI ".equals(avi)) return true;          // AVI
         }
         Log.i("CastList", "unknown container header, allow: " + hexPrefix(h, len));
@@ -2078,38 +2089,29 @@ public class WebServer implements Runnable {
                     if (!f.isEmpty()) protectedFinal.add(new File(f).getName());
                 }
             }
-            for (File f : fs) {
-                if (!f.isFile() || f.getAbsolutePath().equals(excludePath)) continue;
-                if (favAtList.contains(f.getName())) continue; // 收藏一律不进清理名单
-                // 复审 P1-1: .part.<id> / .restart / .old 是恢复/回滚资产，不是成品；
-                // 活动集合再做一道保险（即便命名规则将来变化也不会误删在途任务）。
-                if (isTransientFile(f.getName()) || activePartFiles.contains(f.getName())) continue;
-                if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
-                if (servingFilesBusy(f.getName())) continue; // v20 P2-2b: 正在播放/下载的文件不删（v26 P4-7：按并发计数判断）
-                plain.add(f);
-            }
-            // v18 P2-3: 回收非活跃的 stale .part 残片——失败/被中止的 HLS 留的孤儿此前既不进清理名单
-            // 也不被 API 删，97% 满的设备上一次失败录制就留 8GB 不可回收。只回收「非 transient 活跃集合
-            // 且 >30 分钟没动过」的，活跃任务（activePartFiles）绝不触碰。
+            // build 148 (OPT-12): 两遍目录遍历合并为一遗，循环外取一次 now，
+            // 过滤条件与旧实现完全一致（plain 仍排除 transient/收藏/在途/正在用；stale .part 仍 >30 分钟）。
             List<File> staleParts = new ArrayList<File>();
+            long now = System.currentTimeMillis();
             for (File f : fs) {
-                    // v20 P3-4: 第二遍扫描补齐与第一遍一致的过滤——isFile / 当前写入排除 / 在途正式文件保护。
-                    // 旧实现只查 transient + active 集合，理论上可能把目录、当前 .part、在途 final 当残片回收。
-                    if (!f.isFile()) continue;
-                    if (!excludePath.isEmpty() && f.getAbsolutePath().equals(excludePath)) continue;
-                    if (protectedFinal.contains(f.getName())) continue;
-                    if (!isTransientFile(f.getName())) continue;
+                if (!f.isFile()) continue;
+                if (!excludePath.isEmpty() && f.getAbsolutePath().equals(excludePath)) continue;
+                if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
+                if (isTransientFile(f.getName())) {
+                    // v18 P2-3: 回收非活跃的 stale .part 残片（>30 分钟没动过；活跃集合绝不触碰）。
                     if (activePartFiles.contains(f.getName())) continue;
-                    if (System.currentTimeMillis() - f.lastModified() < 30L * 60 * 1000) continue;
+                    if (now - f.lastModified() < 30L * 60 * 1000) continue;
                     staleParts.add(f);
+                } else {
+                    if (favAtList.contains(f.getName())) continue; // 收藏一律不进清理名单
+                    // 复审 P1-1: 活动集合安全保险（即便命名规则将来变化也不会误删在途任务）。
+                    if (activePartFiles.contains(f.getName())) continue;
+                    if (servingFilesBusy(f.getName())) continue; // v20 P2-2b: 正在播放/下载的文件不删（v26 P4-7：按并发计数判断）
+                    plain.add(f);
+                }
             }
             plain.addAll(staleParts);
-            Comparator<File> oldestFirst = new Comparator<File>() {
-                public int compare(File a, File b) {
-                    return Long.compare(a.lastModified(), b.lastModified());
-                }
-            };
-            Collections.sort(plain, oldestFirst);
+            Collections.sort(plain, OLDEST_FIRST);
 
             // 删除前一刻重新取一次收藏快照：堵住「生成名单 → 实际删除」之间用户刚点收藏的竞态窗口。
             // 取整份快照一次（O(记录数)）而非逐文件 isFavoriteFile()（避免 N×M 性能退化）。
@@ -2192,7 +2194,7 @@ public class WebServer implements Runnable {
          * 导致 APK 上传文件损坏。
          */
         private String readLineBytes(InputStream in) throws IOException {
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            ByteArrayOutputStream buf = new ByteArrayOutputStream(128);
             int c;
             while ((c = in.read()) != -1) {
                 if (c == '\n') break;
@@ -2204,19 +2206,22 @@ public class WebServer implements Runnable {
                 }
             }
             if (buf.size() == 0 && c == -1) return null;
-            return new String(buf.toByteArray(), "UTF-8");
+            return new String(buf.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         }
 
         @Override
         public void run() {
             try {
                 socket.setSoTimeout(10000);
-                InputStream in = socket.getInputStream();
+                // build 147 (OPT-01): 包一层 BufferedInputStream —— readLineBytes 原先逐字节 in.read()
+                // 每字节一次系统调用；包装后每 8KB 一次。POST body / drainRequest 仍从同一个 in 读，
+                // 缓冲里的剩余字节不会丢（与 BufferedReader 预读吞 body 的顾虑无关）。
+                InputStream in = new BufferedInputStream(socket.getInputStream(), 8192);
 
                 // 解析请求行：GET /path?a=b HTTP/1.1
                 String line = readLineBytes(in);
                 if (line == null || line.isEmpty()) { socket.close(); return; }
-                String[] parts = line.split("\\s+");
+                String[] parts = WHITESPACE_PATTERN.split(line);
                 if (parts.length < 2) { socket.close(); return; }
                 String method = parts[0];
                 headOnly = "HEAD".equals(method);
@@ -2320,8 +2325,10 @@ public class WebServer implements Runnable {
                 // v19: 顺带返回磁盘可用/总量（StatFs 各一次系统调用，几乎零成本）——
                 // 主页 1 秒进度轮询据此实时刷新「设备可用空间」，不再停在页面加载那一刻。
                 try {
-                    out.put("freeBytes", freeBytes());
-                    out.put("totalBytes", totalBytes());
+                    // build 147 (OPT-03): 一次 StatFs 同时取 total/free（原来 freeBytes()+totalBytes() 各构造一次）
+                    long[] tf = statPair();
+                    out.put("freeBytes", tf[1]);
+                    out.put("totalBytes", tf[0]);
                 } catch (Exception ignored) {}
                 sendJson(out.toString());
             } else if (path.equals("/api/list")) {
@@ -2331,6 +2338,9 @@ public class WebServer implements Runnable {
                     // TV 主页也不走此 JSON；只保留手机端需要的字段，380KB → 约 150KB。
                     JSONArray recs = store.all();
                     JSONArray outRecs = new JSONArray();
+                    // build 148 (OPT-03/OPT-08): 一次目录扫描兼顾「downloaded」与磁盘统计，
+                    // 不再对每条记录 new File(...).isFile()（口径不变：含 0 字节与 transient 名普通文件）。
+                    DlScan scan = scanDlDir();
                     for (int i = 0; i < recs.length(); i++) {
                         JSONObject r = recs.optJSONObject(i);
                         if (r == null) { outRecs.put(r); continue; }
@@ -2344,7 +2354,7 @@ public class WebServer implements Runnable {
                             o.put("duration", r.optString("duration", ""));
                             o.put("fav_date", r.optString("fav_date", ""));
                             o.put("file", recFileName(r));
-                            o.put("downloaded", new File(dlDir, recFileName(r)).isFile());
+                            o.put("downloaded", scan.fileSizes.containsKey(recFileName(r)));
                             o.put("conflict", r.optBoolean("conflict", false));
                             o.put("lan_only", r.optBoolean("lan_only", false));
                             o.put("favorite", r.optBoolean("favorite", false));
@@ -2358,12 +2368,15 @@ public class WebServer implements Runnable {
                     }
                     js.put("jobs", jjobs);
                     js.put("dlDir", dlDir.getAbsolutePath());
-                    js.put("freeBytes", freeBytes());
-                    js.put("totalBytes", totalBytes());
-                    js.put("usedBytes", usedBytes());
+                    // build 147 (OPT-03): 一次 StatFs 取 total/free，used = total-free；
+                    // diskStatsJson 复用同一对值 —— 原先单次 /api/list 约 7 次 StatFs。
+                    long[] tf = statPair();
+                    js.put("freeBytes", tf[1]);
+                    js.put("totalBytes", tf[0]);
+                    js.put("usedBytes", (tf[0] > 0 && tf[1] >= 0) ? (tf[0] - tf[1]) : -1);
                     // v17 P3-2: 复用 diskStatsJson()——同一套目录统计只实现一遍，目录扫描从 2 次降为 1 次；
                     // 响应结构（字段名/口径）不变，手机端不受影响。
-                    JSONObject ds = diskStatsJson();
+                    JSONObject ds = diskStatsJson(tf[0], tf[1], scan);
                     js.put("downloadBytes", ds.optLong("downloadBytes"));
                     js.put("fileCount", ds.optInt("fileCount"));
                     // v34: 移除 aliasHost（tvguo.com 别名不可访问，只保留真实地址）
@@ -2542,15 +2555,19 @@ public class WebServer implements Runnable {
                 int n = 0;
                 StringBuilder touched = new StringBuilder();
                 JSONArray arr = store.all();
+                // build 147 (OPT-04): 先按文件名收集命中 id，再交给 Store 批量切换——
+                // 原先每条命中都 setFavorite() → 一次全量 save()，同名多条记录会连续落盘 2~5 次。
+                List<String> hitIds = new ArrayList<String>();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject r = arr.optJSONObject(i);
                     if (r == null) continue;
-                    String fn = recFileName(r);
-                    if (fn.equals(name) && store.setFavorite(String.valueOf(r.optInt("id")), want)) {
-                        n++;
-                        if (touched.length() > 0) touched.append(',');
-                        touched.append(r.optInt("id"));
-                    }
+                    if (recFileName(r).equals(name)) hitIds.add(String.valueOf(r.optInt("id")));
+                }
+                List<String> doneIds = store.setFavoriteBatch(hitIds, want);
+                for (int i = 0; i < doneIds.size(); i++) {
+                    n++;
+                    if (touched.length() > 0) touched.append(',');
+                    touched.append(doneIds.get(i));
                 }
                 // build 135: 同上——按文件名切换收藏时把命中的记录 id 一并打点（查「标记丢了」的线索）
                 Log.i("CastList", "fav change src=/api/favfile name=" + name + " on=" + (want ? 1 : 0)
@@ -2877,7 +2894,7 @@ public class WebServer implements Runnable {
                         while (it.hasNext()) {
                             String k = it.next();
                             String v = in.optString(k, "");
-                            if (!THEME_KEYS.contains(k) || !v.matches("#[0-9a-fA-F]{6}"))
+                            if (!THEME_KEYS.contains(k) || !isHexColor(v))
                                 throw new IllegalArgumentException("bad value");
                             if (++n > 20) throw new IllegalArgumentException("too many");
                             out.put(k, v);
@@ -2890,8 +2907,9 @@ public class WebServer implements Runnable {
                     sendJson("{\"ok\":true}");
                 }
             } else if (path.equals("/qr.js")) {
-                // v33: 二维码生成库（MIT，随 APK assets 分发），浏览器端按当前 host 动态生成
-                serveAsset("qr.js", "application/javascript; charset=utf-8");
+                // build 147 (OPT-05): qr.js 是随 APK 发布、运行中不变的静态资源，走现有的 ETag + max-age=300
+                // 短缓存（URL 已带 ?v={{BUILD_NO}}，升级 APK 后必然重取）——原先每次打开/刷新页面都全量下发 56KB
+                serveAsset("qr.js", "application/javascript; charset=utf-8", true);
 
             } else if (path.equals("/api/resetmobile")) {
                 // v33: 删掉网页上传的覆盖包，恢复使用 TV 版内置手机版 APK
@@ -3447,9 +3465,14 @@ public class WebServer implements Runnable {
         private String dataFingerprint() {
             StringBuilder sb = new StringBuilder();
             sb.append("rev=").append(store.revision());
+            // build 148 (OPT-14): 一次遍历 jobs 同时拼 j/r 两段（原先遍历两遍），
+            // r 段放到 d/resume 之后追加以保持输出字符串与旧实现逐字节一致。
+            StringBuilder rs = new StringBuilder();
             for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
                 // CR-06: 同步读，且不分配快照对象（指纹每秒每连接调用一次）
                 sb.append(",j").append(e.getKey()).append("=").append(jobStatus(e.getValue()));
+                rs.append(",r").append(e.getKey()).append("=")
+                  .append(jobRetrying(e.getValue())); // CR-06: 同步读
             }
             // build 57: freeBytes() 会随系统日志/缓存每秒波动，若放进指纹会让三页无数据变化也反复重绘；
             // 收藏变化已包含在 Store.revision() 中，无需再 O(N) 统计 favoriteCount()。
@@ -3459,10 +3482,7 @@ public class WebServer implements Runnable {
             sb.append(",resume=").append(store.isResumeOnBoot()); // v16: 开关变化也触发 SSE 同步多标签页
             // v18: 只把"重试中"这种低频状态变化纳入指纹（避免每秒网速变化都重绘主页 DOM）。
             //      实时进度由轻量 /api/jobs 更新（build 61 起），不依赖 SSE。
-            for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
-                sb.append(",r").append(e.getKey()).append("=")
-                  .append(jobRetrying(e.getValue())); // CR-06: 同步读
-            }
+            sb.append(rs);
             return sb.toString();
         }
 
@@ -3545,7 +3565,7 @@ public class WebServer implements Runnable {
             head.append("Content-Type: video/mp4\r\n");
             head.append("Accept-Ranges: bytes\r\n");
             // v12: RFC5987 编码——ASCII 回退名 + UTF-8 percent 编码名，解决中文文件名乱码
-            String asciiName = name.replaceAll("[^\\x20-\\x7E]", "_").replace("\"", "_");
+            String asciiName = NON_PRINTABLE_ASCII_PATTERN.matcher(name).replaceAll("_").replace("\"", "_");
             String utf8Name = urlEncode(name).replace("+", "%20");
             head.append("Content-Disposition: ").append(disp)
                     .append("; filename=\"").append(asciiName).append("\"")
@@ -3871,7 +3891,7 @@ public class WebServer implements Runnable {
                 if (colon >= 0 && raw.indexOf(':') == colon) {
                     addr = raw.substring(0, colon);
                     String p = raw.substring(colon + 1).trim();
-                    if (p.matches("[0-9]+") && Integer.parseInt(p) == PORT) port = p;
+                    if (DIGITS_PATTERN.matcher(p).matches() && Integer.parseInt(p) == PORT) port = p;
                 }
                 addr = stripScope(addr);
                 if (isLocalDeviceHost(addr)) ip = addr; // 校验通过才采用，否则回退 localIp()
@@ -4209,7 +4229,7 @@ public class WebServer implements Runnable {
                 String k = it.next();
                 if (!THEME_KEYS.contains(k)) continue;
                 String v = o.optString(k, "");
-                if (!v.matches("#[0-9a-fA-F]{6}")) continue;
+                if (!isHexColor(v)) continue;
                 sb.append(k).append(':').append(v).append(';');
             }
             return sb.append('}').toString();
@@ -4228,7 +4248,7 @@ public class WebServer implements Runnable {
                     String k = it.next();
                     if (!THEME_KEYS.contains(k)) continue;
                     String v = o.optString(k, "");
-                    if (!v.matches("#[0-9a-fA-F]{6}")) continue;
+                    if (!isHexColor(v)) continue;
                     safe.put(k, v);
                 }
             } catch (Exception ignored) {}
@@ -4313,6 +4333,11 @@ public class WebServer implements Runnable {
         /** 真正渲染列表主体（缓存未命中时调用） */
         private String buildListBodyHtml() {
             JSONArray arr = store.all();
+            // build 148 (OPT-08): 一次目录扫描得到 文件名→字节数，不再每条记录 isFile()+length() 重复 stat。
+            DlScan scan = scanDlDir();
+            // build 149 (N-1): 一次 StatFs 供下方 diskStatsJson 与统计欄（total/used/free）共用——
+            // 原先 diskStatsJson() 与 totalBytes()/usedBytes()/freeBytes() 各自 statPair（合计 4 次）。
+            long[] tf = statPair();
             StringBuilder cards = new StringBuilder();
             for (int i = arr.length() - 1; i >= 0; i--) {
                 JSONObject r = arr.optJSONObject(i);
@@ -4326,8 +4351,10 @@ public class WebServer implements Runnable {
                 String dur = r.optString("duration", "");
                 JSONObject job = jobSnapshot(jobs.get(id)); // CR-06: 快照，避免渲染时并发写
                 String st = job == null ? "" : job.optString("status", "");
-                File saved = new File(dlDir, recFileName(r)); // M1: 实际文件名
-                boolean hasFile = saved.isFile() && saved.length() > 0;
+                String savedName = recFileName(r); // M1: 实际文件名
+                Long savedLenBox = scan.fileSizes.get(savedName);
+                long savedLen = savedLenBox == null ? 0 : savedLenBox;
+                boolean hasFile = savedLen > 0;
                 String actions;
                 String state;
                 // P2-4B: 局域网投屏只记录不下载——播放/下载/收藏禁用，仅保留删除
@@ -4354,8 +4381,8 @@ public class WebServer implements Runnable {
                             + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
                     state = "部分下载 · 完整性未验证 · " + fmtSize(size);
                 } else if ("done".equals(st) || hasFile) {
-                    String fn = "done".equals(st) ? job.optString("file", "") : saved.getName();
-                    long size = "done".equals(st) ? job.optLong("size") : saved.length();
+                    String fn = "done".equals(st) ? job.optString("file", "") : savedName;
+                    long size = "done".equals(st) ? job.optLong("size") : savedLen;
                     actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
                             + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
                             + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "
@@ -4438,8 +4465,10 @@ public class WebServer implements Runnable {
                     + " onclick=\"window.scrollTo({top:0,behavior:'smooth'})\">⬆ 回到顶端</button></div>";
 
             // v17 P3-2: 磁盘统计复用 diskStatsJson()（与 /api/list 同一实现），不再单独遍历两遍。
-            JSONObject ds = diskStatsJson();
-            long total = totalBytes(), used = usedBytes(), free = freeBytes(), dl = ds.optLong("downloadBytes");
+            // build 149 (N-1): 复用上面那一次 statPair + scanDlDir，不再重复取。
+            JSONObject ds = diskStatsJson(tf[0], tf[1], scan);
+            long total = tf[0], free = tf[1], dl = ds.optLong("downloadBytes");
+            long used = (total > 0 && free >= 0) ? (total - free) : -1;
             int dlCount = ds.optInt("fileCount"); // build 83: 统计栏「已下载 X条」，与 /api/files、管理页同口径
             int pct = (total > 0 && used >= 0) ? (int) (used * 100 / total) : 0;
             if (pct < 0) pct = 0;
@@ -4579,10 +4608,12 @@ public class WebServer implements Runnable {
             try {
                 o.put("file", fn);
                 o.put("conflict", r.optBoolean("conflict", false)); // M1: 同名另存标记
-                o.put("downloaded", f.isFile());
-                o.put("size", f.isFile() ? f.length() : 0);
+                // build 148 (OPT-08): 同一条记录原先对 f.isFile() 调 3 次，这里只算一次复用
+                boolean exists = f.isFile();
+                o.put("downloaded", exists);
+                o.put("size", exists ? f.length() : 0);
                 // P2-5: 完整性未验证（partial）与 /api/files 同口径透出，供收藏页置灰按钮
-                o.put("partial", f.isFile() && partialNames.contains(fn));
+                o.put("partial", exists && partialNames.contains(fn));
             } catch (Exception ignored) {}
             out.put(o);
         }
@@ -4736,21 +4767,30 @@ public class WebServer implements Runnable {
     // ===== 工具方法 =====
     // v34: 删除 ALIAS_HOST 常量（tvguo.com 别名不可访问，页面统一用 localIp() 真实地址）
 
+    /**
+     * build 147 (OPT-03): 一次 StatFs 同时取 total/free，避免同一请求里反复 new StatFs。
+     * 返回 {total, free}；取不到时都为 -1（语义同旧的 totalBytes()/freeBytes()）。
+     */
+    private long[] statPair() {
+        try {
+            StatFs sf = new StatFs(dlDir.getPath());
+            return new long[]{ sf.getTotalBytes(), sf.getAvailableBytes() };
+        } catch (Exception e) { return new long[]{ -1, -1 }; }
+    }
+
     private long freeBytes() {
-        try { return new StatFs(dlDir.getPath()).getAvailableBytes(); }
-        catch (Exception e) { return -1; }
+        return statPair()[1];
     }
 
     /** 存储总容量（整个 /data 分区，下载与系统数据共用） */
     private long totalBytes() {
-        try { return new StatFs(dlDir.getPath()).getTotalBytes(); }
-        catch (Exception e) { return -1; }
+        return statPair()[0];
     }
 
     /** 已用容量 = 总容量 - 可用 */
     private long usedBytes() {
-        long t = totalBytes(), f = freeBytes();
-        return (t > 0 && f >= 0) ? (t - f) : -1;
+        long[] tf = statPair();
+        return (tf[0] > 0 && tf[1] >= 0) ? (tf[0] - tf[1]) : -1;
     }
 
     /** v17 P3-2: 下载目录统计统一由 diskStatsJson() 实现（一次遍历同时算占用与文件数），
@@ -4760,16 +4800,53 @@ public class WebServer implements Runnable {
     /** v16 P2-1: 磁盘统计一次遍历同时算总量/已用/可用/下载占用/文件数——
      *  供 /api/sysinfo 返回（状态页每 2 秒轮询它），不再让状态页拉全量 /api/list。 */
     private JSONObject diskStatsJson() {
+        long[] tf = statPair();
+        return diskStatsJson(tf[0], tf[1]);
+    }
+
+    /**
+     * build 148 (OPT-03/OPT-08): 一次目录扫描的结果——磁盘统计与「文件是否存在/大小」共用同一份快照。
+     * fileSizes = 所有普通文件（不滤 transient）→ 对应 /api/list 的 downloaded 与首页卡片 hasFile 原口径；
+     * downloadBytes/fileCount 仍按 !isTransientFile() 口径（与旧 diskStatsJson 一致）。
+     */
+    private static final class DlScan {
+        final Map<String, Long> fileSizes = new HashMap<String, Long>();
+        long downloadBytes;
+        int fileCount;
+    }
+
+    /** build 148 (OPT-03/OPT-08): 一次 listFiles() 扫完都算出。 */
+    private DlScan scanDlDir() {
+        DlScan s = new DlScan();
+        try {
+            File[] fs = dlDir.listFiles();
+            if (fs != null) for (File f : fs) {
+                if (!f.isFile()) continue;
+                String n = f.getName();
+                long len = f.length();
+                s.fileSizes.put(n, len);
+                if (!isTransientFile(n)) { s.downloadBytes += len; s.fileCount++; }
+            }
+        } catch (Exception e) {
+            Log.w("CastList", "scanDlDir: " + e.getMessage());
+        }
+        return s;
+    }
+
+    /** build 147 (OPT-03): 传入已取到的 total/free，避免重复构造 StatFs（/api/list 复用）。 */
+    private JSONObject diskStatsJson(long total, long free) {
+        return diskStatsJson(total, free, scanDlDir());
+    }
+
+    /** build 148 (OPT-03/OPT-08): 传入已取到的 total/free 与同一次目录扫描结果。 */
+    private JSONObject diskStatsJson(long total, long free, DlScan scan) {
         JSONObject js = new JSONObject();
         try {
-            js.put("totalBytes", totalBytes());
-            js.put("freeBytes", freeBytes());
-            js.put("usedBytes", usedBytes());
-            long sum = 0; int n = 0;
-            File[] fs = dlDir.listFiles();
-            if (fs != null) for (File f : fs) if (f.isFile() && !isTransientFile(f.getName())) { sum += f.length(); n++; }
-            js.put("downloadBytes", sum);
-            js.put("fileCount", n);
+            js.put("totalBytes", total);
+            js.put("freeBytes", free);
+            js.put("usedBytes", (total > 0 && free >= 0) ? (total - free) : -1);
+            js.put("downloadBytes", scan.downloadBytes);
+            js.put("fileCount", scan.fileCount);
         } catch (Exception e) {
             Log.w("CastList", "diskStats: " + e.getMessage());
         }
@@ -4866,13 +4943,36 @@ public class WebServer implements Runnable {
         }
     }
 
-    /** 系统负载：/proc/loadavg 前三个值（1/5/15 分钟） */
-    private static double readLoad(int idx) {
+    /** build 148 (OPT-09): 系统负载（/proc/loadavg 前三个值 1/5/15 分钟）一次读完拆出；
+     *  build 149 (N-2): split 复用预编译的 WHITESPACE_PATTERN（原先每次 String.split 重编正则）。 */
+    private static double[] readLoads() {
+        double[] out = new double[]{-1, -1, -1};
         String s = readFirstLine("/proc/loadavg");
-        if (s == null) return -1;
-        String[] p = s.trim().split("\\s+");
-        if (p.length <= idx) return -1;
-        try { return Double.parseDouble(p[idx]); } catch (Exception e) { return -1; }
+        if (s == null) return out;
+        String[] p = WHITESPACE_PATTERN.split(s.trim());
+        for (int i = 0; i < 3 && i < p.length; i++) {
+            try { out[i] = Double.parseDouble(p[i]); } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /** build 148 (OPT-09): SystemProperties.get 反射结果缓存（运行时不变）；null=不可用哨兵。 */
+    private static volatile boolean ADB_PORT_LOOKED_UP = false;
+    private static volatile java.lang.reflect.Method ADB_PORT_METHOD = null;
+
+    private static java.lang.reflect.Method adbPortMethod() {
+        if (!ADB_PORT_LOOKED_UP) {
+            synchronized (WebServer.class) {
+                if (!ADB_PORT_LOOKED_UP) {
+                    try {
+                        Class<?> sp = Class.forName("android.os.SystemProperties");
+                        ADB_PORT_METHOD = sp.getMethod("get", String.class);
+                    } catch (Throwable ignored) { ADB_PORT_METHOD = null; }
+                    ADB_PORT_LOOKED_UP = true;
+                }
+            }
+        }
+        return ADB_PORT_METHOD;
     }
 
     /** 内存：/proc/meminfo → {MemTotal, MemAvailable, SwapTotal, SwapFree}，单位字节 */
@@ -4922,9 +5022,10 @@ public class WebServer implements Runnable {
             js.put("cpuSystem", cpu[2]);
             js.put("cpuIdle", cpu[3]);
             js.put("tempC", readTempC());
-            js.put("load1", readLoad(0));
-            js.put("load5", readLoad(1));
-            js.put("load15", readLoad(2));
+            double[] loads = readLoads();
+            js.put("load1", loads[0]);
+            js.put("load5", loads[1]);
+            js.put("load15", loads[2]);
             long[] mem = readMemInfo();
             js.put("memTotal", mem[0]);
             js.put("memAvail", mem[1]);
@@ -4949,9 +5050,8 @@ public class WebServer implements Runnable {
             js.put("adb_enabled", Settings.Global.getInt(
                     ctx.getContentResolver(), Settings.Global.ADB_ENABLED, 0));
             try {
-                Class<?> sp = Class.forName("android.os.SystemProperties");
-                js.put("adb_port", String.valueOf(sp.getMethod("get", String.class)
-                        .invoke(null, "service.adb.tcp.port")));
+                java.lang.reflect.Method m = adbPortMethod();
+                js.put("adb_port", m == null ? "" : String.valueOf(m.invoke(null, "service.adb.tcp.port")));
             } catch (Throwable ignored) {
                 js.put("adb_port", "");
             }

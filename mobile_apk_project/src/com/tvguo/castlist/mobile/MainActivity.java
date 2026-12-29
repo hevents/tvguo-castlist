@@ -828,6 +828,9 @@ public class MainActivity extends Activity {
 
     /** 应用 TV 端主题：只换强调色与文字色，不做全套换肤，保证对比度 */
     private void applyTheme(Theme t) {
+        // build 147 (OPT-02): 主题没变（绝大多数下拉刷新/切页签回来都是）只更新引用，
+        // 不触发 3 个适配器的全量重绘（RecordAdapter 本来就不复用 convertView，重绘=全量重绑）。
+        if (theme != null && theme.sameAs(t)) { theme = t; return; }
         theme = t;
         status.setTextColor(t.ink);
         storage.setTextColor(t.muted);
