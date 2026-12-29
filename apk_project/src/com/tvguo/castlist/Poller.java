@@ -157,6 +157,11 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
         // v10 细节观察: 服务销毁后不再入库/触发下载——soap 返回后、入库前检查 stopping
         if (stopping) return;
 
+        // build 143: 时长回填钩子——首轮入库时电视常报 00:00:00（媒体尚未解析）；
+        // 播放/下载期间 pollOnce 仍在跑，电视一旦报出真实时长就在这里补上（仅旧值空/0 才覆盖）。
+        // 不经过 store.add，因此不 touch、不改 record_date；电视报 0 的 HLS 源不会命中。
+        if (parseHms(duration) > 0) store.fillDurationIfMissing(uri, duration);
+
         // 同一个 URI 且播放进度连续前进 = 同一段播放，不重复 touch、不重复保存/推送。
         // 进度倒退或明显跳变 = 重新播放/拖动，允许再 touch 一次；拿不到进度时最多 60 秒兜底一次。
         // HHZ.3 S1: 这里的 lastUri / lastPosSec 表示「最近一次**成功提交**」，不是「最近观察」。
@@ -339,17 +344,10 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
         }
     }
 
-    /** DLNA RelTime：HH:MM:SS → 秒；解析失败返回 -1。 */
+    /** DLNA RelTime / TrackDuration：HH:MM:SS → 秒；解析失败返回 -1。
+     *  build 145（v31 P4-1/P4-3）：口径统一到 {@link Store#hmsSeconds}（long 防溢出、分秒 <60、兼容小数秒）。 */
     private static int parseHms(String s) {
-        if (s == null) return -1;
-        String[] p = s.split(":");
-        if (p.length != 3) return -1;
-        try {
-            int h = Integer.parseInt(p[0].trim());
-            int m = Integer.parseInt(p[1].trim());
-            int sec = Integer.parseInt(p[2].trim());
-            return h * 3600 + m * 60 + sec;
-        } catch (Exception e) { return -1; }
+        return Store.hmsSeconds(s);
     }
 
     /** v44: 固定几个标签的 Pattern 缓存，避免每次轮询重新编译 */

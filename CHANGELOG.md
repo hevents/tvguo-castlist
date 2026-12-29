@@ -3,6 +3,28 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 2.3 — 2026-12-29
+
+对应内部构建 build 143~146，versionCode=22 / versionName=2.3（TV 与手机统一）。
+**来源**：补齐「投屏记录时长补全」双保险，并完成 v31 / v32 / v33 三轮独立复审整改。**不改签名、不加鉴权、写接口仍为 GET + 同源 CSRF 拦截，历次硬禁区全部保持；HLS/m3u8 链路未改动。**
+
+### ✨ 新功能：投屏记录时长自动补全
+- **播放期间回填**：快速切换投屏时电视常来不及解析媒体，导致记录时长停在 `00:00:00`。现在播放 / 下载期间电视一旦报出真实时长就自动补上（60 秒兜底轮询），不改动投屏时间、不重排列表、不覆盖已有准确时长。
+- **下载完成后文件兜底**：电视始终报不出时长时，普通下载完成会从 mp4 容器（`moov/mvhd`）直接解析时长回填，快速连投也不会漏掉；解析失败保持原值，不写坏数据。
+
+### 🔧 内部复审整改（build 145：v31）
+- `DurationProbe` 改用 `FileInputStream.getChannel()`（API 1），兼容 minSdk 21 的 Android 5.0~7.1，避免旧 API 26 调用在老设备抛 Error 把下载线程打死。
+- 解析器防止畸形 / 截断 MP4 死循环：box 结束位置夹紧 EOF、循环保证前进、读满校验；`size==1` 的 64 位 largesize 按 16 字节头与正确偏移解析。
+- 统一时长口径：兼容 `00:00:00.000` 这类带小数秒的 DLNA `TrackDuration`，long 计算防溢出并校验分秒范围；回填统一写成 `HH:MM:SS`。
+- 新增 `DurationProbeTest`（26 项）与 `StoreDurationTest`（34 项）正式单测。
+
+### 🔧 内部复审整改（build 146：v32）
+- `DurationProbe.boxEnd` 补普通 box `size` 下界检查（非法 2~7 夹到 EOF），消除畸形 MP4 以 2~7 字节步进慢扫占用下载线程的问题；补 4 例回归单测。
+
+### 📦 发布物变化
+- Release zip 更名 `tvguo-castlist-tv-2.3.zip`，仍为 6 个文件全部扁平放置：`tvguo-castlist-tv-2.3.apk + 电视果6-打开面板.bat + tvguo-open_panel.ps1 + 电视果6-开启WebDAV.bat + tvguo-favpull.ps1 + 电视果6-收藏批量下载.bat`。
+- 手机版同步升至 2.3（`versionCode=22`），与 TV 内嵌包逐字节一致；需重新扫码安装。
+
 ## 2.2 — 2026-12-28
 
 对应内部构建 build 141~142，versionCode=21 / versionName=2.2（TV 与手机统一）。

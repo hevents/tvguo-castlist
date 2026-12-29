@@ -383,6 +383,74 @@ public class Store {
     }
 
     /**
+     * HH:MM:SS → 秒（兼容 UPnP TrackDuration 的可选小数秒，如 00:00:00.000 / 00:09:31.500）。
+     * build 145（v31 P4-1/P4-3）：long 计算防 int 溢出；分、秒必须 &lt; 60；总秒数超 Integer.MAX_VALUE 拒绝；
+     * 非法 / 越界 / 溢出返回 -1。0 秒是合法输入，由调用方按语义决定是否当「缺失」。
+     * 包内可见：Poller 的 RelTime/TrackDuration 与 WebServer 的时长闸门共用同一口径。
+     */
+    static int hmsSeconds(String s) {
+        if (s == null) return -1;
+        String[] p = s.trim().split(":");
+        if (p.length != 3) return -1;
+        try {
+            long h = Long.parseLong(p[0].trim());
+            long m = Long.parseLong(p[1].trim());
+            String secStr = p[2].trim();
+            int dot = secStr.indexOf('.');
+            if (dot >= 0) secStr = secStr.substring(0, dot); // 小数秒截掉，只取整秒
+            long sec = Long.parseLong(secStr);
+            if (h < 0 || m < 0 || m >= 60 || sec < 0 || sec >= 60) return -1;
+            if (h > 596523L) return -1; // 596523:14:07 已超 Integer.MAX_VALUE 秒，先拦避免 long 乘回绕
+            long total = h * 3600 + m * 60 + sec;
+            if (total > Integer.MAX_VALUE) return -1;
+            return (int) total;
+        } catch (Exception e) { return -1; }
+    }
+
+    /** 记录里的时长（HH:MM:SS）折算秒；空串 / "null" / 00:00:00 / 非法 一律 -1（= 缺失）。 */
+    private static int durationSeconds(String s) {
+        int v = hmsSeconds(s);
+        return v > 0 ? v : -1;
+    }
+
+    /** 秒 → "HH:MM:SS"（回填写入用：规范成标准三段格式，兼容上游带小数秒的串）。 */
+    private static String formatHms(int sec) {
+        return String.format(java.util.Locale.US, "%02d:%02d:%02d",
+                sec / 3600, (sec % 3600) / 60, sec % 60);
+    }
+
+    /**
+     * build 143: 时长回填——首轮投屏瞬间电视还没解析媒体，TrackDuration 常为 00:00:00
+     * 就被写入记录；播放/下载期间电视稍后会报出真实时长，Poller 每次 pollOnce 都来这里补一次。
+     * 只在「旧值为空/0」且「新值 > 0 秒」时覆盖；已有准确时长的绝不覆盖。
+     * 不 touch、不改 record_date、不重排列表（投屏时间不该被补全刷新）；
+     * 落盘失败回滚（A04 语义）；无变化不写盘。
+     * @return true=确实回填并落盘成功
+     */
+    public synchronized boolean fillDurationIfMissing(String url, String duration) {
+        if (url == null || url.isEmpty()) return false;
+        int nu = durationSeconds(duration);
+        if (nu <= 0) return false;
+        for (int i = 0; i < records.size(); i++) {
+            JSONObject o = records.get(i);
+            if (!url.equals(o.optString("video_url", ""))) continue;
+            int old = durationSeconds(o.optString("duration", ""));
+            if (old > 0) return false; // 已有准确时长，绝不覆盖
+            String oldVal = o.optString("duration", "");
+            String newVal = formatHms(nu); // build 145: 规范成 HH:MM:SS（上游可能是 00:09:31.500 这种小数秒）
+            try { o.put("duration", newVal); } catch (Exception e) { return false; }
+            if (!save()) {
+                try { o.put("duration", oldVal); } catch (Exception ignored) {}
+                Log.e("CastList", "fillDuration rolled back: 落盘失败 #" + o.optInt("id"));
+                return false;
+            }
+            Log.i("CastList", "fillDuration #" + o.optInt("id") + " " + oldVal + " -> " + newVal);
+            return true;
+        }
+        return false;
+    }
+
+    /**
      * 返回全部记录的快照（JSONArray）。
      *
      * v26 P4-4: 同一个 rev 下复用同一份深拷贝快照，不再每次「全量序列化 + 全量重新解析」。

@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "142"; // build 142: v30 复审 5 个 P4 里的 4 个代码项 —— P4-1 网页批量栏改为「有勾选框就显示」；P4-2 网页批删先按 id 降序截到 500（与页面新→旧一致）并在确认框明示未提交条数；P4-3 手机端全选用 min(可选数,500) 判定 + 409 后清勾选；P4-4 HLS 估算触发改看「已处理片数」（HlsSpace.estimateDue），前 20 片含 0 字节分片也不再漏估。P4-5（文档/归档过期）留到发版收尾统一刷新
+    private static final String BUILD_NO = "146"; // build 146: v32 复审 P4-1 加固——DurationProbe.boxEnd 普通分支补下界 size<HEADER 夹到 EOF（非法 size 2..7 不再以 2~7 字节步进慢扫畸形文件）；DurationProbeTest 补 4 例（size4/size7 重复、size2/size7 头后接 moov）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -756,6 +756,23 @@ public class WebServer implements Runnable {
                         publishFile(out, finalOut);
                         // v21 P3-4: 发布后最终校验，记录已删/任务取消则回收刚发布的正式文件
                         if (discardIfOrphaned(id, j, finalOut)) return;
+                        // build 144: 时长兜底——电视没报过时长（空/00:00:00）时，直接从下载完成的
+                        // mp4 容器（moov/mvhd）读出时长回填，不依赖电视端。只服务一般下载流程，
+                        // HLS 链路不动；解析失败保持原时长，绝不写坏数据。
+                        try {
+                            String recDur = snap.optString("duration", "");
+                            // build 145（v31 P4-3）：闸门与 Store/Poller 同一口径（兼容 00:00:00.000 等小数秒），
+                            // <=0 即视为缺失/0，不再手写三个字面量。
+                            if (Store.hmsSeconds(recDur) <= 0) {
+                                String probed = DurationProbe.parseMp4(finalOut);
+                                if (probed != null
+                                        && store.fillDurationIfMissing(snap.optString("video_url", ""), probed)) {
+                                    Log.i("CastList", "duration probed from file #" + id + " -> " + probed);
+                                }
+                            }
+                        } catch (Exception e) {
+                            Log.w("CastList", "duration probe skip: " + e.getMessage());
+                        }
 
                         // v6 P2-7: 远端长度未知且无法确认完整性时，只把状态标为 partial，
                         // 绝不显示「完成」。文件仍已发布（requireNonEmpty 已保证非空），
