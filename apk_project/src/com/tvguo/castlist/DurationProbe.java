@@ -23,6 +23,9 @@ import java.nio.charset.StandardCharsets;
  * 在文件头（fast start）与文件末尾两种布局，以及 mvhd v0（4 字节时长）
  * 与 v1（8 字节时长）两种版本。
  * <p>
+ * build 155：新增 {@link #parseHlsPlaylist}——HLS 下载拼出来的是 MPEG-TS 拼接文件（不是 mp4 容器），
+ * {@link #parseMp4} 读不出；改为在下载时从 media playlist 文本累加 {@code #EXTINF} 取总时长。
+ * <p>
  * build 145（v31 复审整改）：
  * <ul>
  *   <li>P2-1：改用 {@code FileInputStream.getChannel()}（API 1）打开文件，不再用 API 26 的
@@ -135,6 +138,42 @@ public final class DurationProbe {
         if (timescale <= 0) return null;
         long sec = Math.round((double) duration / timescale);
         if (sec <= 0) return null;
+        return formatHms(sec);
+    }
+
+    /**
+     * build 155：从 HLS media playlist 文本累加 {@code #EXTINF} 得到总时长，返回 "HH:MM:SS"。
+     * <p>
+     * 每行形如 {@code #EXTINF:9.009,标题}（秒，可带小数；逗号后的标题可省略），逐行累加后四舍五入到整秒。
+     * 与 {@link #parseMp4} 同一返回口径：失败返回 null，调用方保持原时长不变。
+     * 单行非法（空 / 非数字 / 非正 / NaN）只跳过该行，不影响其他行；没有任何有效 #EXTINF → null。
+     * 纯文本解析，不访问网络、不读文件。
+     */
+    public static String parseHlsPlaylist(String text) {
+        if (text == null) return null;
+        double sum = 0;
+        int count = 0;
+        for (String ln : text.split("\\r?\\n")) {
+            String s = ln.trim();
+            if (!s.startsWith("#EXTINF:")) continue;
+            String body = s.substring("#EXTINF:".length());
+            int comma = body.indexOf(',');
+            if (comma >= 0) body = body.substring(0, comma);
+            body = body.trim();
+            if (body.isEmpty()) continue;
+            try {
+                double d = Double.parseDouble(body);
+                if (d > 0 && !Double.isNaN(d) && !Double.isInfinite(d)) {
+                    sum += d;
+                    count++;
+                }
+            } catch (NumberFormatException ignored) {}
+            // 异常/恶意 playlist 的防御：总秒数超过 int 上限（约 68 年）直接放弃，不继续累加
+            if (sum > 2147483647.0) return null;
+        }
+        if (count == 0) return null;
+        long sec = Math.round(sum);
+        if (sec <= 0 || sec > 2147483647L) return null;
         return formatHms(sec);
     }
 

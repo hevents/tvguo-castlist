@@ -75,7 +75,7 @@ ok('N-3: cpuModel 经 escHtml 后再拼 innerHTML', /escHtml\(s\.cpuModel\|\|'�
 ok('N-3: cpuModel 不再裸拼', !/\+\(s\.cpuModel\|\|'未知'\)\+' \/ '/.test(st));
 
 // ---- BUILD_NO ----
-ok('BUILD_NO = 154（跟随当前构建号）', /private static final String BUILD_NO = "154";/.test(ws));
+ok('BUILD_NO = 156（跟随当前构建号）', /private static final String BUILD_NO = "156";/.test(ws));
 ok('BUILD_TAG 仍由 BUILD_NO 派生', /private static final String BUILD_TAG = "build " \+ BUILD_NO;/.test(ws));
 
 console.log('---');

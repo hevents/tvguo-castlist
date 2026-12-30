@@ -1,6 +1,7 @@
 /**
  * build 150 回归：收藏页排序栏与管理页对齐（按收藏时间 / 按日期 / 按名称 / 按大小）。
  * build 152 追加：F3（投屏时间上屏）、F9（按标题排）、F12（排序请求快照）。
+ * build 156 追加：F12-R（请求序号守卫，旧响应后到不再覆盖新排序）。
  *
  * 覆盖：
  *   1) favorites.html 排序栏 4 项的顺序、data-s 键、默认方向箭头；
@@ -47,10 +48,15 @@ ok('srvDesc 把 favdate/date/size 当倒序（build 152 起读请求快照 reqSo
   /reqSort==='favdate'\|\|reqSort==='date'\|\|reqSort==='size'/.test(fav));
 ok('build 152 (F12): 响应处理不再直接读当前 favSortBy/favDesc',
   !/var srvDesc=\(favSortBy/.test(fav) && !/if\(favDesc\[favSortBy\]/.test(fav));
-ok('build 152 (F12): 请求前快照 reqSort/reqDesc',
-  /var reqSort=favSortBy,reqDesc=favDesc\[reqSort\];/.test(fav)
+ok('build 152 (F12): 请求前快照 reqSort/reqDesc（build 156 起同行尾随 mySeq 序号）',
+  /var reqSort=favSortBy,reqDesc=favDesc\[reqSort\](,mySeq=\+\+favSeq)?;/.test(fav)
   && /fetch\('\/api\/favorites\?sort='\+reqSort\)/.test(fav));
 ok('点击同一项再切正/倒序的分支仍在', /if\(s===favSortBy\)favDesc\[s\]=!favDesc\[s\]/.test(fav));
+// build 156 (F12-R): 请求序号守卫——旧排序请求的响应后到时不得覆盖新排序结果
+ok('build 156 (F12-R): favSeq 计数器有初始声明', /favRetryTimer=null,favSeq=0/.test(fav));
+ok('build 156 (F12-R): loadFav 发请求时取 mySeq=++favSeq', /reqDesc=favDesc\[reqSort\],mySeq=\+\+favSeq;/.test(fav));
+ok('build 156 (F12-R): 响应回来时序号过期即丢弃（与路径检查同一闸）',
+  /if\(mySeq!==favSeq\|\|location\.pathname!=='\/favorites'\)return;/.test(fav));
 
 // 3) 服务端排序
 ok('favoritesJson 支持 date 排序（record_date 倒序）',

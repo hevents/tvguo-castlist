@@ -139,6 +139,14 @@ public class DurationProbeTest {
                 "expected=" + expected + " got=" + got + " in " + ms + "ms (max " + maxMs + ")");
     }
 
+    /** build 155：HLS media playlist 文本 → 时长字符串（#EXTINF 累加）。 */
+    static void hls(String name, String text, String expected) {
+        String got;
+        try { got = String.valueOf(DurationProbe.parseHlsPlaylist(text)); }
+        catch (Exception e) { got = "EX:" + e; }
+        ok(name, expected.equals(got), "expected=" + expected + " got=" + got);
+    }
+
     public static void main(String[] args) throws Exception {
         dir = new File(System.getProperty("java.io.tmpdir"),
                 "castlist_durprobe_test_" + System.currentTimeMillis());
@@ -212,6 +220,29 @@ public class DurationProbeTest {
                 concat(new byte[]{0, 0, 0, 2, 'f', 'r', 'e', 'e'}, ftyp(), moov(0, 1000, 125000))), "null", 300);
         expectFast("p41_size7_then_moov", write("size7_then_moov.mp4",
                 concat(new byte[]{0, 0, 0, 7, 'f', 'r', 'e', 'e'}, ftyp(), moov(0, 1000, 125000))), "null", 300);
+
+        // ---------- build 155：HLS 时长（media playlist 的 #EXTINF 累加）----------
+        hls("hls_basic", "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:9.009,\nseg0.ts\n"
+                + "#EXTINF:9.009,\nseg1.ts\n#EXTINF:9.009,\nseg2.ts\n#EXT-X-ENDLIST\n", "00:00:27");
+        // 逗号后的标题 / 无逗号 / CRLF / 行首尾空白都要能容错；10+5.5+12=27.5s 四舍五入 → 28
+        hls("hls_titles_crlf_round", "#EXTM3U\r\n  #EXTINF:10,标题一  \r\nseg0.ts\r\n"
+                + "#EXTINF:5.5,    \r\nseg1.ts\r\n#EXTINF:12\r\nseg2.ts\r\n", "00:00:28");
+        // 超过 1 小时 / 超过 1 天的进位
+        hls("hls_hours", "#EXTINF:7325.4,\nseg0.ts\n", "02:02:05");
+        hls("hls_over_day", "#EXTINF:90061,\nseg0.ts\n", "25:01:01");
+        // 非法单行只跳过该行，不影响其他行（非数字 / 空 / 非正 / NaN / Infinity）
+        hls("hls_skip_bad_lines", "#EXTINF:abc,\n#EXTINF:,\n#EXTINF:0,\n#EXTINF:-5,\n"
+                + "#EXTINF:NaN,\n#EXTINF:Infinity,\n#EXTINF:10,\nseg.ts\n", "00:00:10");
+        // 失败路径：无 #EXTINF / 空文本 / null / 全非法 / 累加太短舍成 0 / 超大数溢出
+        hls("hls_no_extinf", "#EXTM3U\n#EXT-X-TARGETDURATION:10\nseg0.ts\n", "null");
+        hls("hls_targetduration_not_counted", "#EXTM3U\n#EXT-X-TARGETDURATION:3600\n#EXT-X-ENDLIST\n", "null");
+        hls("hls_empty", "", "null");
+        hls("hls_null", null, "null");
+        hls("hls_all_invalid", "#EXTINF:abc,\n#EXTINF:-1,\n#EXTINF:0,\n", "null");
+        hls("hls_sum_round_to_zero", "#EXTINF:0.4,\nseg.ts\n", "null");
+        hls("hls_huge_overflow", "#EXTINF:1e20,\nseg.ts\n", "null");
+        // 小写前缀不算 #EXTINF（HLS 规范为大写），不属于媒体 playlist 的文本拿不到时长
+        hls("hls_lowercase_ignored", "#extinf:10,\nseg.ts\n", "null");
 
         System.out.println("---");
         System.out.println("passed=" + pass + " failed=" + fail);

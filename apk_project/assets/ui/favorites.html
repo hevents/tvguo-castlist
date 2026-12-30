@@ -47,7 +47,7 @@ var ls=document.querySelectorAll('.toolbar a[data-s]');for(var i=0;i<ls.length;i
 var k=ls[i].getAttribute('data-s');ls[i].className=(k===favSortBy)?'on':'';
 var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=favDesc[k]?'↓':'↑';}
 return false;}
-var favReady=false,favTimer=null,favSig='',favFirst=true,favPending=false,favRetryTimer=null;
+var favReady=false,favTimer=null,favSig='',favFirst=true,favPending=false,favRetryTimer=null,favSeq=0;
 function favSchedule(){if(favFirst){favFirst=false;return;}
 if(!favReady){favPending=true;return;}
 if(favTimer)clearTimeout(favTimer);
@@ -56,9 +56,13 @@ function loadFav(){
 /* build 152 (F12): 排序键与方向在发请求时快照——响应回来时若还读「当前」的
    favSortBy/favDesc，先发的旧排序响应后到就会以新排序键重绘旧顺序数据，
    把工具栏高亮与实际排序打乱。这里用 reqSort/reqDesc 闭包快照。 */
-var reqSort=favSortBy,reqDesc=favDesc[reqSort];
+/* build 156 (F12-R): 再加请求序号守卫——快速连点两个排序键时，旧请求的响应
+   可能后到（服务端逐条 File.isFile()/length()，冷缓存较慢），若照旧处理会按旧的
+   reqSort 重绘并写 favSig，列表顺序与工具栏高亮不一致，直到下次刷新才恢复。
+   发请求时取 mySeq=++favSeq，响应回来时序号已过期就整段丢弃。 */
+var reqSort=favSortBy,reqDesc=favDesc[reqSort],mySeq=++favSeq;
 fetch('/api/favorites?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
-if(location.pathname!=='/favorites')return;
+if(mySeq!==favSeq||location.pathname!=='/favorites')return;
 favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
 /* build 150: 服务端默认方向 —— favdate/date/size 倒序，name 升序（与管理页一致）；与想要的方向不一致就 reverse */
 var srvDesc=(reqSort==='favdate'||reqSort==='date'||reqSort==='size');if(reqDesc!==srvDesc)d.reverse();

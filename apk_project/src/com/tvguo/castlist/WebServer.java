@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "154"; // build 154 = v34 复审批次 D：F6 NOTIFY 监听代次号 + N-1 SOAP 状态码分流 + N-2 批量收藏去重/回滚（TV 端 + 脚本，未发版）
+    private static final String BUILD_NO = "156"; // build 156 = v35 复审 F12-R（收藏页旧排序响应后到不覆盖新排序，请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -714,7 +714,9 @@ public class WebServer implements Runnable {
                         int urlQuery = urlPath.indexOf('?');
                         if (urlQuery >= 0) urlPath = urlPath.substring(0, urlQuery);
                         if (urlPath.toLowerCase(Locale.US).contains("m3u8")) {
-                            long size = downloadHls(url, out, id, j);
+                            // build 155: downloadHls 把 playlist 里 #EXTINF 累加出的时长写进 hlsDur[0]（直播快照不写）
+                            final String[] hlsDur = new String[1];
+                            long size = downloadHls(url, out, id, j, hlsDur);
                             requireNonEmpty(out, size);
                             // v20 P2-2b: 记录已被删除 / 任务已取消 → 不发布孤儿文件
                             if (downloadOrphaned(id, j)) {
@@ -740,6 +742,18 @@ public class WebServer implements Runnable {
                             publishFile(out, finalOut);
                             // v21 P3-4: 发布后最终校验，关闭「检查通过 → 发布」与删除记录之间的 TOCTOU
                             if (discardIfOrphaned(id, j, finalOut)) return;
+                            // build 155: HLS 时长回填——downloadHls 从 media playlist 的 #EXTINF 累加得出
+                            // （直播快照不回填，先不管）。与 mp4 流程同一闸门：只补缺失/为 0 的时长，
+                            // 已有准确时长的不动；解析失败（null）保持原时长不变，绝不写坏数据。
+                            try {
+                                if (hlsDur[0] != null
+                                        && Store.hmsSeconds(snap.optString("duration", "")) <= 0
+                                        && store.fillDurationIfMissing(url, hlsDur[0])) {
+                                    Log.i("CastList", "duration from HLS playlist #" + id + " -> " + hlsDur[0]);
+                                }
+                            } catch (Exception e) {
+                                Log.w("CastList", "duration probe skip: " + e.getMessage());
+                            }
                             JSONObject done = new JSONObject();
                             done.put("status", "done");
                             done.put("file", fname);
@@ -1737,9 +1751,11 @@ public class WebServer implements Runnable {
      * 加密(EXT-X-KEY)流不支持，明确报错。
      * v13: 临时文件名带 id 防同标题并发写坏；卡死超时（连续 5 分钟无数据）防卡死。
      * v18: 过程实时上报 job.size（旧实现只在完成后写状态，HLS 任务永远显示「准备中 · 0B」）。
+     * build 155: 新增出参 {@code durOut}——非直播快照时写入由 media playlist 的 #EXTINF 累加出的
+     * 时长（"HH:MM:SS"，解析失败为 null）；直播快照（无 #EXT-X-ENDLIST）不写（先不管）。
      * @return 写入的总字节数
      */
-    private long downloadHls(String masterUrl, File out, String taskId, JSONObject job) throws IOException {
+    private long downloadHls(String masterUrl, File out, String taskId, JSONObject job, String[] durOut) throws IOException {
         String text = httpGetText(masterUrl);
         if (text == null || text.trim().isEmpty()) throw new IOException("m3u8 为空");
         // v21 P3-1: httpGetText 现在把 HTTP 4xx/5xx、超时、超限等真实原因以 IOException 抛出，
@@ -1784,6 +1800,9 @@ public class WebServer implements Runnable {
         // v18 P2-4b: 真直播（无 ENDLIST）只录首次 playlist 快照——诚实标注，不再误导「还能录 X 分钟」
         boolean hasEndlist = text.contains("#EXT-X-ENDLIST");
         boolean liveSnapshot = !hasEndlist;
+        // build 155: HLS 时长——media playlist 的 #EXTINF 逐段累加（纯文本，下载前就算好）。
+        // 直播快照（无 ENDLIST）不回填：playlist 里只有当前窗口，先不管。
+        if (durOut != null && !liveSnapshot) durOut[0] = DurationProbe.parseHlsPlaylist(text);
         // v20 P3-7: 直播属性写进 job.live——服务端首屏与 1 秒轮询都据此标「无限流」，
         // VOD 的 m3u8 不再被一律当成无限流。
         if (job != null) { try { jobPut(job, "live", liveSnapshot); } catch (Exception ignored) {} }
