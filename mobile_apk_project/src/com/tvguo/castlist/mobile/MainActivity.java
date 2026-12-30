@@ -891,6 +891,11 @@ public class MainActivity extends Activity {
         storage.setTextColor(t.muted);
         pullHint.setTextColor(t.accent);
         if (aboutText != null) aboutText.setTextColor(t.ink);
+        // build 153 (F7): 三处空态提示（列表 / 收藏 / 搜索）也跟主题换色 —— 原先只在建 View
+        // 时取了一次 theme.muted，applyTheme 漏掉 ⇒ 深色主题下仍是默认 --muted，对比度不足。
+        if (emptyList != null) emptyList.setTextColor(t.muted);
+        if (emptyFav != null) emptyFav.setTextColor(t.muted);
+        if (searchEmpty != null) searchEmpty.setTextColor(t.muted);
         paintTabs();
         adapter.notifyDataSetChanged();   // getView 不复用 convertView，重绘即自动读新色
         favAdapter.notifyDataSetChanged();
@@ -1041,6 +1046,10 @@ public class MainActivity extends Activity {
                             float th = dp((int) PULL_TRIGGER_DP);
                             pulling = false;
                             if (dy >= th && dy > dx * 1.5f && api != null) {
+                                // build 153 (F13): DOWN→UP 之间一次 ACTION_MOVE 都没送达时，
+                                // 提示条从没被 setVisibility(VISIBLE) ⇒ 「⟳ 刷新中…」看不见，
+                                // 用户完全没有反馈。触发分支补一次置可见（刷新完成后 loadData 会再隐藏）。
+                                pullHint.setVisibility(View.VISIBLE);
                                 pullHint.setText("⟳ 刷新中…");
                                 loadData();
                             } else {
@@ -2114,7 +2123,9 @@ public class MainActivity extends Activity {
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
             /* build 151 (UI-03): 四个按钮一行等宽（各占 1/4）——原先按系统默认 88dp 最小宽排，
-               360dp 窄屏/大字体下最右侧「✕ 删除」会被挤出屏幕。 */
+               360dp 窄屏/大字体下最右侧「✕ 删除」会被挤出屏幕。
+               build 153 (F1): 「等宽」此前没真生效（容器宽度 WRAP_CONTENT ⇒ weight 不分配），
+               已在下面给 btns 确定宽度；按钮本身的 0dp+weight=1f 写法保持不变。 */
             Button playBtn = mkBtn("📺 播放", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { tvPlay(rec); }
@@ -2166,15 +2177,21 @@ public class MainActivity extends Activity {
                 meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 row.addView(meta, new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                // build 153 (F1): btns 必须拿到「确定的宽度」，0dp+weight=1f 才会真正生效 ——
+                // 原先这里是 WRAP_CONTENT ⇒ LinearLayout 按 AT_MOST 量测，四个按钮各按自然宽度排，
+                // 「各占 1/4」等于没做（v34 复审 F1）。现在与 meta 各占一半，四个按钮才真的等分。
                 row.addView(btns, new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                 item.addView(row, new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT));
             } else {
                 item.addView(meta);
-                item.addView(btns);
+                // build 153 (F1): 竖屏同样要确定宽度（整张卡片宽）⇒ 四个按钮各占 1/4；
+                // 顺带比自然宽度更稳：四按钮总宽恒等于卡片宽，窄屏 / 大字体下不会溢出屏幕。
+                item.addView(btns, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT));
             }
             return item;
         }
@@ -2192,7 +2209,9 @@ public class MainActivity extends Activity {
             return b;
         }
 
-        /** build 151 (UI-03): 卡片内四个按钮等分一行 */
+        /** build 151 (UI-03): 卡片内四个按钮等分一行。
+         *  build 153 (F1): 0dp+weight=1f 只有在父容器宽度「确定」时才会等分，
+         *  所以 btns 必须是 MATCH_PARENT（竖屏）或拿到固定份额（横屏）。 */
         private LinearLayout.LayoutParams btnParam() {
             return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         }

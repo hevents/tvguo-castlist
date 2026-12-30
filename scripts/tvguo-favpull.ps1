@@ -66,7 +66,9 @@ function Get-RemoteSize([string]$name) {
 # 文件名净化：设备返回的 file / title 一律当作不可信输入。
 # 只保留最后一段文件名（丢掉 ../ 与 \ 目录成分），再替换 Windows 非法字符，
 # 避免 "..\..\evil.bat" 这类名字沿 .. 逃出下载目录、在用户权限下写出任意文件。
-# 口径与手机端 new File(f).getName()、download_favorites.py 的 win_name() 一致。
+# 口径与手机端 SearchFilter.safeFilename（标题截 80 + 保留扩展名）一致。
+# 注意：仓库旧脚本 download_favorites.py 的 win_name() 只替换非法字符、不截断，
+#       那是**非产品**的遗留辅助脚本（已于 2026-12-30 归档，不在发布包 / APK / 构建链），口径与本脚本不同。
 function Get-SafeFileName([string]$raw) {
     if ($null -eq $raw) { return "" }
     $n = [string]$raw
@@ -79,8 +81,19 @@ function Get-SafeFileName([string]$raw) {
     # 3) 去掉首尾空白与点（"." / ".." 会被清空）
     $n = $n.Trim().Trim('.')
     if ([string]::IsNullOrWhiteSpace($n)) { return "" }
-    # 4) 过长截断（与手机端 safeFilename 的 80 字上限一致）
-    if ($n.Length -gt 80) { $n = $n.Substring(0, 80) }
+    # 4) 过长截断：保留扩展名。
+    #    服务端 safeFilename 是「标题截 80 + 拼 .mp4」→ 设备端文件名最长 84 字符；
+    #    对完整文件名直接截 80 会把 .mp4 切掉，落地文件没有扩展名、双击打不开。
+    if ($n.Length -gt 80) {
+        $ext = [IO.Path]::GetExtension($n)
+        if ($ext -and $ext.Length -lt 12 -and ($n.Length - $ext.Length) -gt 0) {
+            $keep = 80 - $ext.Length
+            if ($keep -lt 1) { $keep = 1 }
+            $n = $n.Substring(0, $keep) + $ext
+        } else {
+            $n = $n.Substring(0, 80)
+        }
+    }
     return $n
 }
 
@@ -319,7 +332,27 @@ function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string
             $req.ReadWriteTimeout = 60000
             if ($have -gt 0) { $req.AddRange($have) }
             $resp = $req.GetResponse()
-            if ([int]$resp.StatusCode -eq 200) { $have = 0 }
+            $code = [int]$resp.StatusCode
+            if ($code -eq 200) { $have = 0 }
+            elseif ($code -eq 206) {
+                # 续传防线（与 Java 侧 A03 同口径）：服务端必须回 Content-Range，
+                # 且起点必须等于本地 .part 长度——否则返回的不是我们要的那一段，
+                # 丢弃 .part 整份重下，绝不追加（否则会拼出「旧片 + 重复段」的损坏文件）。
+                $cr = [string]$resp.Headers["Content-Range"]
+                $start = -1
+                if ($cr -match '^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$') { $start = [int64]$Matches[1] }
+                if ($start -lt 0) {
+                    if (Test-Path $part) { Remove-Item $part -Force }
+                    $have = 0
+                    throw ("Content-Range 不可解析，已丢弃分片准备整份重下：{0}" -f $cr)
+                }
+                if ($start -ne $have) {
+                    $expect = $have
+                    if (Test-Path $part) { Remove-Item $part -Force }
+                    $have = 0
+                    throw ("Content-Range 起点不符（期望 {0}，实际 {1}），已丢弃分片准备整份重下" -f $expect, $start)
+                }
+            }
             $mode = [IO.FileMode]::Create
             if ($have -gt 0) { $mode = [IO.FileMode]::Append }
             $fs = [IO.File]::Open($part, $mode)
@@ -409,7 +442,7 @@ if ($recs.Count -eq 0) { Say "收藏为空，无需下载。" "Yellow"; exit 0 }
 
 Say ("收藏共 {0} 条，开始比对…" -f $recs.Count) "Cyan"
 
-$okNew = 0; $okSkip = 0; $fail = 0; $notOnDev = 0
+$okNew = 0; $okSkip = 0; $fail = 0; $notOnDev = 0; $notVerified = 0
 $sumNew = 0L; $t0 = Get-Date
 $i = 0
 foreach ($r in $recs) {
@@ -428,6 +461,14 @@ foreach ($r in $recs) {
     if (-not $r.downloaded) {
         $notOnDev++
         Say ("[{0}/{1}] 跳过：设备上尚未下载  {2}" -f $i, $recs.Count, $name) "DarkYellow"
+        continue
+    }
+    # 设备端标记「完整性未验证」（partial）的文件一律不下——与 Web 收藏页
+    # （favorites.html 把这类文件的播放/下载按钮置灰）同口径；
+    # 旧 TV 的 /api/favorites 没有该字段时按未标记处理。
+    if ($r.partial -eq $true) {
+        $notVerified++
+        Say ("[{0}/{1}] 跳过：完整性未验证（设备端标记），请先在面板重下  {2}" -f $i, $recs.Count, $name) "DarkYellow"
         continue
     }
     $want = [int64]$r.size
@@ -452,7 +493,7 @@ foreach ($r in $recs) {
 
 $dt = (Get-Date) - $t0
 Say ""
-Say ("完成：新增 {0} 个（{1} MB）/ 跳过 {2} 个 / 失败 {3} 个 / 设备未下载 {4} 个" -f $okNew, (Mb $sumNew), $okSkip, $fail, $notOnDev) "Cyan"
+Say ("完成：新增 {0} 个（{1} MB）/ 跳过 {2} 个 / 失败 {3} 个 / 设备未下载 {4} 个 / 完整性未验证 {5} 个" -f $okNew, (Mb $sumNew), $okSkip, $fail, $notOnDev, $notVerified) "Cyan"
 Say ("用时 {0:N0} 秒，目录：{1}" -f $dt.TotalSeconds, $Dir)
 if ($fail -gt 0) { Say "有失败项：可直接重新运行本脚本，已下部分会自动续传。" "Yellow" }
 if ($Open) { Start-Process explorer.exe $Dir }

@@ -22,7 +22,10 @@ function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return Math.round(b)+'
 if(b<1048576)return (b/1024).toFixed(1)+'KB';
 if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
-/* build 151 (UI-17): 下载按钮防重（快速双击会发两次 /api/download）；成功/失败都给就地反馈 */
+/* build 151 (UI-17): 下载按钮防重（快速双击会发两次 /api/download）；成功/失败都给就地反馈
+   build 152 (F4): 提交成功后按钮保留 data-busy（防重复提交）。后台任务失败时列表其余字段
+   全不变 → 签名不变 → 不重绘 → 按钮永久卡在「✓ 已开始下载」且再也点不了。
+   主修复 = 签名纳入 job_status（任务状态一变即重绘）；这里再加一道 60s 兜底复位。 */
 function dlFav(a){
 if(a.getAttribute('data-busy')==='1')return false;
 a.setAttribute('data-busy','1');a.innerHTML='⏳ 提交中…';
@@ -30,7 +33,12 @@ fetch(a.href).then(function(r){return r.json()}).then(function(j){
 if(j.ok){a.innerHTML='✓ 已开始下载';}
 else{a.innerHTML='✗ '+(j.msg||'失败');a.removeAttribute('data-busy');}
 setTimeout(loadFav,1200);
-}).catch(function(){a.innerHTML='✗ 失败';a.removeAttribute('data-busy');setTimeout(loadFav,1200);});return false;}
+}).catch(function(){a.innerHTML='✗ 失败';a.removeAttribute('data-busy');setTimeout(loadFav,1200);});
+/* 兜底复位：下载成功时文件出现会让签名变化并重绘（按钮自然恢复）；失败时靠这里解锁 */
+setTimeout(function(){if(!a.isConnected)return;
+if(a.getAttribute('data-busy')!=='1')return;
+a.removeAttribute('data-busy');a.textContent='⬇ 重新下载';},60000);
+return false;}
 var favSortBy='favdate',favDesc={favdate:true,date:true,name:false,size:true};
 function favSort(a){var s=a.getAttribute('data-s');
 if(s===favSortBy)favDesc[s]=!favDesc[s];else favSortBy=s;
@@ -45,27 +53,35 @@ if(!favReady){favPending=true;return;}
 if(favTimer)clearTimeout(favTimer);
 favTimer=setTimeout(function(){favTimer=null;loadFav();},600);}
 function loadFav(){
-fetch('/api/favorites?sort='+favSortBy).then(function(r){return r.json()}).then(function(d){
+/* build 152 (F12): 排序键与方向在发请求时快照——响应回来时若还读「当前」的
+   favSortBy/favDesc，先发的旧排序响应后到就会以新排序键重绘旧顺序数据，
+   把工具栏高亮与实际排序打乱。这里用 reqSort/reqDesc 闭包快照。 */
+var reqSort=favSortBy,reqDesc=favDesc[reqSort];
+fetch('/api/favorites?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
 if(location.pathname!=='/favorites')return;
 favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
 /* build 150: 服务端默认方向 —— favdate/date/size 倒序，name 升序（与管理页一致）；与想要的方向不一致就 reverse */
-var srvDesc=(favSortBy==='favdate'||favSortBy==='date'||favSortBy==='size');if(favDesc[favSortBy]!==srvDesc)d.reverse();
-var sig=favSortBy+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
-sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.record_date||'')+'#'+(y.downloaded?1:0)+'#'+(y.file||'')+'#'+(y.size||0)+'#'+(y.conflict?1:0)+'#'+(y.site_id||'')+'#'+(y.duration||'')+'#'+(y.partial?1:0)+'|';}
+var srvDesc=(reqSort==='favdate'||reqSort==='date'||reqSort==='size');if(reqDesc!==srvDesc)d.reverse();
+var sig=reqSort+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
+/* build 152 (F4): 纳入 job_status——后台下载失败时其余字段全不变、只有任务状态变；
+   签名不变就不重绘，下载按钮会永久卡在「✓ 已开始下载」且再也点不了。 */
+sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.record_date||'')+'#'+(y.downloaded?1:0)+'#'+(y.file||'')+'#'+(y.size||0)+'#'+(y.conflict?1:0)+'#'+(y.site_id||'')+'#'+(y.duration||'')+'#'+(y.partial?1:0)+'#'+(y.job_status||'')+'|';}
 if(sig===favSig)return;favSig=sig;
 var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';
 var h='';if(!d.length){h='<section class="empty"><h3>还没有收藏</h3>'
 +'<p>在播放列表点 ☆ 收藏，视频会出现在这里，且不会被自动清理。</p></section>';}
 else{
 for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.file||''),se=esc(e);
-var site=esc(x.site_id||''),date=esc(x.fav_date||'');
+var site=esc(x.site_id||''),date=esc(x.fav_date||''),rdate=esc(x.record_date||'');
 /* 状态行与播放列表 clip-state 同口径：已保存 · 体积（+时长），否则未下载；
    P2-5: 完整性未验证（partial）的截断片明确标出，不当作完整片给播放/下载按钮 */
 var st=x.downloaded?(x.partial?'⚠️ 完整性未验证 · '+fmt(x.size):'已保存 · '+fmt(x.size)):'未下载';
 if(x.duration)st+=' · '+esc(x.duration);
 if(x.conflict)st='⚠️ 同名另存为 '+esc(x.file||'')+' · '+st;
 h+='<article class="clip"><div class="clip-info"><p class="clip-meta">'
-+'收藏 '+date+' · #'+esc(x.id);
+/* build 152 (F3): 「按日期」排的是 record_date（投屏时间），原来卡片只显示 fav_date（收藏时间），
+   用户看到的先后与实际排序不一致。现在两个时间都上屏、各自标明。 */
++(rdate?('投屏 '+rdate+' · '):'')+'收藏 '+date+' · #'+esc(x.id);
 if(site)h+=' · '+site;
 h+='</p><h3>'+esc(x.title)+'</h3><p class="clip-state">'+st+'</p></div>'
 +'<div class="clip-actions">';

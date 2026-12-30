@@ -1,10 +1,12 @@
 /**
  * build 150 回归：收藏页排序栏与管理页对齐（按收藏时间 / 按日期 / 按名称 / 按大小）。
+ * build 152 追加：F3（投屏时间上屏）、F9（按标题排）、F12（排序请求快照）。
  *
  * 覆盖：
  *   1) favorites.html 排序栏 4 项的顺序、data-s 键、默认方向箭头；
  *   2) 默认方向对象 favDesc（favdate/date/size 倒序、name 升序）与服务端默认方向一致；
- *   3) 服务端 favoritesJson 支持 date(record_date 倒序) 与 size(体积倒序)，默认仍 favdate 倒序。
+ *   3) 服务端 favoritesJson 支持 date(record_date 倒序) 与 size(体积倒序)，默认仍 favdate 倒序；
+ *   4) build 152：name 排序键改为标题、卡片同时渲染 record_date 与 fav_date、排序请求带快照。
  *
  * 运行：node tests/FavSortTest.js
  */
@@ -40,7 +42,14 @@ ok('默认高亮在「按收藏时间」', /class="on"[^>]*data-s="favdate"/.tes
 // 2) 默认方向对象 + 服务端默认方向判断
 ok('favDesc 含 4 个键且默认方向正确',
   /favDesc=\{favdate:true,date:true,name:false,size:true\}/.test(fav));
-ok('srvDesc 把 favdate/date/size 当倒序', /favSortBy==='favdate'\|\|favSortBy==='date'\|\|favSortBy==='size'/.test(fav));
+// build 152 (F12): 服务端默认方向判断改用请求发出时的快照（reqSort/reqDesc）
+ok('srvDesc 把 favdate/date/size 当倒序（build 152 起读请求快照 reqSort）',
+  /reqSort==='favdate'\|\|reqSort==='date'\|\|reqSort==='size'/.test(fav));
+ok('build 152 (F12): 响应处理不再直接读当前 favSortBy/favDesc',
+  !/var srvDesc=\(favSortBy/.test(fav) && !/if\(favDesc\[favSortBy\]/.test(fav));
+ok('build 152 (F12): 请求前快照 reqSort/reqDesc',
+  /var reqSort=favSortBy,reqDesc=favDesc\[reqSort\];/.test(fav)
+  && /fetch\('\/api\/favorites\?sort='\+reqSort\)/.test(fav));
 ok('点击同一项再切正/倒序的分支仍在', /if\(s===favSortBy\)favDesc\[s\]=!favDesc\[s\]/.test(fav));
 
 // 3) 服务端排序
@@ -48,6 +57,16 @@ ok('favoritesJson 支持 date 排序（record_date 倒序）',
   /"date"\.equals\(s\)\)\s*\{\s*return b\.rec\.optString\("record_date", ""\)\.compareTo\(a\.rec\.optString\("record_date", ""\)\);/.test(ws));
 ok('favoritesJson 支持 size 排序（体积倒序）', /"size"\.equals\(s\)\) return Long\.compare\(b\.size, a\.size\);/.test(ws));
 ok('favoritesJson 默认仍 fav_date 倒序', /b\.rec\.optString\("fav_date", ""\)\.compareTo\(a\.rec\.optString\("fav_date", ""\)\)/.test(ws));
+
+// 4) build 152：F9 按标题排 + F3 投屏时间上屏
+ok('F9: name 排序改按 title（空标题回退落盘文件名）',
+  /"name"\.equals\(s\)\) \{\s*String ta = a\.rec\.optString\("title", ""\);/.test(ws)
+  && /if \(ta\.isEmpty\(\)\) ta = a\.fn;/.test(ws)
+  && /return ta\.compareToIgnoreCase\(tb\);/.test(ws));
+ok('F9: name 分支不再按落盘文件名排', !/if \("name"\.equals\(s\)\) return a\.fn\.compareToIgnoreCase\(b\.fn\);/.test(ws));
+ok('F3: 卡片同时渲染 record_date 与 fav_date',
+  /rdate=esc\(x\.record_date\|\|''\)/.test(fav)
+  && /\(rdate\?\('投屏 '\+rdate\+' · '\):''\)\+'收藏 '\+date/.test(fav));
 
 console.log('---');
 console.log('FavSortTest: ' + pass + ' passed / ' + fail + ' failed');

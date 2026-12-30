@@ -77,6 +77,20 @@ public class DlnaLocator {
     private Thread notifyThread;
     /** 当前监听 socket 的引用：stop() 时 close 掉，让阻塞中的 receive 立即抛异常退出 */
     private volatile MulticastSocket listenSocket;
+    /** build 154 (F6): NOTIFY 监听线程代次号 —— 新一轮监听开始后，旧线程不得再处理任何 NOTIFY 包。
+     *  真机实测（Android 11 / API 30，见 112 §2.1）：另一个线程 close() 掉 DatagramSocket 后，
+     *  阻塞在 receive() 的线程**不会**被可靠唤醒（3 次实测里有 1 次滞留 14.4 秒，
+     *  只能等 15 秒 SoTimeout 到期才抛 EBADF）⇒ 旧监听线程最长滞留 15 秒，期间仍可能收到
+     *  组播包并触发 invalidate() + 重解析 + 重订阅。做法照抄订阅线程的 subGen（v22 P3-1）。 */
+    private final Object notifyGenLock = new Object();
+    private long notifyGen = 0;
+
+    /** 当前 NOTIFY 监听代次（照抄 subGenSnapshot 的写法） */
+    private long notifyGenSnapshot() { synchronized (notifyGenLock) { return notifyGen; } }
+
+    /** 开启新一轮监听：旧代次立即作废 */
+    private long bumpNotifyGen() { synchronized (notifyGenLock) { return ++notifyGen; } }
+
     private WifiManager.MulticastLock multicastLock;
     /** v22 P3-3: 监听实例各自持有组播锁，字段读写仅用于 stop() 收尾与所有权判断 */
     private final Object multicastLockLock = new Object();
@@ -120,6 +134,9 @@ public class DlnaLocator {
      * 由 MainService.onCreate 调用；重复调用安全。
      */
     public void start() {
+        // build 154 (F6): 先作废旧监听代次 —— 旧线程即使还阻塞在 receive() 里，
+        // 返回后也不得再处理任何 NOTIFY 包（否则会重复 invalidate + 重解析 + 重订阅）。
+        final long gen = bumpNotifyGen();
         // START_STICKY 重建时旧线程可能还没退出：先让它收尾，避免两个监听线程同时抢 1900
         // v21 P3-7: 同时检查旧订阅线程——stop() 会清空 subThread 引用并中断旧线程，
         // 后续 startSubscription() 总是能创建新线程，不再因旧 subThread 仍 isAlive 而跳过。
@@ -142,7 +159,7 @@ public class DlnaLocator {
         }, "castlist-locate").start();
 
         notifyThread = new Thread(new Runnable() {
-            @Override public void run() { listenNotify(); }
+            @Override public void run() { listenNotify(gen); }
         }, "castlist-ssdp");
         notifyThread.setDaemon(true);
         notifyThread.start();
@@ -418,9 +435,10 @@ public class DlnaLocator {
      * 常驻被动监听 SSDP NOTIFY。实测这是本机唯一可靠的自发现手段。
      * LOCATION 与当前缓存不同（端口漂移 / 服务重启）时重新解析。
      */
-    private void listenNotify() {
+    private void listenNotify(long gen) {
         Log.i(TAG, "locator: NOTIFY listener started");
-        while (!stopping && !Thread.currentThread().isInterrupted()) {
+        // build 154 (F6): 代次不符 ⇒ 这一轮监听已被取代，直接退出
+        while (!stopping && !Thread.currentThread().isInterrupted() && notifyGenSnapshot() == gen) {
             MulticastSocket ms = null;
             WifiManager.MulticastLock lk = null;
             try {
@@ -433,10 +451,13 @@ public class DlnaLocator {
                 listenSocket = ms; // 交给 stop() 持有，close 可立即打断 receive
 
                 byte[] buf = new byte[8192];
-                while (!stopping && !Thread.currentThread().isInterrupted()) {
+                while (!stopping && !Thread.currentThread().isInterrupted() && notifyGenSnapshot() == gen) {
                     try {
                         DatagramPacket p = new DatagramPacket(buf, buf.length);
                         ms.receive(p);
+                        // build 154 (F6): 代次已变 ⇒ 这一轮监听已被取代，这包直接丢弃。
+                        // 不丢弃的话，旧线程会再触发一次 invalidate() + 重解析 + 重订阅。
+                        if (notifyGenSnapshot() != gen) break;
                         String t = new String(p.getData(), 0, p.getLength(), "UTF-8");
                         if (!t.toUpperCase(Locale.US).startsWith("NOTIFY")) continue;
                         String loc = headerOf(t, "LOCATION");
@@ -465,6 +486,8 @@ public class DlnaLocator {
                 releaseMulticastLock(lk);
             }
             if (stopping) break;
+            // build 154 (F6): 旧代次不再重绑（否则旧线程会一直循环下去）
+            if (notifyGenSnapshot() != gen) break;
             // 绑定失败（端口被独占等）退避后重试
             try { Thread.sleep(5000); } catch (InterruptedException e) { break; }
         }

@@ -42,6 +42,8 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
     private long lastFallbackTouch = 0;
     // build 118: DLNA 不可达时按 1 分钟节流告警，避免每 10 秒刷屏（旧实现完全静默，查不到原因）
     private long lastUnreachableLog = 0;
+    // build 154 (N-1): 「设备在线但服务返回错误状态」单独节流（与不可达分开记，避免互相吞掉告警）
+    private long lastServiceErrLog = 0;
     // build 119: 事件驱动状态
     private final Object pollLock = new Object();
     private volatile boolean eventPending = false;
@@ -317,12 +319,23 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
             os.write(body.getBytes("UTF-8"));
             os.close();
 
-            InputStream is = conn.getInputStream();
+            // build 154 (N-1): 先读状态码 —— 服务端回了 4xx/5xx 说明「设备在线、这次动作被拒」，
+            // 不能和「设备不可达」混为一谈。旧实现直接 getInputStream()，4xx/5xx 会抛
+            // IOException 被当成不可达 ⇒ 白白触发一次重新发现 + 退订重订（服务端空闲时
+            // GetMediaInfo 常回 500，于是每 10 秒空转一轮）。
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
+            if (is == null) is = new ByteArrayInputStream(new byte[0]);
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
             while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
             is.close();
+            if (code >= 400) {
+                // 设备有响应，只是服务返回错误状态 —— 不是不可达，不触发重新发现
+                logServiceError(action, code);
+                return "";
+            }
             return new String(baos.toByteArray(), "UTF-8");
         } catch (Exception e) {
             // build 118: 旧实现在这里完全静默 —— 端口漂移后每 10 秒空转且无任何日志，
@@ -332,6 +345,16 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
             return "";
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** build 154 (N-1): 服务在线但返回错误状态（4xx/5xx）—— 与「不可达」分开记，
+     *  且**不**触发 locator.invalidate()（设备明明在线，重新发现只是白折腾）。 */
+    private void logServiceError(String action, int code) {
+        long now = System.currentTimeMillis();
+        if (now - lastServiceErrLog > 60L * 1000) {
+            lastServiceErrLog = now;
+            Log.w("CastList", "poll: DLNA 返回错误状态 " + code + "（soap " + action + "）——设备在线，不重新发现");
         }
     }
 

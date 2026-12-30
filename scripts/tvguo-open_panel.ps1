@@ -241,7 +241,10 @@ if ($Ip -ne '') {
 if ($tvIp -eq '') {
     Log 'FAILED to locate TV box. Try: tvguo-open_panel.ps1 -Ip 192.168.x.x'
     Write-Host 'TV box not found. Try: powershell -File tvguo-open_panel.ps1 -Ip <BOX_IP>'
-    return
+    # build 154 (S10): not-found must exit non-zero. The old code used a script-level
+    # return (=> exit code 0), so the caller (the .bat launcher) could not tell
+    # failure from success. tvguo-favpull.ps1 uses exit 2 for the same case.
+    exit 2
 }
 
 $ms = [int]((Get-Date) - $t0).TotalMilliseconds

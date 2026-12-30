@@ -602,13 +602,20 @@ public class Store {
         List<JSONObject> touched = new ArrayList<JSONObject>();
         List<Boolean> oldFav = new ArrayList<Boolean>();
         List<String> oldDate = new ArrayList<String>();
+        // build 154 (N-2): 同一 id 传两次时，第二次捕获到的「原值」已经是本轮改过的值
+        // ⇒ 回滚会恢复成错的值、返回的 count 也虚高。这里按 id 去重（保留首次出现顺序）。
+        Set<String> seen = new HashSet<String>();
         try {
             for (int i = 0; i < ids.size(); i++) {
                 String id = ids.get(i);
+                if (id == null || !seen.add(id)) continue;
                 JSONObject o = findLive(id);
                 if (o == null) continue;
                 oldFav.add(o.optBoolean("favorite", false));
                 oldDate.add(o.optString("fav_date", ""));
+                // build 154 (N-2): 先登记再改 —— 若下面的 put 抛异常，这条记录也必须能被回滚覆盖
+                // （改前是先改后登记，抛异常时这条记录落在回滚范围之外）。
+                touched.add(o);
                 o.put("favorite", on);
                 if (on) {
                     synchronized (FAV_DATE_FMT) {
@@ -617,7 +624,6 @@ public class Store {
                 } else {
                     o.put("fav_date", "");
                 }
-                touched.add(o);
                 done.add(id);
             }
         } catch (Exception e) {

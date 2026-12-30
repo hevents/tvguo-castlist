@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "151"; // build 151 = 103 界面改进第一批+第二批全部落地（UI-01~13 / 15 / 17 / 19）+ v2.5 发版
+    private static final String BUILD_NO = "154"; // build 154 = v34 复审批次 D：F6 NOTIFY 监听代次号 + N-1 SOAP 状态码分流 + N-2 批量收藏去重/回滚（TV 端 + 脚本，未发版）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -4609,7 +4609,16 @@ public class WebServer implements Runnable {
         final String s = (sort == null || sort.isEmpty()) ? "favdate" : sort.toLowerCase(Locale.US);
         Collections.sort(rows, new Comparator<FavRow>() {
             public int compare(FavRow a, FavRow b) {
-                if ("name".equals(s)) return a.fn.compareToIgnoreCase(b.fn);
+                // build 152 (F9): 收藏页卡片显示的是**标题**、不是落盘文件名——按文件名排会让
+                // 「所见」与「所排」不一致（同名另存「标题 (2).mp4」、或标题被 safeFilename
+                // 清洗/截断时尤其明显）。改为按 title 排；标题为空的老记录回退落盘文件名。
+                if ("name".equals(s)) {
+                    String ta = a.rec.optString("title", "");
+                    String tb = b.rec.optString("title", "");
+                    if (ta.isEmpty()) ta = a.fn;
+                    if (tb.isEmpty()) tb = b.fn;
+                    return ta.compareToIgnoreCase(tb);
+                }
                 if ("date".equals(s)) {
                     return b.rec.optString("record_date", "").compareTo(a.rec.optString("record_date", ""));
                 }
@@ -4637,6 +4646,10 @@ public class WebServer implements Runnable {
                 o.put("size", row.exists ? row.size : 0);
                 // P2-5: 完整性未验证（partial）与 /api/files 同口径透出，供收藏页置灰按钮
                 o.put("partial", row.exists && partialNames.contains(row.fn));
+                // build 152 (F4): 透出该记录当前的下载任务状态（"" = 无任务）——收藏页把它纳入
+                // 列表签名，后台下载失败（status=error）时签名才会变化并触发重绘，
+                // 下载按钮才可能从「✓ 已开始下载」恢复成可点。
+                o.put("job_status", jobStatus(jobs.get(String.valueOf(r.opt("id")))));
             } catch (Exception ignored) {}
             out.put(o);
         }

@@ -173,6 +173,9 @@ color:var(--muted);margin:0 0 12px}.pager button{min-height:36px;padding:5px 12p
 .clip-filter{min-height:36px;padding:5px 10px;border:1px solid var(--line);border-radius:8px;
 background:#fff;color:var(--ink);font-size:13px}
 .clip-bulk{display:inline-flex;gap:8px;align-items:center}
+/* build 152 (F2): .clip-bulk 是 display:inline-flex，优先级高于 UA 的 [hidden]{display:none}，
+   致「片库为空 / 无可勾选记录」时批量栏仍常驻（同 .pager .btn[hidden] 的处理）。 */
+.clip-bulk[hidden]{display:none}
 .clip-pick{display:inline-flex;align-items:center;padding:8px;margin:-8px 4px -8px -8px;vertical-align:middle}
 .clip-pick input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 

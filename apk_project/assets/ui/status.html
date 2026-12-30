@@ -50,6 +50,10 @@ msg.textContent='上传中 '+f.name+' ('+fmt(f.size)+')';pg.textContent='';
 inp.disabled=true;
 var tr=document.getElementById('apkTrack'),fl=document.getElementById('apkFill');if(tr)tr.hidden=false;if(fl)fl.style.width='0%';
 var xhr=new XMLHttpRequest();xhr.open('POST','/api/installapk?name='+encodeURIComponent(f.name));
+/* build 152 (F5): XHR 超时兜底——原来只有 onload/onerror，挂起（两个回调都不触发）时
+   既不复位进度条也不解锁文件选择框，「从电脑安装 APK」在该页面会话内永久不可用。 */
+xhr.timeout=60000;
+xhr.ontimeout=function(){msg.textContent='✗ 上传超时（60 秒无响应），请重试';pg.textContent='';apkProgressReset();apkInputReset();};
 xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);
 pg.textContent='已上传 '+p+'%';if(fl)fl.style.width=p+'%';}};
 xhr.onload=function(){var j={};try{j=JSON.parse(xhr.responseText)}catch(err){}
@@ -130,13 +134,17 @@ lastSys=s; // v17 P3-1: 缓存最近一次 sysinfo，loadStatus 复用其 diskSt
 renderDisk(s.diskStats);
 applyAdbState(s.adb_enabled===1);
 function n2(v){return (v!=null&&v>=0)?v.toFixed(1):'--';}
+/* build 152 (N-3): cpuModel 取自服务端读 /proc/cpuinfo（不接受任何网络输入），
+   但仍按不可信输入转义后再拼 innerHTML——纵深防御，避免以后数据源变化时变成注入面。 */
+function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+.replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 var memPct=(s.memTotal>0&&s.memUsed>=0)?Math.max(0,Math.min(100,
 Math.round(s.memUsed*100/s.memTotal))):0;
 document.getElementById('sysGrid').innerHTML=
 '<div class="card"><div class="k">CPU 使用率</div><div class="v">'+n2(s.cpuUsage)+'%</div></div>'
 +'<div class="card"><div class="k">CPU 温度</div><div class="v">'+n2(s.tempC)+'°C</div></div>'
 +'<div class="card"><div class="k">CPU 型号 / 核心</div><div class="v" style="font-size:14px">'
-+(s.cpuModel||'未知')+' / '+(s.cpuCores||'--')+' 核</div></div>'
++escHtml(s.cpuModel||'未知')+' / '+(s.cpuCores||'--')+' 核</div></div>'
 +'<div class="card"><div class="k">内存总量</div><div class="v">'+fmt(s.memTotal)+'</div></div>'
 +'<div class="card"><div class="k">内存已用</div><div class="v">'+fmt(s.memUsed)+'</div></div>'
 +'<div class="card"><div class="k">内存可用</div><div class="v">'+fmt(s.memAvail)+'</div></div>'

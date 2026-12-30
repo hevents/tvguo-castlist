@@ -222,6 +222,43 @@ public class StoreSnapshotTest {
         ok("save 失败时 setFavoriteBatch 收藏回滚", rolled, "");
         if (idx2.exists()) idx2.delete();
 
+        // ---------- 8) build 154 (N-2): 重复 id 不虚高 + 回滚恢复到本轮之前的原值 ----------
+        List<String> ids5 = seed(store, 3, "e");
+        List<String> dup = new ArrayList<String>();
+        dup.add(ids5.get(0));
+        dup.add(ids5.get(1));
+        dup.add(ids5.get(0));   // 同一 id 传两次（改前会被计成 3 条，实际只命中 2 条）
+        Log.saveCalls = 0;
+        winRenameFix();
+        List<String> dupDone = store.setFavoriteBatch(dup, true);
+        ok("N-2: 重复 id 只计一次（count 不虚高）", dupDone.size() == 2, "done=" + dupDone.size());
+        ok("N-2: 重复 id 批次仍只落盘一次", Log.saveCalls == 1, "saveCalls=" + Log.saveCalls);
+        JSONArray s7 = store.all();
+        boolean dupFav = true;
+        for (int i = 0; i < 2; i++) {
+            JSONObject o = byId(s7, ids5.get(i));
+            if (o == null || !o.optBoolean("favorite", false)) dupFav = false;
+        }
+        ok("N-2: 两条命中的记录都 favorite=true", dupFav, "");
+        // 落盘失败 → 回滚：命中的记录都要回到「本轮之前」的原值
+        List<String> ids6 = seed(store, 2, "f");
+        List<String> dup2 = new ArrayList<String>();
+        dup2.add(ids6.get(0));
+        dup2.add(ids6.get(0));
+        File idx3 = new File(dir, "cast_playlist.json");
+        if (idx3.exists()) idx3.delete();
+        idx3.mkdirs();
+        List<String> dupFail = store.setFavoriteBatch(dup2, true);
+        ok("N-2: 落盘失败时批次返回空", dupFail.size() == 0, "done=" + dupFail.size());
+        JSONArray s8 = store.all();
+        boolean rolledFav = true;
+        for (int i = 0; i < 2; i++) {
+            JSONObject o = byId(s8, ids6.get(i));
+            if (o != null && o.optBoolean("favorite", false)) rolledFav = false;
+        }
+        ok("N-2: 落盘失败回滚后 favorite 恢复为 false", rolledFav, "");
+        if (idx3.exists()) idx3.delete();
+
         System.out.println("---");
         System.out.println("passed=" + pass + " failed=" + fail);
         if (fail > 0) System.exit(1);

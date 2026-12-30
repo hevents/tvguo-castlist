@@ -155,21 +155,24 @@ window.addEventListener('popstate',function(){go(location.pathname,false);});
    点击整页导航到 API，浏览器直接显示 {"ok":true,"msg":"已开始下载"} JSON。
    与 tvPlay 同口径：fetch 拦截，按钮就地反馈；SSE update 随后会重建 #dyn 显示进度条。 */
 window.dlStart=function(a){
-  var old=a.innerHTML;a.innerHTML='⏳ 提交中…';
+  /* build 152 (F10): 与 tvPlay 同模式——j.msg 改用 textContent 赋值，不当 HTML 解析 */
+  var old=a.textContent;a.textContent='⏳ 提交中…';
   fetch(a.href).then(function(r){return r.json()}).then(function(j){
-    a.innerHTML=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');
-    if(!j.ok)setTimeout(function(){a.innerHTML=old},3000);
-  }).catch(function(){a.innerHTML='✗ 请求失败';
-    setTimeout(function(){a.innerHTML=old},3000)});
+    a.textContent=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');
+    if(!j.ok)setTimeout(function(){a.textContent=old},3000);
+  }).catch(function(){a.textContent='✗ 请求失败';
+    setTimeout(function(){a.textContent=old},3000)});
   return false;
 };
 window.tvPlay=function(a){
-  var old=a.innerHTML;a.innerHTML='⏳ 发送中…';
+  /* build 152 (F10): 服务端 msg 是回显的原始查询参数（未经 safeFilename 净化），
+     改用 textContent 赋值——不再把它当 HTML 解析。当前无可达注入路径，属纵深防御加固。 */
+  var old=a.textContent;a.textContent='⏳ 发送中…';
   fetch(a.href).then(function(r){return r.json()}).then(function(j){
-    a.innerHTML=j.ok?'✓ 已发送到电视':'✗ '+j.msg;
-    setTimeout(function(){a.innerHTML=old},3000);
-  }).catch(function(){a.innerHTML='✗ 请求失败';
-    setTimeout(function(){a.innerHTML=old},3000)});
+    a.textContent=j.ok?'✓ 已发送到电视':'✗ '+(j.msg||'失败');
+    setTimeout(function(){a.textContent=old},3000);
+  }).catch(function(){a.textContent='✗ 请求失败';
+    setTimeout(function(){a.textContent=old},3000)});
   return false;
 };
 window.delFile=function(a){

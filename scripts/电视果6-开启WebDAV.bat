@@ -46,6 +46,15 @@ echo       现在最大约 4GB 的文件都能直接拖出来，这是 Windows WebDAV 客户端的上限
 echo [4/4] 重启 WebClient 使配置生效...
 net stop WebClient >nul 2>&1
 net start WebClient >nul 2>&1
+if errorlevel 1 (
+  echo [错误] WebClient 重启失败 —— 刚才的注册表设置可能没有生效。
+  echo        常见原因：服务被组策略禁用，或依赖服务未启动。
+  echo        请在管理员 cmd 里执行 sc qc WebClient 与 sc query WebClient 查看状态，
+  echo        处理后再运行本文件。
+  echo.
+  pause
+  exit /b 1
+)
 echo       完成。
 
 echo.
