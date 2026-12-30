@@ -37,11 +37,21 @@ var bs=window.libPickBoxes();
 for(var i=0;i<bs.length;i++){bs[i].checked=on;var id=bs[i].value;
 if(on)window.libPicked[id]=1;else delete window.libPicked[id];}
 window.libBulkSync();};
+/* build 151 (UI-06): 「全选本页」可一键取消——当前可见勾选框已全选时再点就是取消。 */
+window.libSelAllToggle=function(){
+var bs=window.libPickBoxes(),allOn=bs.length>0;
+for(var i=0;i<bs.length;i++){if(!bs[i].checked){allOn=false;break;}}
+window.libSelAll(!allOn);};
 window.libBulkSync=function(){
 var boxes=document.querySelectorAll('#clipList .rpick'),has=boxes.length>0,n=0;
 for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))n++;}
 var btn=document.getElementById('clipDelSel');
 if(btn)btn.textContent=n?('✕ 删除选中（'+n+'）'):'✕ 删除选中';
+/* build 151 (UI-06): 「全选本页」按钮文案随当前可见勾选框状态切换（与手机端 ☐ 全选 / ☑ 取消全选 一致） */
+var sa=document.getElementById('clipSelAll');
+if(sa){var vis=window.libPickBoxes(),allOn=vis.length>0;
+for(var j=0;j<vis.length;j++){if(!vis[j].checked){allOn=false;break;}}
+sa.textContent=allOn?'☑ 取消全选本页':'☐ 全选本页';}
 var bulk=document.getElementById('clipBulk');
 /* build 142 (P4-1): 原来只在「未下载」筛选下显示批量栏，但勾选框在所有筛选下都渲染，
    「全部 / 已下载」里能勾上却找不到操作入口（手机端底部操作栏是常显的，两端不一致）。
@@ -92,6 +102,13 @@ setTimeout(function(){location.reload();},600);});});})
    而末尾导航按钮在 #dyn 里（SSE 重建 #dyn 后会被换掉），故把 apply 与总页数挂到 window 上，
    页面内任意按钮都能调用。scrollTop=true 时滚回分页条位置（换页后要看新的一页）。 */
 window.libPages=1;window.libApply=null;
+/* build 150: 分页导航按钮组（页首 4 个 + 页尾 4 个）显隐——关闭「分页显示（每页 50 条）」时整组隐藏；
+   页尾的「⬆ 回到顶端」与页首的「📱 到页尾安装手机端」不属于分页按钮，不受影响。
+   挂到 window 上供 Node 单测（tests/LibPagerTest.js）直接调用。 */
+window.libPagerNav=function(paging){
+var ids=['pageFirst','pagePrev','pageNext','pageLast','endFirst','endPrev','endNext','endLast'];
+for(var i=0;i<ids.length;i++){var el=document.getElementById(ids[i]);if(el)el.hidden=!paging;}
+};
 window.libNav=function(kind,scrollTop){
 var ap=window.libApply;if(!ap)return;
 var pages=window.libPages,p=window.libPage;
@@ -136,13 +153,25 @@ var start=libPaging?(libPage-1)*50:0,end=libPaging?Math.min(libPage*50,matches.l
 for(var j=0;j<all.length;j++)all[j].hidden=true;
 for(var k=start;k<end;k++)matches[k].hidden=false;
 empty.hidden=matches.length!==0;
+/* build 151 (UI-01): 空态分四态——片库真空 / 有记录+关键词没命中 / 有记录+筛选没命中 / 有记录+关键词+筛选都没命中。
+   旧版只看关键词，筛选导致 0 条时误报「还没有投屏记录」；文案也不再提「下次轮询」（早已是 SSE 实时推送）。 */
 if(!matches.length){var h=empty.querySelector('h3'),p=empty.querySelector('p');
-if(h)h.textContent=q?'没有匹配的记录':'还没有投屏记录';
-if(p)p.textContent=q?'换个关键词，或关闭搜索后再试。':'从手机向电视果投屏后，片库会在下次轮询时更新。';}
+var t1,t2;
+if(!all.length){t1='还没有投屏记录';t2='从手机向电视果投屏后，片库会自动更新，无需手动刷新。';}
+else if(q&&window.libFilter==='all'){t1='没有匹配的记录';t2='换个关键词再试。';}
+else if(q){t1='没有匹配的记录';t2='换个关键词，或把筛选切到「全部状态」。';}
+else{t1='当前筛选下没有记录';t2='把筛选切到「全部状态」查看全部记录。';}
+if(h)h.textContent=t1;if(p)p.textContent=t2;}
 pager.style.display=matches.length?'flex':'none';
 if(info)info.textContent=libPaging?('共 '+matches.length+' 条 · 显示 '+(start+1)+'–'+end+' / '+matches.length+' 条 · 第 '+libPage+' / '+pages+' 页'):('共 '+matches.length+' 条 · 全部显示');
 if(prev)prev.disabled=!libPaging||libPage<=1;if(next)next.disabled=!libPaging||libPage>=pages;
 if(first)first.disabled=!libPaging||libPage<=1;if(last)last.disabled=!libPaging||libPage>=pages;
+/* build 151 (UI-06): 页尾那排分页按钮也同步 disabled（原先只有页首同步，页尾在首页/尾页仍可点） */
+var eFirst=document.getElementById('endFirst'),ePrev=document.getElementById('endPrev'),eNext=document.getElementById('endNext'),eLast=document.getElementById('endLast');
+if(ePrev)ePrev.disabled=!libPaging||libPage<=1;if(eNext)eNext.disabled=!libPaging||libPage>=pages;
+if(eFirst)eFirst.disabled=!libPaging||libPage<=1;if(eLast)eLast.disabled=!libPaging||libPage>=pages;
+/* build 150: 关闭分页时隐藏页首页尾两排分页按钮（CSS 里 .btn[hidden] 已显式压过 inline-flex） */
+window.libPagerNav(libPaging);
 window.libPages=pages;window.libRestorePicked();}
 search.oninput=function(){libQuery=search.value;libPage=1;apply();};
 toggle.onchange=function(){libPaging=toggle.checked;libPage=1;
@@ -159,7 +188,7 @@ var filter=document.getElementById('clipFilter');
 if(filter){filter.value=window.libFilter;filter.onchange=function(){
 window.libFilter=filter.value;libPage=1;window.libPicked={};apply();};}
 var selAll=document.getElementById('clipSelAll'),delSel=document.getElementById('clipDelSel');
-if(selAll)selAll.onclick=function(){window.libSelAll(true);};
+if(selAll)selAll.onclick=function(){window.libSelAllToggle();};
 if(delSel)delSel.onclick=function(){window.libDelSel();};
 /* 勾选框事件委托到 document —— 卡片会被 SSE 整棵换掉，绑在元素上会失效；
    事件监听器只装一次（__libPickBound），避免每次 init 叠加。 */

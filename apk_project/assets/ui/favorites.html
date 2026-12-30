@@ -8,7 +8,10 @@
 解压后双击 <b>收藏视频下载.bat</b>，自动把收藏的视频拉到脚本所在目录；有进度，已存在的自动跳过，中断可续传。</div></div>
 <div class="toolbar">排序：
 <a href="#" class="on" onclick="return favSort(this)" data-s="favdate" title="再点一次切换正序/倒序">按收藏时间 <span class="sdir">↓</span></a>
-<a href="#" onclick="return favSort(this)" data-s="name" title="再点一次切换正序/倒序">按文件名 <span class="sdir">↑</span></a>
+<!-- build 150: 与管理页（按日期 / 按名称 / 按大小）对齐；顺序：收藏时间 → 日期 → 名称 → 大小 -->
+<a href="#" onclick="return favSort(this)" data-s="date" title="再点一次切换正序/倒序">按日期 <span class="sdir">↓</span></a>
+<a href="#" onclick="return favSort(this)" data-s="name" title="再点一次切换正序/倒序">按名称 <span class="sdir">↑</span></a>
+<a href="#" onclick="return favSort(this)" data-s="size" title="再点一次切换正序/倒序">按大小 <span class="sdir">↓</span></a>
 </div>
 <section id="favList" class="clips loading" aria-label="收藏的视频">加载中…</section>
 <script>
@@ -19,12 +22,16 @@ function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return Math.round(b)+'
 if(b<1048576)return (b/1024).toFixed(1)+'KB';
 if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
+/* build 151 (UI-17): 下载按钮防重（快速双击会发两次 /api/download）；成功/失败都给就地反馈 */
 function dlFav(a){
+if(a.getAttribute('data-busy')==='1')return false;
+a.setAttribute('data-busy','1');a.innerHTML='⏳ 提交中…';
 fetch(a.href).then(function(r){return r.json()}).then(function(j){
-a.innerHTML=j.ok?'✓ 已开始下载':'✗ '+(j.msg||'失败');
+if(j.ok){a.innerHTML='✓ 已开始下载';}
+else{a.innerHTML='✗ '+(j.msg||'失败');a.removeAttribute('data-busy');}
 setTimeout(loadFav,1200);
-}).catch(function(){a.innerHTML='✗ 失败';});return false;}
-var favSortBy='favdate',favDesc={favdate:true,name:false};
+}).catch(function(){a.innerHTML='✗ 失败';a.removeAttribute('data-busy');setTimeout(loadFav,1200);});return false;}
+var favSortBy='favdate',favDesc={favdate:true,date:true,name:false,size:true};
 function favSort(a){var s=a.getAttribute('data-s');
 if(s===favSortBy)favDesc[s]=!favDesc[s];else favSortBy=s;
 favSig='';loadFav();
@@ -41,9 +48,10 @@ function loadFav(){
 fetch('/api/favorites?sort='+favSortBy).then(function(r){return r.json()}).then(function(d){
 if(location.pathname!=='/favorites')return;
 favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
-var srvDesc=(favSortBy==='favdate');if(favDesc[favSortBy]!==srvDesc)d.reverse();
+/* build 150: 服务端默认方向 —— favdate/date/size 倒序，name 升序（与管理页一致）；与想要的方向不一致就 reverse */
+var srvDesc=(favSortBy==='favdate'||favSortBy==='date'||favSortBy==='size');if(favDesc[favSortBy]!==srvDesc)d.reverse();
 var sig=favSortBy+':'+d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
-sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.downloaded?1:0)+'#'+(y.file||'')+'#'+(y.size||0)+'#'+(y.conflict?1:0)+'#'+(y.site_id||'')+'#'+(y.duration||'')+'#'+(y.partial?1:0)+'|';}
+sig+=y.id+'#'+y.title+'#'+y.fav_date+'#'+(y.record_date||'')+'#'+(y.downloaded?1:0)+'#'+(y.file||'')+'#'+(y.size||0)+'#'+(y.conflict?1:0)+'#'+(y.site_id||'')+'#'+(y.duration||'')+'#'+(y.partial?1:0)+'|';}
 if(sig===favSig)return;favSig=sig;
 var c=document.getElementById('favCount');if(c)c.innerHTML=d.length+' 条';
 var h='';if(!d.length){h='<section class="empty"><h3>还没有收藏</h3>'

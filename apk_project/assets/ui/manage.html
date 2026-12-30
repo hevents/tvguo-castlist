@@ -9,7 +9,7 @@
 <a href="#" onclick="return mgrSort(this)" data-s="size" title="再点一次切换正序/倒序">按大小 <span class="sdir">↓</span></a>
 <span style="flex:1"></span>
 <label><input type="checkbox" id="selAll" onchange="mgrSelAll(this.checked)"> 全选</label>
-<a href="#" id="delSel" onclick="return mgrDelSel()" style="background:#ff4d4f;color:#fff">✕ 删除选中</a>
+<a href="#" class="btn del" id="delSel" onclick="return mgrDelSel()">✕ 删除选中</a>
 </div><section id="mgrList" class="clips loading" aria-label="已下载文件">加载中…</section>
 <p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。<b>#编号就是播放列表的 #编号</b>，不随排序变化；显示 <b>#-</b> 表示文件还在但对应投屏记录已被删除。点当前排序项可切换正序 ↑ / 倒序 ↓；<b>删除文件会同时删除对应的播放历史</b>，没有对应记录的文件只删文件；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
 <script>
@@ -57,7 +57,7 @@ var n=(x.id!=null?(''+x.id):'-');
 h+='<article class="clip mgr-clip">'
 +'<div class="clip-info"><p class="clip-meta">'
 +'<label class="mgr-pick" title="勾选后可批量删除；#编号与播放列表一致，不随排序变化">'
-+'<input type="checkbox" class="mchk" value="'+se+'">#'+n+'</label>'
++'<input type="checkbox" class="mchk" value="'+se+'" onchange="mgrSelSync()">#'+n+'</label>'
 +' · '+dt(x.date)+' · 已下载文件</p>'
 +'<h3>'+esc(x.name)+'</h3>'
 +'<p class="clip-state">已下载 · '+fmt(x.size)+' · '+fav+'</p></div>'
@@ -75,6 +75,7 @@ var sa=document.getElementById('selAll');if(sa)sa.checked=(cs.length>0&&kept===c
 window.scrollTo(0,sy);
 document.getElementById('mgrCount').textContent=d.length;
 document.getElementById('mgrSum').textContent=fmt(sum);
+mgrSelSync();
 }).catch(function(){mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
 var me=document.getElementById('mgrList');
 if(me&&!me.querySelector('.clip,.empty'))me.innerHTML='<p class="st">加载失败，正在重试…</p>';
@@ -82,8 +83,17 @@ if(mgrRetryTimer)clearTimeout(mgrRetryTimer);
 mgrRetryTimer=setTimeout(function(){mgrRetryTimer=null;loadMgr();},2000);
 if(window.__pageTimers)window.__pageTimers.push(mgrRetryTimer);});}
 function mgrSelAll(on){var cs=document.querySelectorAll('.mchk');
-for(var i=0;i<cs.length;i++)cs[i].checked=on;}
-function mgrDelSel(){var cs=document.querySelectorAll('.mchk'),ns=[];
+for(var i=0;i<cs.length;i++)cs[i].checked=on;mgrSelSync();}
+/* build 151 (UI-11): 「删除选中」按钮上带勾选数量（与网页播放列表一致），批删在途时不改文案 */
+function mgrSelSync(){var cs=document.querySelectorAll('.mchk'),n=0;
+for(var i=0;i<cs.length;i++)if(cs[i].checked)n++;
+var d=document.getElementById('delSel');
+if(d&&d.getAttribute('data-busy')!=='1')d.textContent=n?('✕ 删除选中（'+n+'）'):'✕ 删除选中';}
+function mgrDelSel(){
+var db=document.getElementById('delSel');
+/* build 151 (UI-11): 批删在途时禁止重复提交（连点会并发多批删除） */
+if(db&&db.getAttribute('data-busy')==='1')return false;
+var cs=document.querySelectorAll('.mchk'),ns=[];
 for(var i=0;i<cs.length;i++)if(cs[i].checked)ns.push(cs[i].value);
 if(!ns.length){showToast('请先勾选要删除的文件','err');return false;}
 var bs=[],cur=[],sz=0;
@@ -100,12 +110,16 @@ function pre(){
   else msg+='这些文件没有对应的播放历史，只删除文件。\n文件删除后不可恢复。';
   askConfirm(msg).then(function(yes){if(!yes)return;
    var done=0,fail=0,recs2=0,j=0;
+   if(db)db.setAttribute('data-busy','1');
+   function endBatch(){if(db)db.removeAttribute('data-busy');mgrSelSync();}
    function step(){
-    if(j>=bs.length){showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+(fail?('，失败 '+fail+' 个'):''),fail?'err':'ok');loadMgr();return;}
+    if(j>=bs.length){endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+(fail?('，失败 '+fail+' 个'):''),fail?'err':'ok');loadMgr();return;}
     var b=bs[j],pv=previews[j];j++;
+    /* build 151 (UI-11): 批间进度提示 */
+    if(db)db.textContent='⏳ 删除中 '+j+'/'+bs.length+'…';
     fetch('/api/deletebatchfull?names='+b.join('|')+'&sig='+encodeURIComponent(pv.sig))
     .then(function(r){return r.json()}).then(function(x){
-      if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉 */showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
+      if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉 */endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
       done+=x.deletedFiles||0;fail+=x.failedFiles||0;recs2+=x.deletedRecords||0;
       if(!x.ok&&x.msg)showToast(x.msg,'err');
       step();
@@ -144,10 +158,14 @@ function mgrDel(a){
  }).catch(function(){showToast('无法确认删除范围，已取消删除','err');});
  return false;}
 function mgrFav(a){var n=a.getAttribute('data-n'),on=a.getAttribute('data-on')==='1';
+/* build 151 (UI-11): 请求在途防重（快速双击会发两次相反请求）；失败文案按方向区分并优先用服务端 msg */
+if(a.getAttribute('data-busy')==='1')return false;
+a.setAttribute('data-busy','1');
 a.textContent='⏳ …';fetch('/api/favfile?name='+n+'&on='+(on?0:1))
 .then(function(r){return r.json()}).then(function(j){
-if(!j.ok)showToast('该文件没有对应的投屏记录，无法标记收藏','err');loadMgr();}
-).catch(function(){showToast('收藏请求失败','err');loadMgr();});return false;}
+a.removeAttribute('data-busy');
+if(!j.ok)showToast(j.msg||(on?'取消收藏失败':'标记收藏失败'),'err');loadMgr();}
+).catch(function(){a.removeAttribute('data-busy');showToast('收藏请求失败','err');loadMgr();});return false;}
 function mgrSchedule(){if(mgrFirst){mgrFirst=false;return;}
 if(!mgrReady){mgrPending=true;return;}if(mgrTimer)clearTimeout(mgrTimer);
 mgrTimer=setTimeout(function(){mgrTimer=null;loadMgr();},600);}

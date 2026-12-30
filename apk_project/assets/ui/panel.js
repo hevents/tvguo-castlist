@@ -241,7 +241,7 @@ var DEFAULT_VARS={
  '--warn':'#eb941c','--danger':'#963f38','--muted':'#5d757a'
 };
 var PRESETS=[
- {id:'teal',name:'墨绿青（默认）',color:'#075f5e',brand:['#075f5e','#1a8a86','#ffffff','#164f50','#43716e','#376e69','#c4e8df','#3a8c83']},
+ {id:'teal',name:'墨绿青（默认）',color:'#075f5e',brand:['#075f5e','#1a8a86','#ffffff','#164f50','#43716e','#376e69','#c4e8df','#3a8c83'],extra:{'--tint':'#e6f3ef','--line':'#cddadb','--muted':'#5d757a'}},
  {id:'ocean',name:'深海蓝',color:'#1565c0',brand:['#1565c0','#42a5f5','#ffffff','#0d3b73','#2b6ca8','#1d5791','#cfe4fa','#4a90d9']},
  {id:'violet',name:'雅致紫',color:'#6a3d9a',brand:['#6a3d9a','#9b6dd1','#ffffff','#3d2260','#6b4a94','#553677','#e6d9f5','#8b62bd']},
  {id:'amber',name:'暖橙金',color:'#b45309',brand:['#b45309','#f59e0b','#ffffff','#7c3a06','#b87333','#9a5a1f','#fbe6c8','#d98a2b']},
@@ -249,8 +249,24 @@ var PRESETS=[
  {id:'slate',name:'石墨灰',color:'#37474f',brand:['#37474f','#78909c','#ffffff','#263238','#546e7a','#455a64','#dbe4e8','#78909c']}
 ];
 var BRAND_KEYS=['--accent','--accent-2','--accent-ink','--brand-deep','--brand-mid','--brand-edge','--brand-light','--toast-edge'];
-function fullVars(brand){var o={},k;for(k in DEFAULT_VARS)o[k]=DEFAULT_VARS[k];
- for(var i=0;i<BRAND_KEYS.length;i++)o[BRAND_KEYS[i]]=brand[i];return o;}
+/* build 151 (UI-08): 主题不再只派生 8 个品牌变量——--tint / --line / --muted 也按主色派生，
+   否则换到暖橙金/石墨灰等主题后卡片底色、边框、次要文字仍是墨绿默认色。
+   --muted 用 WCAG 相对亮度校验，白底对比度不足 4.5:1 就继续加深；--warn/--danger 保持语义色。 */
+function relLum(hex){var a=hex2rgb(hex);
+ function ch(v){v=v/255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4);}
+ return .2126*ch(a[0])+.7152*ch(a[1])+.0722*ch(a[2]);}
+function contrastRatio(h1,h2){var l1=relLum(h1),l2=relLum(h2);
+ return (Math.max(l1,l2)+.05)/(Math.min(l1,l2)+.05);}
+function pickInk(hex){return contrastRatio(hex,'#ffffff')>=contrastRatio(hex,'#142b31')?'#ffffff':'#142b31';}
+function mutedFor(hex){var c=mix(hex,'#ffffff',.30);
+ for(var i=0;i<16&&contrastRatio(c,'#ffffff')<4.5;i++)c=mix(c,'#000000',.12);
+ return c;}
+function defaultVars(){var o={},k;for(k in DEFAULT_VARS)o[k]=DEFAULT_VARS[k];return o;}
+function fullVars(brand,extra){var o={},k;for(k in DEFAULT_VARS)o[k]=DEFAULT_VARS[k];
+ for(var i=0;i<BRAND_KEYS.length;i++)o[BRAND_KEYS[i]]=brand[i];
+ if(extra){for(k in extra)o[k]=extra[k];}
+ else{o['--tint']=mix(brand[0],'#ffffff',.90);o['--line']=mix(brand[0],'#ffffff',.72);o['--muted']=mutedFor(brand[0]);}
+ return o;}
 function currentVars(){var o={},k,s=window.__themeVars||{};
  for(k in DEFAULT_VARS)o[k]=DEFAULT_VARS[k];for(k in s)if(DEFAULT_VARS[k])o[k]=s[k];return o;}
 function hex2rgb(h){h=h.replace('#','');if(h.length===3)h=h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
@@ -259,30 +275,48 @@ function rgb2hex(a){var s='#';for(var i=0;i<3;i++)s+=('0'+Math.max(0,Math.min(25
 function mix(hex,target,p){var a=hex2rgb(hex),b=hex2rgb(target),o=[];
  for(var i=0;i<3;i++)o[i]=a[i]*(1-p)+b[i]*p;return rgb2hex(o);}
 function derive(hex){var a=hex2rgb(hex),lum=.2126*a[0]+.7152*a[1]+.0722*a[2];
- return fullVars([hex,mix(hex,'#ffffff',.38),lum>150?'#142b31':'#ffffff',
+ return fullVars([hex,mix(hex,'#ffffff',.38),pickInk(hex),
    mix(hex,'#000000',.55),mix(hex,'#000000',.22),mix(hex,'#000000',.38),
    mix(hex,'#ffffff',.72),mix(hex,'#ffffff',.28)]);}
 function preview(v){for(var k in v)document.documentElement.style.setProperty(k,v[k]);}
 window.__themeCurrent=null;window.__themeBackup=null;
-function closeTheme(){var m=document.getElementById('themeMask');if(m)m.hidden=true;}
+var themeOldFocus=null;
+function closeTheme(){var m=document.getElementById('themeMask');if(m)m.hidden=true;
+ if(themeOldFocus&&themeOldFocus.focus)try{themeOldFocus.focus();}catch(e){}
+ themeOldFocus=null;}
 window.closeTheme=function(){closeTheme();};
+/* build 151 (UI-07): 弹窗内可聚焦控件（Tab 焦点圈定用） */
+function themeFocusables(){var m=document.getElementById('themeMask');if(!m)return [];
+ var els=m.querySelectorAll('button,input,a[href],select,textarea'),out=[];
+ for(var i=0;i<els.length;i++){if(!els[i].disabled&&els[i].getClientRects().length>0)out.push(els[i]);}
+ return out;}
+/* build 151 (UI-07): 预设高亮 + aria-pressed 同步（打开弹窗时按当前配色匹配预设） */
+function markPreset(id){var bs=document.querySelectorAll('.theme-preset');
+ for(var j=0;j<bs.length;j++){var on=bs[j].getAttribute('data-preset')===id;
+  bs[j].className='theme-preset'+(on?' on':'');bs[j].setAttribute('aria-pressed',on?'true':'false');}}
+function presetOfCurrent(){var cur=currentVars();
+ for(var i=0;i<PRESETS.length;i++){var p=PRESETS[i],hit=true;
+  for(var j=0;j<BRAND_KEYS.length;j++){if(String(cur[BRAND_KEYS[j]]||'').toLowerCase()!==String(p.brand[j]).toLowerCase()){hit=false;break;}}
+  if(hit)return p.id;}
+ return '';}
 function openTheme(){
   var m=document.getElementById('themeMask'),box=document.getElementById('themePresets');
   if(!m||!box)return;
   window.__themeBackup=currentVars();window.__themeCurrent=currentVars();
+  themeOldFocus=document.activeElement;
   var h='';for(var i=0;i<PRESETS.length;i++){var p=PRESETS[i];
-    h+='<button type="button" class="theme-preset" data-preset="'+p.id+'">'
+    h+='<button type="button" class="theme-preset" data-preset="'+p.id+'" aria-pressed="false">'
       +'<span class="theme-dot" style="background:'+p.color+'"></span>'+p.name+'</button>';}
   box.innerHTML=h;
+  markPreset(presetOfCurrent());
   var c=document.getElementById('themeColor');if(c)c.value=(currentVars()['--accent']||'#075f5e');
   m.hidden=false;
   var cancel=document.getElementById('themeCancel');if(cancel)cancel.focus();
 }
 function applyPreset(id){for(var i=0;i<PRESETS.length;i++)if(PRESETS[i].id===id){
-  window.__themeCurrent=fullVars(PRESETS[i].brand);preview(window.__themeCurrent);
+  window.__themeCurrent=fullVars(PRESETS[i].brand,PRESETS[i].extra);preview(window.__themeCurrent);
   var c=document.getElementById('themeColor');if(c)c.value=PRESETS[i].color;
-  var bs=document.querySelectorAll('.theme-preset');
-  for(var j=0;j<bs.length;j++)bs[j].className='theme-preset'+(bs[j].getAttribute('data-preset')===id?' on':'');
+  markPreset(id);
   return;}}
 function saveTheme(){
   var v=window.__themeCurrent||currentVars();
@@ -292,12 +326,13 @@ function saveTheme(){
       else showToast(j.msg||'保存失败','err');
     }).catch(function(){showToast('保存请求失败','err');});
 }
+/* build 151 (UI-07): 「恢复默认」只做预览（把当前预览变量设回默认），点「保存」才落盘；
+   旧版一点就调 /api/settheme?reset=1 直接写服务器，点「取消」也回不去。 */
 function resetTheme(){
-  fetch('/api/settheme?reset=1').then(function(r){return r.json();}).then(function(j){
-    if(j.ok){window.__themeVars={};preview(DEFAULT_VARS);window.__themeCurrent=currentVars();
-      showToast('已恢复默认配色','ok');closeTheme();}
-    else showToast(j.msg||'重置失败','err');
-  }).catch(function(){showToast('重置请求失败','err');});
+  window.__themeCurrent=defaultVars();preview(window.__themeCurrent);
+  var c=document.getElementById('themeColor');if(c)c.value=DEFAULT_VARS['--accent'];
+  markPreset('teal');
+  showToast('已恢复默认配色，点「保存」生效','ok');
 }
 document.addEventListener('click',function(e){
   var t=e.target&&e.target.closest?e.target.closest('[data-theme-open]'):null;
@@ -314,12 +349,17 @@ document.addEventListener('click',function(e){
 document.addEventListener('input',function(e){
   if(e.target&&e.target.id==='themeColor'){
     window.__themeCurrent=derive(e.target.value);preview(window.__themeCurrent);
-    var bs=document.querySelectorAll('.theme-preset');
-    for(var i=0;i<bs.length;i++)bs[i].className='theme-preset';}
+    markPreset('');}
 },false);
 document.addEventListener('keydown',function(e){
-  if(e.key==='Escape'){var m=document.getElementById('themeMask');
-    if(m&&!m.hidden){e.preventDefault();if(window.__themeBackup)preview(window.__themeBackup);closeTheme();}}
+  var m=document.getElementById('themeMask');if(!m||m.hidden)return;
+  if(e.key==='Escape'){e.preventDefault();if(window.__themeBackup)preview(window.__themeBackup);closeTheme();return;}
+  /* build 151 (UI-07): Tab 焦点圈定在弹窗内，不再跑到遮罩后面的页面控件 */
+  if(e.key==='Tab'){e.preventDefault();var f=themeFocusables();if(!f.length)return;
+    var idx=-1;for(var i=0;i<f.length;i++)if(f[i]===document.activeElement){idx=i;break;}
+    var nx=e.shiftKey?(idx<=0?f.length-1:idx-1):(idx<0||idx>=f.length-1?0:idx+1);
+    try{f[nx].focus();}catch(err){}
+  }
 },true);
 
 /* ---------- 首屏初始化 ---------- */

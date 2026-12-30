@@ -2,8 +2,8 @@
 <!-- 电视果投屏列表 APK 清单：开机自启 + 前台服务 + 局域网 HTTP 服务 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tvguo.castlist"
-    android:versionCode="23"
-    android:versionName="2.4">
+    android:versionCode="24"
+    android:versionName="2.5">
 
     <!-- v26 P4-2: 显式声明 SDK 级别，不再完全依赖 build.sh 注入。
          用 IDE / 手工 aapt2 link 构建时 targetSdkVersion 会退化成旧默认值，

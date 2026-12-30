@@ -20,6 +20,7 @@
 <b>📦 从电脑安装 APK</b>（选电脑上的 apk，上传到电视果安装）<br>
 <input type="file" id="apkFile" accept=".apk" onchange="uploadApk()">
 <span class="st" id="apkMsg">未选择文件</span>
+<div class="track" id="apkTrack" hidden><div class="fill" id="apkFill" style="width:0%"></div></div>
 <div class="st" id="apkProgress" style="margin-top:6px"></div>
 </div>
 <script>
@@ -35,20 +36,29 @@ pageFetch('/api/setadb?on='+on,statusCtrls).then(function(r){return r.json()}).t
 m.textContent=j.ok?('✓ 调试模式已开启（端口 '+(j.tcp_port||'5555')+'）；电脑上执行 adb connect 电视果IP:5555'):('失败: '+(j.msg||''));
 if(j.ok)applyAdbState(true);
 }).catch(function(){m.textContent='请求失败';});return false;}
+/* build 151 (UI-12): 上传结束/失败后恢复输入框并清空 value——否则同一文件再次选中不会触发 change */
+function apkInputReset(){var i=document.getElementById('apkFile');if(i){i.disabled=false;i.value='';}}
+function apkProgressReset(){var t=document.getElementById('apkTrack');if(t)t.hidden=true;var f=document.getElementById('apkFill');if(f)f.style.width='0%';}
+function apkMsgSet(t){var m=document.getElementById('apkMsg');if(m)m.textContent=t;}
 function uploadApk(){
-var f=document.getElementById('apkFile').files[0];if(!f)return;
+var inp=document.getElementById('apkFile');var f=inp.files[0];if(!f)return;
 var msg=document.getElementById('apkMsg'),pg=document.getElementById('apkProgress');
-if(!/\.apk$/i.test(f.name)){msg.textContent='✗ 请选择 .apk 文件';return;}
+if(installPending){showToast('上一份安装还没结束，请稍候再选','err');apkInputReset();return;}
+if(!/\.apk$/i.test(f.name)){msg.textContent='✗ 请选择 .apk 文件';apkInputReset();return;}
 msg.textContent='上传中 '+f.name+' ('+fmt(f.size)+')';pg.textContent='';
+/* build 151 (UI-12): 上传中禁用选择框（避免再选一个 apk 并行发起 XHR 与轮询串台）；带进度条 */
+inp.disabled=true;
+var tr=document.getElementById('apkTrack'),fl=document.getElementById('apkFill');if(tr)tr.hidden=false;if(fl)fl.style.width='0%';
 var xhr=new XMLHttpRequest();xhr.open('POST','/api/installapk?name='+encodeURIComponent(f.name));
-xhr.upload.onprogress=function(e){if(e.lengthComputable)pg.textContent='已上传 '+Math.round(e.loaded*100/e.total)+'%';};
+xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);
+pg.textContent='已上传 '+p+'%';if(fl)fl.style.width=p+'%';}};
 xhr.onload=function(){var j={};try{j=JSON.parse(xhr.responseText)}catch(err){}
-if(!j.ok){msg.textContent='✗ '+(j.msg||'上传失败');pg.textContent='';return;}
+if(!j.ok){msg.textContent='✗ '+(j.msg||'上传失败');pg.textContent='';apkProgressReset();apkInputReset();return;}
 // v6 P2-3: 保存上传响应里的 reqId，供 pollInstall 带上——服务端已按 reqId 隔离，
 // 不接线则两个客户端先后上传时会串线（v5 服务端做完、前端漏做的补漏）。
 installReqId=j.reqId||'';
-msg.textContent='✓ 已上传 '+f.name+'，等待电视果安装…';pg.textContent='';pollInstall();};
-xhr.onerror=function(){msg.textContent='✗ 上传失败';pg.textContent='';};
+msg.textContent='✓ 已上传 '+f.name+'，等待电视果安装…';pg.textContent='';apkProgressReset();pollInstall();};
+xhr.onerror=function(){msg.textContent='✗ 上传失败';pg.textContent='';apkProgressReset();apkInputReset();};
 xhr.send(f);}
 function pollInstall(){var n=0;
 // v7 P2-4: qs 改为每次请求现算——页面恢复可见时 reqId 可能已更新，不能用闭包旧值。
@@ -64,21 +74,21 @@ installPollT=setInterval(function(){
 function stopT(){var me=installPollT;clearInterval(me);installPollT=null;
 if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(x){return x!==me;});
 // v7 P3-1: 只有终态（成功/失败/过期/超时）才清 reqId，页面隐藏不清。
-installPending=false;installReqId='';}
+installPending=false;installReqId='';apkInputReset();}
 // v8 P3-2: 超时计数移到 timer 开头（原在 .then 内，请求失败走 catch 时 n 不增长、永不超时）；
 // 60 次 ×2s = 2 分钟，超时给明确提示，与服务端 unknown（结果已过期）区分。
 if(++n>60){stopT();var pgT=document.getElementById('apkProgress');
-if(pgT)pgT.textContent='⏳ 轮询超时（2 分钟未收到结果），请到状态页查看或重新上传';return;}
+if(pgT)pgT.textContent='⏳ 轮询超时（2 分钟未收到结果），请到状态页查看或重新上传';apkMsgSet('⏳ 轮询超时，请重新上传');return;}
 pageFetch('/api/installstatus'+buildQs(),statusCtrls).then(function(r){return r.json()}).then(function(j){
 var pg=document.getElementById('apkProgress');
 if(j.status==='installing'){pg.textContent='上传完成，等待电视果响应…';}
 else if(j.status==='confirm'){pg.textContent='⏳ 电视果已弹出安装确认框，请用遥控器点「安装」';}
-else if(j.status==='success'){stopT();pg.textContent='✓ 安装成功';}
+else if(j.status==='success'){stopT();pg.textContent='✓ 安装成功';apkMsgSet('✓ 安装成功');}
 else if(j.status&&j.status.indexOf('fail')===0){stopT();
-pg.textContent='✗ 安装失败：'+j.status.substring(5);}
+pg.textContent='✗ 安装失败：'+j.status.substring(5);apkMsgSet('✗ 安装失败');}
 // v7 P2-4: 服务端按 reqId 未命中（TTL 过期/进程重启）返回 unknown，绝不回退别人的结果。
 else if(j.status==='unknown'){stopT();
-pg.textContent='⏳ 安装结果已过期（本请求编号服务端已清除），请重新上传或到状态页查看';}
+pg.textContent='⏳ 安装结果已过期（本请求编号服务端已清除），请重新上传或到状态页查看';apkMsgSet('⏳ 安装结果已过期，请重新上传');}
 }).catch(function(){});},2000);
 if(window.__pageTimers)window.__pageTimers.push(installPollT);}
 function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return b+'B';

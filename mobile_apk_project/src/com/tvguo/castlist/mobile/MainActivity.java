@@ -3,6 +3,8 @@ package com.tvguo.castlist.mobile;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
@@ -82,8 +84,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 下拉刷新触发距离（px）
-    private static final float PULL_THRESHOLD = 120f;
+    // 下拉刷新触发距离（dp）——build 151 (UI-04): 原为 120px 裸像素（3x 屏只有 40dp，轻拖就误触）
+    private static final float PULL_TRIGGER_DP = 64f;
 
     private TextView status;                  // 顶部连接状态（独占一行）
     private TextView storage;                 // v1.4: 手机剩余空间（状态文字下面独占一行）
@@ -114,6 +116,10 @@ public class MainActivity extends Activity {
     private TextView searchEmpty;
     // build 139: 当前结果里可勾选（电视果上没有对应文件）的条目数 ——「全选」按钮的依据
     private int selectableCount = 0;
+    // build 151 (UI-02): 单次批量删除上限（与服务端 RecordBatch.MAX_IDS=500 一致）
+    private static final int MAX_PICK = 500;
+    // build 151 (UI-09): 列表 / 收藏页的空态提示（与搜索页 searchEmpty 对齐）
+    private TextView emptyList, emptyFav;
     private TextView aboutText;               // 关于页正文（换主题时一并换色）
     private Theme theme = new Theme();        // 方案 A：TV 主题只读镜像，启动/刷新时查询
     /** A09: 请求代次——每次刷新自增，只有最新代次允许更新界面（防旧请求晚到覆盖新结果） */
@@ -181,6 +187,7 @@ public class MainActivity extends Activity {
 
     // 下拉刷新手势状态
     private float touchStartY = 0f;
+    private float touchStartX = 0f;   // build 151 (UI-04): 下拉起点 X（斜向滑动不触发刷新）
     private boolean pulling = false;
 
     @Override
@@ -303,12 +310,25 @@ public class MainActivity extends Activity {
         listView.setAdapter(adapter);
         attachPullRefresh(listView);
         content.addView(listView, fillParam());
+        // build 151 (UI-09): 列表页空态（0 条时不再整块空白）
+        emptyList = mkEmpty("还没有投屏记录\n从手机向电视果投屏后，片库会自动出现在这里。");
+        content.addView(emptyList, fillParam());
 
         favListView = new ListView(this);
         favAdapter = new RecordAdapter(favRecords, true);
         favListView.setAdapter(favAdapter);
         attachPullRefresh(favListView);
         content.addView(favListView, fillParam());
+        // build 151 (UI-09): 收藏页空态
+        emptyFav = mkEmpty("还没有收藏\n在列表点「☆ 收藏」，视频会出现在这里且不会被自动清理。");
+        content.addView(emptyFav, fillParam());
+        // 数据变化（notifyDataSetChanged）时自动同步空态显示
+        adapter.registerDataSetObserver(new android.database.DataSetObserver() {
+            @Override public void onChanged() { syncEmptyViews(); }
+        });
+        favAdapter.registerDataSetObserver(new android.database.DataSetObserver() {
+            @Override public void onChanged() { syncEmptyViews(); }
+        });
 
         // build 80: 搜索页 = 输入框 + 结果列表，数据从 records 本地过滤，不新增接口
         searchView = new LinearLayout(this);
@@ -705,7 +725,10 @@ public class MainActivity extends Activity {
             delSelBtn.setEnabled(n > 0);
         }
         if (selAllBtn != null) {
-            boolean all = selectableCount > 0 && n >= selectableCount;
+            // build 151 (UI-02): 判据与 selectAll() 对齐——单次最多选 min(可选数, MAX_PICK) 条。
+            // 原来拿 selectableCount 判：可选 800 条时全选后 n=500 < 800，按钮永远不切「取消全选」。
+            int cap = Math.min(selectableCount, MAX_PICK);
+            boolean all = cap > 0 && n >= cap;
             selAllBtn.setText(all ? "☑ 取消全选" : "☐ 全选");
             selAllBtn.setEnabled(selectableCount > 0);
         }
@@ -717,7 +740,7 @@ public class MainActivity extends Activity {
      * 单次上限 500（与服务端 RecordBatch 一致），超出时提示分批删除。
      */
     private void selectAll() {
-        int[] ids = SearchFilter.selectableIds(searchRecords, files.keySet(), 500);
+        int[] ids = SearchFilter.selectableIds(searchRecords, files.keySet(), MAX_PICK);
         if (ids.length == 0) {
             toast("当前结果里没有可勾选的记录（已下载的条目不能批量删）");
             return;
@@ -797,6 +820,27 @@ public class MainActivity extends Activity {
         pulling = false;
     }
 
+    /** build 151 (UI-09): 列表 / 收藏页的空态提示 View（居中、次要文字色） */
+    private TextView mkEmpty(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(15);
+        t.setTextColor(theme.muted);
+        t.setGravity(android.view.Gravity.CENTER);
+        t.setPadding(dp(24), dp(24), dp(24), dp(24));
+        t.setVisibility(View.GONE);
+        return t;
+    }
+
+    /** build 151 (UI-09): 空态只在当前页签 + 列表为空时显示（不用 ListView.setEmptyView，
+     *  它会自行改 ListView 的 visibility，与 switchTab 的叠放式切换打架） */
+    private void syncEmptyViews() {
+        if (emptyList != null)
+            emptyList.setVisibility(currentTab == TAB_LIST && records.isEmpty() ? View.VISIBLE : View.GONE);
+        if (emptyFav != null)
+            emptyFav.setVisibility(currentTab == TAB_FAV && favRecords.isEmpty() ? View.VISIBLE : View.GONE);
+    }
+
     /** 切换页签：列表 / 收藏 / 搜索 / 关于 */
     private void switchTab(int tab) {
         if (tvIp == null) return; // 未连接时不允许切页签
@@ -805,6 +849,7 @@ public class MainActivity extends Activity {
         favListView.setVisibility(tab == TAB_FAV ? View.VISIBLE : View.GONE);
         searchView.setVisibility(tab == TAB_SEARCH ? View.VISIBLE : View.GONE);
         aboutView.setVisibility(tab == TAB_ABOUT ? View.VISIBLE : View.GONE);
+        syncEmptyViews();
         paintTabs();
         // 每次进入收藏页都重新拉取：服务端是收藏数据的唯一真相源，
         // 原来的 favRecords.isEmpty() 判断会让新增收藏在切页时看不到
@@ -816,14 +861,24 @@ public class MainActivity extends Activity {
 
     /** 按当前页签与主题重绘四个 tab 的背景 / 文字色（方案 A） */
     private void paintTabs() {
-        tabList.setBackgroundColor(currentTab == TAB_LIST  ? theme.accent : theme.brandLight);
-        tabFav.setBackgroundColor(currentTab == TAB_FAV   ? theme.accent : theme.brandLight);
-        tabSearch.setBackgroundColor(currentTab == TAB_SEARCH ? theme.accent : theme.brandLight);
-        tabAbout.setBackgroundColor(currentTab == TAB_ABOUT ? theme.accent : theme.brandLight);
+        /* build 151 (UI-19): 页签改用圆角背景 + 水波纹，不再 setBackgroundColor 压成直角纯色块 */
+        paintTab(tabList, currentTab == TAB_LIST);
+        paintTab(tabFav, currentTab == TAB_FAV);
+        paintTab(tabSearch, currentTab == TAB_SEARCH);
+        paintTab(tabAbout, currentTab == TAB_ABOUT);
         tabList.setTextColor(currentTab == TAB_LIST  ? theme.accentInk : theme.ink);
         tabFav.setTextColor(currentTab == TAB_FAV   ? theme.accentInk : theme.ink);
         tabSearch.setTextColor(currentTab == TAB_SEARCH ? theme.accentInk : theme.ink);
         tabAbout.setTextColor(currentTab == TAB_ABOUT ? theme.accentInk : theme.ink);
+    }
+
+    /** build 151 (UI-19): 单个页签背景——圆角 8dp + 按压水波纹（选中深底用浅波纹，未选中浅底用深波纹） */
+    private void paintTab(Button b, boolean on) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(on ? theme.accent : theme.brandLight);
+        g.setCornerRadius(dp(8));
+        b.setBackground(new RippleDrawable(
+                android.content.res.ColorStateList.valueOf(on ? 0x33ffffff : 0x33000000), g, null));
     }
 
     /** 应用 TV 端主题：只换强调色与文字色，不做全套换肤，保证对比度 */
@@ -961,6 +1016,7 @@ public class MainActivity extends Activity {
                             View first = lv.getChildAt(0);
                             if (first == null || first.getTop() <= 0) {
                                 touchStartY = e.getY();
+                                touchStartX = e.getX();
                                 pulling = true;
                             }
                         }
@@ -968,9 +1024,12 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_MOVE:
                         if (pulling) {
                             float dy = e.getY() - touchStartY;
-                            if (dy > 0) {
+                            float dx = Math.abs(e.getX() - touchStartX);
+                            // build 151 (UI-04): 阈值改 dp（不再跟屏幕密度走）；横向位移为主时不触发
+                            float th = dp((int) PULL_TRIGGER_DP);
+                            if (dy > 0 && dy > dx * 1.5f) {
                                 pullHint.setVisibility(View.VISIBLE);
-                                pullHint.setText(dy >= PULL_THRESHOLD ? "↑ 释放刷新" : "↓ 下拉刷新");
+                                pullHint.setText(dy >= th ? "↑ 释放刷新" : "↓ 下拉刷新");
                             }
                         }
                         break;
@@ -978,8 +1037,10 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_CANCEL:
                         if (pulling) {
                             float dy = e.getY() - touchStartY;
+                            float dx = Math.abs(e.getX() - touchStartX);
+                            float th = dp((int) PULL_TRIGGER_DP);
                             pulling = false;
-                            if (dy >= PULL_THRESHOLD && api != null) {
+                            if (dy >= th && dy > dx * 1.5f && api != null) {
                                 pullHint.setText("⟳ 刷新中…");
                                 loadData();
                             } else {
@@ -1076,18 +1137,49 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** build 151 (UI-10): 简单 IPv4 校验（四段 0~255，仅 ASCII 数字） */
+    private static boolean isIpv4(String s) {
+        if (s == null) return false;
+        String[] p = s.split("\\.", -1);
+        if (p.length != 4) return false;
+        for (int i = 0; i < 4; i++) {
+            if (p[i].isEmpty() || p[i].length() > 3) return false;
+            for (int j = 0; j < p[i].length(); j++) {
+                char c = p[i].charAt(j);
+                if (c < '0' || c > '9') return false;
+            }
+            if (Integer.parseInt(p[i]) > 255) return false;
+        }
+        return true;
+    }
+
     /** 手动输入 IP（探测失败时的兜底） */
     private void askIp() {
         final EditText et = new EditText(this);
         et.setHint("例如 192.168.0.103");
+        // build 151 (UI-10): 数字键盘 + 格式校验（空/非法 IPv4 不再发请求，弹窗也不自动关）
+        et.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
+        et.setSingleLine(true);
         if (tvIp != null) et.setText(tvIp);
-        new AlertDialog.Builder(this)
+        et.setSelection(et.getText().length());
+        final AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("手动指定电视果 IP")
                 .setView(et)
-                .setPositiveButton("连接", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton("连接", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(android.content.DialogInterface d) {
+                dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
                     @Override
-                    public void onClick(android.content.DialogInterface d, int which) {
+                    public void onClick(View v) {
                         final String ip = et.getText().toString().trim();
+                        if (!isIpv4(ip)) {
+                            et.setError("请输入正确的 IPv4 地址，例如 192.168.0.103");
+                            return;
+                        }
+                        dlg.dismiss();
                         pool().execute(new Runnable() {
                             @Override
                             public void run() {
@@ -1113,9 +1205,10 @@ public class MainActivity extends Activity {
                             }
                         });
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
+            }
+        });
+        dlg.show();
     }
 
     /** 探测指定 IP 是否是电视果 */
@@ -1996,43 +2089,52 @@ public class MainActivity extends Activity {
                 item.addView(tvTitle);
             }
             TextView meta = new TextView(MainActivity.this);
-            String extra = favMode && rec.has("fav_date")
-                    ? " · 收藏于 " + rec.optString("fav_date", "") : "";
-            // M1: 同名不同片被另存时明确标出，不靠通知
-            if (rec.optBoolean("conflict", false)) extra = " · ⚠️同名另存" + extra;
+            /* build 151 (UI-19): 元信息改成「非空段才拼」——空 site_id / duration 时不再出现「 · 2026-…」这种双分隔符 */
+            List<String> parts = new ArrayList<String>();
+            String sid = rec.optString("site_id", "");
+            if (!sid.isEmpty()) parts.add(sid);
+            String rdate = rec.optString("record_date", "");
+            if (!rdate.isEmpty()) parts.add(rdate);
+            String dur = rec.optString("duration", "");
+            if (!dur.isEmpty()) parts.add(dur);
             // v1.3: 「已下载」后追加文件体积，方便在下载到手机前判断文件多大
             String dl = has
-                    ? (" · 已下载" + (size != null && size > 0 ? " " + formatSize(size) : ""))
-                    : " · 未下载";
+                    ? ("已下载" + (size != null && size > 0 ? " " + formatSize(size) : ""))
+                    : "未下载";
+            parts.add(dl);
             // v1.31 P2-3: 明确提示完整性未验证，解释按钮为何不可用
-            if (partial) dl = dl + " · ⚠️完整性未验证";
-            meta.setText(rec.optString("site_id", "") + " · " + rec.optString("record_date", "")
-                    + " · " + rec.optString("duration", "") + dl + extra);
+            if (partial) parts.add("⚠️完整性未验证");
+            // M1: 同名不同片被另存时明确标出，不靠通知
+            if (rec.optBoolean("conflict", false)) parts.add("⚠️同名另存");
+            if (favMode && rec.has("fav_date")) parts.add("收藏于 " + rec.optString("fav_date", ""));
+            meta.setText(android.text.TextUtils.join(" · ", parts));
             meta.setTextSize(12);
             meta.setTextColor(theme.muted);
 
             LinearLayout btns = new LinearLayout(MainActivity.this);
             btns.setOrientation(LinearLayout.HORIZONTAL);
+            /* build 151 (UI-03): 四个按钮一行等宽（各占 1/4）——原先按系统默认 88dp 最小宽排，
+               360dp 窄屏/大字体下最右侧「✕ 删除」会被挤出屏幕。 */
             Button playBtn = mkBtn("📺 播放", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { tvPlay(rec); }
             });
-            btns.addView(playBtn);
+            btns.addView(playBtn, btnParam());
             final Button favBtn = mkBtn(rec.optBoolean("favorite", false) ? "★ 已收藏" : "☆ 收藏",
                     new View.OnClickListener() {
                         @Override
                         public void onClick(View v) { toggleFav(rec); }
                     });
-            btns.addView(favBtn);
-            Button downBtn = mkBtn("⬇ 下载到手机", new View.OnClickListener() {
+            btns.addView(favBtn, btnParam());
+            Button downBtn = mkBtn("⬇ 下载", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { downloadToPhone(rec); }
             });
-            btns.addView(downBtn);
+            btns.addView(downBtn, btnParam());
             btns.addView(mkBtn("✕ 删除", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { deleteFull(rec); }
-            }));
+            }), btnParam());
             // v1.31 P2-3: 没下载或完整性未验证 → 播放 / 下载到手机两按钮置灰且不可点。
             // 收藏 / 删除保持可用（与下载完整性无关）。置灰用 Color.GRAY 覆盖主题主色，
             // setEnabled(false) 让系统不再分发点击，双重保证不可用。
@@ -2081,10 +2183,18 @@ public class MainActivity extends Activity {
             Button b = new Button(MainActivity.this);
             b.setText(text);
             b.setTextColor(theme.accent);
-            b.setTextSize(11);
-            b.setPadding(6, 2, 6, 2);
+            b.setTextSize(12);
+            // build 151 (UI-03): 一行等宽——清掉默认 88dp 最小宽，内边距改 dp，文案缩成「⬇ 下载」
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setPadding(dp(2), dp(6), dp(2), dp(6));
             b.setOnClickListener(l);
             return b;
+        }
+
+        /** build 151 (UI-03): 卡片内四个按钮等分一行 */
+        private LinearLayout.LayoutParams btnParam() {
+            return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         }
     }
 }

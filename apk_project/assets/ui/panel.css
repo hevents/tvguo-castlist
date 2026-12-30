@@ -160,6 +160,9 @@ transition:opacity .25s,transform .25s}
 .pager{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:13px;
 color:var(--muted);margin:0 0 12px}.pager button{min-height:36px;padding:5px 12px}
 .pager .page-info{margin-right:auto}
+/* build 150: 分页导航按钮关闭「分页显示」时由 libPagerNav 置 hidden——
+   .btn 是 display:inline-flex，会盖过 UA 的 [hidden]{display:none}，这里显式压回去。 */
+.pager .btn[hidden],.list-end .btn[hidden]{display:none}
 
 /* build 79: 列表末尾「回到顶端」按钮所在行
    build 136: 末尾这一行改为「到首页/上一页/下一页/到尾页 + ⬆回到顶端」，整行右对齐 */
@@ -170,7 +173,7 @@ color:var(--muted);margin:0 0 12px}.pager button{min-height:36px;padding:5px 12p
 .clip-filter{min-height:36px;padding:5px 10px;border:1px solid var(--line);border-radius:8px;
 background:#fff;color:var(--ink);font-size:13px}
 .clip-bulk{display:inline-flex;gap:8px;align-items:center}
-.clip-pick{display:inline-flex;align-items:center;margin-right:4px;vertical-align:middle}
+.clip-pick{display:inline-flex;align-items:center;padding:8px;margin:-8px 4px -8px -8px;vertical-align:middle}
 .clip-pick input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 
 /* 外观设置浮层 */
@@ -212,4 +215,10 @@ table tr{min-width:520px}
 .toast{max-width:100%}
 .theme-box{padding:16px}
 .theme-presets{grid-template-columns:1fr 1fr}
+/* build 151 (UI-13): 手机上把触摸目标抬到 44px 基线（原先 .btn/.pager/.clip-filter 仅 36px） */
+.btn,.clip-filter,.pager button,.theme-btn,.clip-search{min-height:44px}
+}
+/* build 151 (UI-19): 360px 宽手机 5 列导航会折成 2~3 行，小屏改 3 列 */
+@media(max-width:480px){
+.nav{grid-template-columns:repeat(3,1fr)}
 }

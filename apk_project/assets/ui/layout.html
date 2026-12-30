@@ -28,9 +28,9 @@
 <button type="button" class="btn del" id="confirmOk">确认删除</button></div></section></div>
 <div id="toastWrap" aria-live="polite"></div>
 <div class="theme-mask" id="themeMask" hidden>
-<section class="theme-box" role="dialog" aria-modal="true" aria-labelledby="themeTitle">
+<section class="theme-box" role="dialog" aria-modal="true" aria-labelledby="themeTitle" aria-describedby="themeSub">
 <h3 id="themeTitle">🎨 外观设置</h3>
-<p class="theme-sub">选一套预设配色，或自定义主色。设置保存在电视果本机，所有页面共用；点「保存」后无需刷新。</p>
+<p class="theme-sub" id="themeSub">选一套预设配色，或自定义主色。设置保存在电视果本机，所有页面共用；点「保存」后无需刷新。</p>
 <div class="theme-presets" id="themePresets"></div>
 <div class="theme-custom"><label for="themeColor"><b>自定义主色</b></label>
 <input type="color" id="themeColor" value="#075f5e" aria-label="自定义主色">

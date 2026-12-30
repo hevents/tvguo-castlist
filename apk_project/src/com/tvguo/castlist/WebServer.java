@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "149"; // build 147 = 优化批次 A；build 148 = 优化批次 B；build 149 = 102 复审非阻塞收尾（N-1 首页单 scan+单 statPair、N-2 readLoads 复用 WHITESPACE_PATTERN、重复 javadoc）+ v2.4 发版
+    private static final String BUILD_NO = "151"; // build 151 = 103 界面改进第一批+第二批全部落地（UI-01~13 / 15 / 17 / 19）+ v2.5 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -4438,8 +4438,10 @@ public class WebServer implements Runnable {
                         .append("\" data-id=\"").append(id).append("\">")
                         .append("<div class=\"clip-info\"><p class=\"clip-meta\">");
                 if (!hasFile) {
+                    // build 151 (UI-05): 勾选框补 aria-label（读屏可读出「勾选 #编号 标题」）；命中区靠 CSS .clip-pick 内边距放大
                     cards.append("<label class=\"clip-pick\" title=\"勾选后可批量删除这条历史记录（电视果上没有对应文件）\">"
-                            + "<input type=\"checkbox\" class=\"rpick\" value=\"").append(id).append("\"></label> ");
+                            + "<input type=\"checkbox\" class=\"rpick\" value=\"").append(id)
+                            .append("\" aria-label=\"勾选 #").append(id).append(" ").append(title).append("\"></label> ");
                 }
                 cards.append(date).append(" · #").append(id);
                 if (!site.isEmpty()) cards.append(" · ").append(site);
@@ -4451,7 +4453,7 @@ public class WebServer implements Runnable {
                     ? "<section id=\"clipList\" class=\"clips\" aria-label=\"投屏记录\">" + cards + "</section>"
                     : "<section id=\"clipList\" class=\"clips\" aria-label=\"投屏记录\"></section>";
             clips += "<section id=\"clipEmpty\" class=\"empty" + (cards.length() > 0 ? " hidden" : "")
-                    + "\"><h3>还没有投屏记录</h3><p>从手机向电视果投屏后，片库会在下次轮询时更新。</p></section>";
+                    + "\"><h3>还没有投屏记录</h3><p>从手机向电视果投屏后，片库会自动更新，无需手动刷新。</p></section>";
 
             // build 79: 列表末尾「回到顶端」。放在 clips 之后（#dyn 内，SSE 重建时内联 onclick 仍有效）。
             // build 136: 末尾这一行同时放分页导航（到首页/上一页/下一页/到尾页），整行右对齐（CSS .list-end）。
@@ -4505,8 +4507,9 @@ public class WebServer implements Runnable {
                     + "<div id=\"clipPager\" class=\"pager\"><span class=\"page-info\" id=\"pageInfo\"></span>"
                     // build 136: 分页导航补「到首页 / 到尾页」——条目多时不必一页页点。
                     + "<button type=\"button\" class=\"btn\" id=\"pageFirst\">到首页</button>"
-                    + "<button type=\"button\" class=\"btn\" id=\"pagePrev\">← 上一页</button>"
-                    + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页 →</button>"
+                    // build 150: 页首分页按钮去掉「← / →」箭头，与页尾「到首页 / 上一页 / 下一页 / 到尾页」文案一致。
+                    + "<button type=\"button\" class=\"btn\" id=\"pagePrev\">上一页</button>"
+                    + "<button type=\"button\" class=\"btn\" id=\"pageNext\">下一页</button>"
                     + "<button type=\"button\" class=\"btn\" id=\"pageLast\">到尾页</button>"
                     // build 79: 跳到页尾的「连接手机」二维码卡片。#mobileQrCard 在 #dyn 之外，
                     // 用按钮 + scrollIntoView 而不是 <a href="#...">——panel.js 会拦截同源链接做软导航。
@@ -4572,30 +4575,53 @@ public class WebServer implements Runnable {
 
     // ===== v18: 收藏列表 / 文件列表 JSON =====
 
-    /** 收藏记录列表：sort=favdate(默认,收藏时间倒序)|name(文件名) */
+    /** build 150: 收藏列表排序用的一行（记录 + 落盘文件名/是否存在/体积）——排序前只 stat 一次，输出直接复用。 */
+    private static final class FavRow {
+        final JSONObject rec;
+        final String fn;
+        final boolean exists;
+        final long size;
+        FavRow(JSONObject rec, String fn, boolean exists, long size) {
+            this.rec = rec; this.fn = fn; this.exists = exists; this.size = size;
+        }
+    }
+
+    /** 收藏记录列表：sort=favdate(默认,收藏时间倒序)|date(投屏日期倒序)|name(文件名升序)|size(体积倒序) */
     private JSONArray favoritesJson(String sort) {
         JSONArray out = new JSONArray();
         JSONArray arr = store.all();
-        List<JSONObject> favs = new ArrayList<JSONObject>();
+        List<FavRow> rows = new ArrayList<FavRow>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject r = arr.optJSONObject(i);
-            if (r != null && r.optBoolean("favorite", false)) favs.add(r);
+            if (r == null || !r.optBoolean("favorite", false)) continue;
+            String fn = recFileName(r);
+            boolean exists = false;
+            long size = 0;
+            try {
+                File f = new File(dlDir, fn);
+                exists = f.isFile();
+                if (exists) size = f.length();
+            } catch (Exception ignored) {}
+            rows.add(new FavRow(r, fn, exists, size));
         }
-        final boolean byName = "name".equalsIgnoreCase(sort);
-        Collections.sort(favs, new Comparator<JSONObject>() {
-            public int compare(JSONObject a, JSONObject b) {
-                if (byName) {
-                    String na = recFileName(a);
-                    String nb = recFileName(b);
-                    return na.compareToIgnoreCase(nb);
+        // build 150: 收藏页排序与「管理 / 已下载文件」对齐（新增 date / size）——
+        // 默认方向与管理页一致：date 倒序（新的在前）、name 升序、size 倒序；favdate 仍倒序。
+        final String s = (sort == null || sort.isEmpty()) ? "favdate" : sort.toLowerCase(Locale.US);
+        Collections.sort(rows, new Comparator<FavRow>() {
+            public int compare(FavRow a, FavRow b) {
+                if ("name".equals(s)) return a.fn.compareToIgnoreCase(b.fn);
+                if ("date".equals(s)) {
+                    return b.rec.optString("record_date", "").compareTo(a.rec.optString("record_date", ""));
                 }
+                if ("size".equals(s)) return Long.compare(b.size, a.size);
                 // 默认按收藏时间倒序（新的在前）
-                return b.optString("fav_date", "").compareTo(a.optString("fav_date", ""));
+                return b.rec.optString("fav_date", "").compareTo(a.rec.optString("fav_date", ""));
             }
         });
         // P2-5: 完整性未验证集合只算一次，收藏卡片据此置灰播放/下载按钮
         Set<String> partialNames = partialFileNames();
-        for (JSONObject r : favs) {
+        for (FavRow row : rows) {
+            JSONObject r = row.rec;
             JSONObject o = new JSONObject();
             // build 50 (R1): 带 uuid —— 手机收藏页的删除也走 /api/deletefull，缺 uuid 会被 409 拒绝
             String[] keys = {"id", "uuid", "title", "record_date", "duration", "fav_date", "video_url"};
@@ -4603,17 +4629,14 @@ public class WebServer implements Runnable {
                 try { o.put(k, r.opt(k)); } catch (Exception ignored) {}
             }
             try { o.put("site_id", displaySiteId(r)); } catch (Exception ignored) {} // 显示层修正 bilibili
-            String fn = recFileName(r);
-            File f = new File(dlDir, fn);
             try {
-                o.put("file", fn);
+                o.put("file", row.fn);
                 o.put("conflict", r.optBoolean("conflict", false)); // M1: 同名另存标记
                 // build 148 (OPT-08): 同一条记录原先对 f.isFile() 调 3 次，这里只算一次复用
-                boolean exists = f.isFile();
-                o.put("downloaded", exists);
-                o.put("size", exists ? f.length() : 0);
+                o.put("downloaded", row.exists);
+                o.put("size", row.exists ? row.size : 0);
                 // P2-5: 完整性未验证（partial）与 /api/files 同口径透出，供收藏页置灰按钮
-                o.put("partial", exists && partialNames.contains(fn));
+                o.put("partial", row.exists && partialNames.contains(row.fn));
             } catch (Exception ignored) {}
             out.put(o);
         }
