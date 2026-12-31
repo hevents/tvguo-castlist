@@ -74,11 +74,14 @@ public final class ResumeMeta {
             if (tmp.renameTo(dst)) return;
             // rename 失败（极少见）：直写目标，损坏风险由 read 的容错兜底
             java.io.FileInputStream in = new java.io.FileInputStream(tmp);
-            fos = new FileOutputStream(dst, false);
-            byte[] b = new byte[4096];
-            int n;
-            while ((n = in.read(b)) > 0) fos.write(b, 0, n);
-            in.close();
+            try { // build 161：异常时也关闭输入流（只读句柄不泄漏）
+                fos = new FileOutputStream(dst, false);
+                byte[] b = new byte[4096];
+                int n;
+                while ((n = in.read(b)) > 0) fos.write(b, 0, n);
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+            }
         } catch (Exception ignored) {
         } finally {
             if (fos != null) try { fos.close(); } catch (Exception ignored) {}

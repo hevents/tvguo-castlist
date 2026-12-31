@@ -14,7 +14,10 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 const ws = fs.readFileSync(path.join(root, 'apk_project/src/com/tvguo/castlist/WebServer.java'), 'utf8');
 const repoRoot = path.join(root, 'github_release/tvguo-castlist');
-const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+// build 161（v37 F-7）：发布仓干净检出（根目录即项目根）下没有 github_release/ 嵌套布局，
+// 与 BatchDTest 同款回退：嵌套路径不存在时退回当前根目录的 README.md。
+const repoReadme = path.join(repoRoot, 'README.md');
+const readme = fs.readFileSync(fs.existsSync(repoReadme) ? repoReadme : path.join(root, 'README.md'), 'utf8');
 const batchD = fs.readFileSync(path.join(__dirname, 'BatchDTest.js'), 'utf8');
 
 let pass = 0, fail = 0;
@@ -29,7 +32,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 160', /private static final String BUILD_NO = "160";/.test(ws));
+ok('BUILD_NO = 161', /private static final String BUILD_NO = "161";/.test(ws));
 
 // ---- P2-04：读循环周期空间守护 ----
 const doHttp = between(ws, 'private long doHttpDownload(String url, File out, long exist, JSONObject j) throws IOException {', 'private long downloadHls(');

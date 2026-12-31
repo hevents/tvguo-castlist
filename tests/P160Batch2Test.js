@@ -30,7 +30,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 160', /private static final String BUILD_NO = "160";/.test(ws));
+ok('BUILD_NO = 161', /private static final String BUILD_NO = "161";/.test(ws));
 
 // 区段
 const prog = between(ws, 'private long downloadProgressive(String url, File out, JSONObject job) throws IOException {', 'private long probeContentLength(');
@@ -96,11 +96,12 @@ ok('P1-01: 绑定旧断点实体（If-Range + ETag 变化检查生效）',
 ok('P1-01: 「已下满」捷径先核实体前缀（R03：不再只信 HEAD）',
   /if \(verifyEntityPrefix\(url, out, remoteLen, job\)\) \{/.test(prog)
   && /already complete \(entity verified\): /.test(prog));
-ok('P1-01: verifyEntityPrefix 拉 16 字节前缀逐字节比对 + If-Range + Content-Range 总长',
+ok('P1-01: verifyEntityPrefix 拉 64KB 前缀逐字节比对 + If-Range + Content-Range 起点/总长（build 161 F-6① 强化）',
   /private boolean verifyEntityPrefix\(String url, File out, long remoteLen, JSONObject job\) \{/.test(ws)
-  && /c\.setRequestProperty\("Range", "bytes=0-15"\);/.test(ws)
+  && /c\.setRequestProperty\("Range", "bytes=0-" \+ \(SAMPLE - 1\)\);/.test(ws)
   && /c\.setRequestProperty\("If-Range", v\);/.test(ws)
-  && /remote\[i\] != local\[i\]/.test(ws));
+  && /remote\[i\] != local\[i\]/.test(ws)
+  && /if \(code != 206\) \{/.test(ws) && /crParts\[0\] != 0/.test(ws));
 ok('P1-01: 下载启动即写旁路 meta（中断后可核对）',
   /writeResumeMeta\(out, job\); \/\/ build 160（P1-01）/.test(prog.slice(0, prog.indexOf('if (remoteLen <= 0)')))
   || /writeResumeMeta\(out, job\);[\s\S]{0,80}\/\/ v17: 长度探测失败时尽力下载一次/.test(prog));
