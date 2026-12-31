@@ -20,7 +20,7 @@ function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'
 function dt(ms){if(!ms)return '-';var d=new Date(ms);
 return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)+' '
 +('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}
-var mgrSortBy='date',mgrDesc={date:true,name:false,size:true},mgrTimer=null,mgrSig='',mgrReady=false,mgrFirst=true,mgrPending=false,mgrRetryTimer=null;
+var mgrSortBy='date',mgrDesc={date:true,name:false,size:true},mgrTimer=null,mgrSig='',mgrReady=false,mgrFirst=true,mgrPending=false,mgrRetryTimer=null,mgrSeq=0;
 function mgrSort(a){var s=a.getAttribute('data-s');
 if(s===mgrSortBy)mgrDesc[s]=!mgrDesc[s];else mgrSortBy=s;
 mgrSig='';loadMgr();
@@ -29,8 +29,12 @@ var k=ls[i].getAttribute('data-s');ls[i].className=(k===mgrSortBy)?'on':'';
 var sp=ls[i].querySelector('.sdir');if(sp)sp.textContent=mgrDesc[k]?'↓':'↑';}
 return false;}
 function loadMgr(){
+/* build 164（v37 P3-01）：排序键/方向发请求时快照 + 请求序号守卫（同 favorites.html 的 favSeq）——
+   连点排序键时先发的慢响应可能后到，若照旧按「当前」排序键重绘并写 mgrSig，列表顺序与
+   工具栏高亮会错位直到下次刷新。序号过期或已离开本页 → 整段丢弃。 */
+var reqSort=mgrSortBy,reqDesc=mgrDesc[reqSort],mySeq=++mgrSeq;
 fetch('/api/list').then(function(r){return r.json()}).then(function(d){
-if(location.pathname!=='/manage')return;
+if(mySeq!==mgrSeq||location.pathname!=='/manage')return;
 var tb=d.totalBytes||0,ub=d.usedBytes||0;
 var pct=tb>0&&ub>=0?Math.min(100,Math.max(0,Math.floor(ub*100/tb))):0;
 document.getElementById('manageDisk').innerHTML='<b>存储空间</b>　总容量 '+fmt(d.totalBytes)
@@ -39,10 +43,10 @@ document.getElementById('manageDisk').innerHTML='<b>存储空间</b>　总容量
 +'<div class="track"><div class="fill" style="width:'+pct+'%"></div></div>'
 +'<div class="st">已用 '+pct+'% · 总容量为电视果整机存储，下载与系统共用'
 +' · 空间不足时只清理未收藏旧文件</div>';}).catch(function(){});
-fetch('/api/files?sort='+mgrSortBy).then(function(r){return r.json()}).then(function(d){
-if(location.pathname!=='/manage')return;
+fetch('/api/files?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
+if(mySeq!==mgrSeq||location.pathname!=='/manage')return;
 mgrReady=true;if(mgrPending){mgrPending=false;setTimeout(mgrSchedule,0);}
-var srvDesc=(mgrSortBy==='date');if(mgrDesc[mgrSortBy]!==srvDesc)d.reverse();
+var srvDesc=(reqSort==='date');if(reqDesc!==srvDesc)d.reverse();
 var sig=d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
 sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'#'+(y.id!=null?y.id:'-')+'|';}
 if(sig===mgrSig)return;mgrSig=sig;
@@ -76,7 +80,7 @@ window.scrollTo(0,sy);
 document.getElementById('mgrCount').textContent=d.length;
 document.getElementById('mgrSum').textContent=fmt(sum);
 mgrSelSync();
-}).catch(function(){mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
+}).catch(function(){if(mySeq!==mgrSeq)return;mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
 var me=document.getElementById('mgrList');
 if(me&&!me.querySelector('.clip,.empty'))me.innerHTML='<p class="st">加载失败，正在重试…</p>';
 if(mgrRetryTimer)clearTimeout(mgrRetryTimer);
@@ -119,7 +123,7 @@ function pre(){
     if(db)db.textContent='⏳ 删除中 '+j+'/'+bs.length+'…';
     fetch('/api/deletebatchfull?names='+b.join('|')+'&sig='+encodeURIComponent(pv.sig))
     .then(function(r){return r.json()}).then(function(x){
-      if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉 */endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
+      if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉；build 164（v37 P3-04）：此时 j 已自增（当前失败批也算未执行），剩余应为 bs.length-j+1 */endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j+1)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
       done+=x.deletedFiles||0;fail+=x.failedFiles||0;recs2+=x.deletedRecords||0;
       if(!x.ok&&x.msg)showToast(x.msg,'err');
       step();
@@ -169,6 +173,8 @@ if(!j.ok)showToast(j.msg||(on?'取消收藏失败':'标记收藏失败'),'err');
 function mgrSchedule(){if(mgrFirst){mgrFirst=false;return;}
 if(!mgrReady){mgrPending=true;return;}if(mgrTimer)clearTimeout(mgrTimer);
 mgrTimer=setTimeout(function(){mgrTimer=null;loadMgr();},600);}
+/* build 164（v37 P3-01）：离开页面即作废在途请求（pagehide 递增序号，之后落地的旧响应直接丢弃） */
+window.addEventListener('pagehide',function(){mgrSeq++;});
 var mgrEs=new EventSource('/api/events?light=1');mgrEs.addEventListener('update',mgrSchedule);
 loadMgr();
 </script>

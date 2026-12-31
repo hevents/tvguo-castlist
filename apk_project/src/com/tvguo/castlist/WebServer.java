@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "163"; // build 163 = v37 批次 C（P1-06 脚本截断保留冲突号 (n) + 本地唯一目标名分配 / P1-09 脚本全链 -LiteralPath + .part 转正 Move-Part 校验）；build 162 = v37 批次 B（P1-05 批删签名 v2 绑 uuid+可删集合 / P2-13 级联排 lan_only / P2-02 allocFileName 查磁盘 / P2-03 Store.save 16MB 上限 / P2-11 /api/delete 清 jobs + 已保存须有文件）；build 161 = v37 批次 A 热修（F-5 + F-6①~③ + F-7）；build 160 = v37 批次2（P1-02 Content-Range 总长解析互校 + P1-03 HLS 空片断言 + P1-01 断点实体旁路 meta 绑定 + P2-10 m3u8 跳转后按最终地址解析 + P2-05 Poller 按已存记录补全元数据）；build 159 = v37 批次1收尾（P2-04/F-1/F-2/P2-12/P3-05）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
+    private static final String BUILD_NO = "164"; // build 164 = v37 批次 D（P2-09 批删 500 上限按显示顺序 / P3-01 manage.html 请求序号守卫 / P3-02 进度轮询失败退避重试 / P3-03 搜索串补 #编号 / P3-04 批删 409 剩余批次数修正）；build 163 = v37 批次 C（P1-06 脚本截断保留冲突号 (n) + 本地唯一目标名分配 / P1-09 脚本全链 -LiteralPath + .part 转正 Move-Part 校验）；build 162 = v37 批次 B（P1-05 批删签名 v2 绑 uuid+可删集合 / P2-13 级联排 lan_only / P2-02 allocFileName 查磁盘 / P2-03 Store.save 16MB 上限 / P2-11 /api/delete 清 jobs + 已保存须有文件）；build 161 = v37 批次 A 热修（F-5 + F-6①~③ + F-7）；build 160 = v37 批次2（P1-02 Content-Range 总长解析互校 + P1-03 HLS 空片断言 + P1-01 断点实体旁路 meta 绑定 + P2-10 m3u8 跳转后按最终地址解析 + P2-05 Poller 按已存记录补全元数据）；build 159 = v37 批次1收尾（P2-04/F-1/F-2/P2-12/P3-05）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -4923,8 +4923,10 @@ public class WebServer implements Runnable {
                             + "\" onclick=\"return favToggle(this)\" title=\"收藏的视频不会被自动清理\">"
                             + (faved ? "★ 已收藏" : "☆ 收藏") + "</a>";
                 }
+                // build 164（v37 P3-03）：检索串补「#编号」——卡片上显示的是「#123」，手机端
+                // SearchFilter.haystack 也带 #编号，网页端原先只拼裸 id，搜「#123」不命中。
                 String searchText = esc(rawTitle + " " + r.optString("site_id", "") + " "
-                        + r.optString("record_date", "") + " " + id);
+                        + r.optString("record_date", "") + " " + id + " #" + id);
                 // build 137: 卡片带 data-dl（是否有对应文件）与 data-id —— 前端据此做
                 // 「已下载 / 未下载」筛选与勾选。只有**没有对应文件**的记录才给勾选框：
                 // 批量删除只清理「没视频的列表项」，绝不牵扯任何已下载的视频。

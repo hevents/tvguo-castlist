@@ -26,7 +26,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 163', /private static final String BUILD_NO = "163";/.test(ws));
+ok('BUILD_NO = 164', /private static final String BUILD_NO = "164";/.test(ws));
 ok('SpaceGuard 类存在（canReach / shortfall）', /public static boolean canReach\(/.test(sg) && /public static long shortfall\(/.test(sg));
 
 // ---- P0-01：ensureSpace 先算可回收，再决定要不要删 ----
