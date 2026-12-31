@@ -26,7 +26,7 @@
 - 单测全量：JVM 9 套 231 + Node 12 套 223 = **454 项 0 失败**（新增 `P159Batch1Test` 22 项；`P157`/`P158` 断言随 4 参签名与函数体加长同步更新，27/27 与 17/17）。
 - 发布仓干净目录 `node tests/BatchDTest.js` **31/31**（P2-12 实测闭环）。
 - 工作区与发布仓 `build_all.sh` 均 RELEASE_OK、内嵌手机包哈希一致；发布仓本地 APK 由 build 157 刷新为 **build 159**（119 观察 F-4 闭环），dex 实测含 `build 159` 徽标与 F-2 新日志串 `space cleanup canceled mid-way`。
-- 真机部署：设备盘 98% 满（1.28GB 可用低于固件安装会话阈值，`adb install` 报 `Requested internal only, but not enough space`；`pm trim-caches` 仅再腾约 225MB）——待设备腾出空间后部署验证。
+- 真机部署：首次尝试被设备磁盘 98% 满阻塞（`adb install` 报 `Requested internal only, but not enough space`，`pm trim-caches` 仅再腾约 225MB）；用户删除重复份《兵变疑云 (2)》（6.15GB）腾出空间后**部署成功并验收通过**：徽标 `build 159`、`?v=159`、`/api/jobs|files|stat|favorites` 全 200、jobs 随重启清空、进程存活、logcat 零 error。
 
 ## 未发版（build 158，v37 评审 P0-01 / P0-02 整改）
 
