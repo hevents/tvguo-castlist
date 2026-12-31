@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "161"; // build 161 = v37 批次 A 热修（F-5 直连 media playlist 跳转基址 + F-6① verifyEntityPrefix 64KB/非206判失败 + F-6② meta.len×crTotal 交叉核对 + F-6③ cleanupPartFiles 成对清 .rmeta）；build 160 = v37 批次2（P1-02 Content-Range 总长解析互校 + P1-03 HLS 空片断言 + P1-01 断点实体旁路 meta 绑定 + P2-10 m3u8 跳转后按最终地址解析 + P2-05 Poller 按已存记录补全元数据）；build 159 = v37 批次1收尾（P2-04/F-1/F-2/P2-12/P3-05）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
+    private static final String BUILD_NO = "162"; // build 162 = v37 批次 B（P1-05 批删签名 v2 绑 uuid+可删集合 / P2-13 级联排 lan_only / P2-02 allocFileName 查磁盘 / P2-03 Store.save 16MB 上限 / P2-11 /api/delete 清 jobs + 已保存须有文件）；build 161 = v37 批次 A 热修（F-5 + F-6①~③ + F-7）；build 160 = v37 批次2（P1-02 Content-Range 总长解析互校 + P1-03 HLS 空片断言 + P1-01 断点实体旁路 meta 绑定 + P2-10 m3u8 跳转后按最终地址解析 + P2-05 Poller 按已存记录补全元数据）；build 159 = v37 批次1收尾（P2-04/F-1/F-2/P2-12/P3-05）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -1502,7 +1502,9 @@ public class WebServer implements Runnable {
                 if (String.valueOf(r.optInt("id")).equals(id)) continue;
                 taken.add(recFileName(r));
             }
-            if (!taken.contains(base)) {
+            // build 162（v37 P2-02）：首次分配同样查磁盘——无索引的孤儿同名文件（旧版本遗留 / 索引重建）
+            // 不再被直接覆盖；已被占用的名字在「记录占用 ∪ 磁盘存在」下统一走同一套 (n) 序号。
+            if (!taken.contains(base) && !new File(dlDir, base).exists()) {
                 cand = base;
                 conflict = false;
             } else {
@@ -1647,6 +1649,9 @@ public class WebServer implements Runnable {
         for (int i = 0; i < all.length(); i++) {
             JSONObject r = all.optJSONObject(i);
             if (r == null) continue;
+            // build 162（v37 P2-13）：局域网投屏（lan_only）记录没有自己的文件，recFileName 只是
+            // 按标题回退出的同名猜测——绝不能因「同名」把它卷进级联删除（否则会跟着删掉别人的视频）。
+            if (r.optBoolean("lan_only", false)) continue;
             if (fn.equals(recFileName(r))) {
                 ids.add(String.valueOf(r.optInt("id")));
                 if (titlesOut != null) {
@@ -1682,6 +1687,80 @@ public class WebServer implements Runnable {
         return new JSONArray(sorted).toString() + "|" + cascadeSig(ids);
     }
 
+    /** build 162（v37 P1-05）：SHA-256 摘要前 16 位十六进制（签名用途，定长、稳定）。 */
+    private static String sha16(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest((s == null ? "" : s).getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++) {
+                int b = d[i] & 0xff;
+                sb.append(Character.forDigit((b >> 4) & 0xf, 16)).append(Character.forDigit(b & 0xf, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "0000000000000000";
+        }
+    }
+
+    /**
+     * build 162（v37 P1-05）：记录批删签名 v2 —— 同时绑定「所选集合」与「实际可删集合」：
+     *   v2:&lt;foundHash&gt;:&lt;delIdsCsv&gt;
+     *  - foundHash = 排序后每条「id:uuid」的摘要（身份绑定：记录消失 / uuid 变化 / id 被复用都算变化）；
+     *  - delIdsCsv = 预览时实际可删（deletable）的 id 列表（升序逗号分隔，定长可控）。
+     * 旧签名 cascadeSig(found) 只拼 id：预览后某记录的文件被删 → del 变大而签名不变 → 多删；
+     * 删最大 id 后重启 id 被复用 → 旧签名命中新记录 → 误删（D07）。
+     * 客户端（index.html / 手机 MainActivity）只把预览返回的 sig 原样回传，签名格式对其不透明。
+     */
+    private String recordBatchSig(List<String> found, List<String> del) {
+        List<String> f = new ArrayList<String>(found);
+        Collections.sort(f);
+        StringBuilder fh = new StringBuilder();
+        for (int i = 0; i < f.size(); i++) {
+            String id = f.get(i);
+            JSONObject r = store.find(id);
+            if (i > 0) fh.append('\n');
+            fh.append(id).append(':').append(r == null ? "" : r.optString("uuid", ""));
+        }
+        List<String> d = new ArrayList<String>(del);
+        Collections.sort(d);
+        StringBuilder dh = new StringBuilder();
+        for (int i = 0; i < d.size(); i++) {
+            if (i > 0) dh.append(',');
+            dh.append(d.get(i));
+        }
+        return "v2:" + sha16(fh.toString()) + ":" + dh.toString();
+    }
+
+    /**
+     * build 162（v37 P1-05）：校验 v2 批删签名（expectSig=预览返回，curSig=提交时按当前状态重算）。
+     *  - 所选集合身份（id+uuid）必须与预览完全一致 → 否则 409（含 id 复用 / uuid 变化 / 记录消失）；
+     *  - 当前可删集合必须是预览可删集合的子集：缩小（期间有记录的文件下好了）→ 自动跳过；
+     *    变大或成员互换（预览时无文件的记录此刻可删）→ 409，绝不多删。
+     * @return 0=通过（按当前 del 删除）；非 0=需 409
+     */
+    private static int checkRecordBatchSig(String expectSig, String curSig) {
+        if (expectSig == null || curSig == null || !expectSig.startsWith("v2:") || !curSig.startsWith("v2:")) return 1;
+        String rest = expectSig.substring(3);
+        int sep = rest.indexOf(':');
+        if (sep <= 0) return 1;
+        String pFound = rest.substring(0, sep);
+        String pDelCsv = rest.substring(sep + 1);
+        String prefix = "v2:" + pFound + ":";
+        if (!curSig.startsWith(prefix)) return 1; // 所选集合身份已变
+        Set<String> pDel = new HashSet<String>();
+        if (!pDelCsv.isEmpty()) {
+            for (String x : pDelCsv.split(",")) if (!x.isEmpty()) pDel.add(x);
+        }
+        String curDelCsv = curSig.substring(prefix.length());
+        if (!curDelCsv.isEmpty()) {
+            for (String x : curDelCsv.split(",")) {
+                if (!x.isEmpty() && !pDel.contains(x)) return 1; // 可删集合变大 / 换成员 → 拒绝
+            }
+        }
+        return 0;
+    }
+
     /** build 86: 解析 names=urlEncode(a)|urlEncode(b)…，逐项只解码一次（HHZ.3 D1），
      *  过滤空名/路径穿越/临时文件/重复项。 */
     private static List<String> parseDeleteNames(String raw) {
@@ -1701,6 +1780,12 @@ public class WebServer implements Runnable {
     /** build 86: 管理页单删的公共落盘逻辑——先删记录（一次 save），成功后才删文件。
      *  ids 为空表示纯文件（手工拷入 / WebDAV 写入，没有对应投屏记录），只删文件。 */
     private JSONObject performCascadeDelete(List<String> ids, String fn, JSONArray titles) {
+        return performCascadeDelete(ids, fn, titles, false);
+    }
+
+    /** build 162（v37 P2-13）：skipFile=true 用于「只删记录、不碰文件」的场景——删除局域网投屏
+     *  （lan_only）记录时，fn 只是按标题回退出的同名猜测，可能正好撞上别人的成品文件。 */
+    private JSONObject performCascadeDelete(List<String> ids, String fn, JSONArray titles, boolean skipFile) {
         JSONObject out = new JSONObject();
         // v20 P2-2b: 先取消在途下载，线程退出后才删记录/文件（否则线程继续写已 unlink 的 inode）
         for (String rid : ids) cancelJob(rid);
@@ -1709,10 +1794,15 @@ public class WebServer implements Runnable {
         boolean fileDeleted = false;
         if (recordCommitted) {
             for (String rid : ids) jobs.remove(rid);
-            File f = new File(dlDir, new File(fn).getName());
-            fileDeleted = !f.exists() || (f.isFile() && f.delete());
-            cleanupPartFiles(fn);
-            if (fileDeleted) clearPartial(fn); // build 159（119 核查 F-1）：删除失败不清标记，未验证成品不能被洗白
+            if (skipFile) {
+                // build 162（v37 P2-13）：文件、残片、完整性标记一概不碰
+                fileDeleted = true;
+            } else {
+                File f = new File(dlDir, new File(fn).getName());
+                fileDeleted = !f.exists() || (f.isFile() && f.delete());
+                cleanupPartFiles(fn);
+                if (fileDeleted) clearPartial(fn); // build 159（119 核查 F-1）：删除失败不清标记，未验证成品不能被洗白
+            }
         }
         String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
                 : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
@@ -2773,7 +2863,23 @@ public class WebServer implements Runnable {
                 File f = new File(dlDir, fn); // getName 防路径穿越
                 boolean ok = f.exists() && f.isFile() && f.delete();
                 if (ok) clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
-                sendJson("{\"ok\":" + ok + "}");
+                int clearedJobs = 0;
+                if (ok) {
+                    // build 162（v37 P2-11）：成品删了，任务状态不能还停在「已保存」——
+                    // 指向该文件的非在途任务一并移除（旧实现只删文件不动 jobs，/api/jobs 仍报 done）
+                    JSONArray all = store.all();
+                    for (int i = 0; i < all.length(); i++) {
+                        JSONObject r = all.optJSONObject(i);
+                        if (r == null) continue;
+                        if (!fn.equals(recFileName(r))) continue;
+                        String rid = String.valueOf(r.optInt("id"));
+                        JSONObject jb = jobs.get(rid);
+                        if (jb != null && !"downloading".equals(jobStatus(jb))) {
+                            if (jobs.remove(rid) != null) clearedJobs++;
+                        }
+                    }
+                }
+                sendJson("{\"ok\":" + ok + ",\"clearedJobs\":" + clearedJobs + "}");
 
             } else if (path.equals("/api/deletepreview")) {
                 // A02 安全网：删除前预览连带范围。支持两种入口：
@@ -2784,6 +2890,7 @@ public class WebServer implements Runnable {
                 String fn;
                 List<String> ids;
                 JSONArray titles = new JSONArray();
+                boolean lanOnlyTarget = false;
                 if (!id.isEmpty()) {
                     JSONObject rec = store.find(id);
                     if (rec == null) {
@@ -2791,7 +2898,16 @@ public class WebServer implements Runnable {
                         return;
                     }
                     fn = recFileName(rec);
-                    ids = collectCascadeIds(fn, titles);
+                    if (rec.optBoolean("lan_only", false)) {
+                        // build 162（v37 P2-13）：局域网记录只删它自己——级联范围不收集同名记录、
+                        // 不碰同名文件（recFileName 只是按标题回退的猜测，可能撞上别人的成品）
+                        lanOnlyTarget = true;
+                        ids = new ArrayList<String>();
+                        ids.add(id);
+                        try { titles.put(rec.optString("title", "")); } catch (Exception ignored) {}
+                    } else {
+                        ids = collectCascadeIds(fn, titles);
+                    }
                 } else if (!name.isEmpty()) {
                     fn = new File(name).getName();
                     if (isTransientFile(fn)) {
@@ -2810,7 +2926,7 @@ public class WebServer implements Runnable {
                         + ",\"cascadeTitles\":" + titles.toString()
                         + ",\"sig\":" + JSONObject.quote(sig)
                         + ",\"file\":" + JSONObject.quote(fn)
-                        + ",\"fileExists\":" + pf.exists() + "}");
+                        + ",\"fileExists\":" + (lanOnlyTarget ? false : pf.exists()) + "}");
 
             } else if (path.equals("/api/deletefull")) {
                 // v31: 完整删除（级联）—— 支持两种入口：
@@ -2835,8 +2951,17 @@ public class WebServer implements Runnable {
                                 + "\"msg\":\"列表已更新，请刷新后重试（避免误删新视频）\"}");
                         return;
                     }
+                    boolean lanOnlyRec = rec.optBoolean("lan_only", false);
                     fn = recFileName(rec);
-                    ids = collectCascadeIds(fn, cascadeTitles);
+                    if (lanOnlyRec) {
+                        // build 162（v37 P2-13）：局域网记录只删记录本身，不碰任何文件（skipFile），
+                        // 与 /api/deletepreview 的 id 分支同口径（ids=[id]，sig=cascadeSig([id])）
+                        ids = new ArrayList<String>();
+                        ids.add(id);
+                        try { cascadeTitles.put(rec.optString("title", "")); } catch (Exception ignored) {}
+                    } else {
+                        ids = collectCascadeIds(fn, cascadeTitles);
+                    }
                     // v10: sig 强制校验——TV 网页与手机 1.5 均带 sig；旧手机包（<1.5）会 409，需升级
                     String expectSig = param(query, "sig");
                     if (expectSig.isEmpty() || !expectSig.equals(cascadeSig(ids))) {
@@ -2844,7 +2969,7 @@ public class WebServer implements Runnable {
                                 + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
                         return;
                     }
-                    sendJson(performCascadeDelete(ids, fn, cascadeTitles).toString());
+                    sendJson(performCascadeDelete(ids, fn, cascadeTitles, lanOnlyRec).toString());
                 } else if (!name.isEmpty()) {
                     fn = new File(name).getName();
                     if (isTransientFile(fn)) {
@@ -3015,9 +3140,9 @@ public class WebServer implements Runnable {
                     }
                 }
                 List<String> del = RecordBatch.deletable(found, withFile);
-                // sig 绑定「用户勾选的记录集合」：预览后集合变了 → 409；
-                // 若某条在这期间刚好下载完成 → 提交时自动跳过（保守，不会误删文件）。
-                String sig = cascadeSig(found);
+                // build 162（v37 P1-05）：sig 改为 v2 —— 绑「所选集合的 id+uuid」+「实际可删集合」：
+                // 预览后集合身份变了 / 可删集合变大 → 409；某条在这期间刚好下载完成（可删变小）→ 自动跳过。
+                String sig = recordBatchSig(found, del);
                 if (path.equals("/api/recordbatchpreview")) {
                     sendJson("{\"ok\":true,\"count\":" + del.size()
                             + ",\"titles\":" + titles.toString()
@@ -3028,7 +3153,7 @@ public class WebServer implements Runnable {
                     return;
                 }
                 String expectSig = param(query, "sig");
-                if (expectSig.isEmpty() || !expectSig.equals(sig)) {
+                if (expectSig.isEmpty() || checkRecordBatchSig(expectSig, sig) != 0) {
                     sendJson("{\"ok\":false,\"code\":409,\"needRefresh\":true,"
                             + "\"msg\":\"删除范围已变化，请重新确认后再删除\"}");
                     return;
@@ -4748,9 +4873,11 @@ public class WebServer implements Runnable {
                             + "\" onclick=\"return dlStart(this)\">↻ 重试补全</a> "
                             + "<span class=\"st\">" + esc(pmsg) + "</span>";
                     state = "部分下载 · 完整性未验证 · " + fmtSize(size);
-                } else if ("done".equals(st) || hasFile) {
-                    String fn = "done".equals(st) ? job.optString("file", "") : savedName;
-                    long size = "done".equals(st) ? job.optLong("size") : savedLen;
+                } else if (hasFile) {
+                    // build 162（v37 P2-11）：「已保存」必须同时有文件在盘上——旧实现只看 status=done，
+                    // 成品被 /api/delete 删掉后列表仍显示「已保存·可播放」（点开 404）；无文件时落到下方「未下载」可重下。
+                    String fn = savedName;
+                    long size = savedLen;
                     actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
                             + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
                             + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "

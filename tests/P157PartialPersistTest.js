@@ -77,7 +77,7 @@ ok('管理页 partial 集合 = scan.partialMarkers ∪ jobPartialFileNames()',
 ok('管理页分支按「job=partial 或 磁盘标记命中」进入 partial 状态',
   /"partial"\.equals\(st\) \|\| \(hasFile && partialNames\.contains\(savedName\)\)/.test(listBody));
 ok('管理页 partial 分支不再给播放/下载按钮，只留重试补全',
-  !/电脑播放/.test(listBody.slice(listBody.indexOf('"partial".equals(st) || (hasFile'), listBody.indexOf('} else if ("done".equals(st) || hasFile)')))
+  !/电脑播放/.test(listBody.slice(listBody.indexOf('"partial".equals(st) || (hasFile'), listBody.indexOf('} else if (hasFile)')))
   && /重试补全/.test(listBody));
 ok('partialFileNames() 合并磁盘标记', /if \(!PartialMark\.isMarker\(n\)\) continue;/.test(fnBody('private Set<String> partialFileNames()', 900)));
 ok('scanDlDir 采集 partialMarkers', /s\.partialMarkers\.add\(PartialMark\.fileNameOf\(n\)\);/.test(ws));

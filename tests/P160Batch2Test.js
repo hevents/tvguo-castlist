@@ -30,7 +30,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 161', /private static final String BUILD_NO = "161";/.test(ws));
+ok('BUILD_NO = 162', /private static final String BUILD_NO = "162";/.test(ws));
 
 // 区段
 const prog = between(ws, 'private long downloadProgressive(String url, File out, JSONObject job) throws IOException {', 'private long probeContentLength(');
