@@ -30,7 +30,7 @@ function fnBody(marker, span) {
   return ws.slice(i, i + (span || 2500));
 }
 
-ok('BUILD_NO = 157', /private static final String BUILD_NO = "157";/.test(ws));
+ok('BUILD_NO 数字型且 >= 157', (function(){ var m = /private static final String BUILD_NO = "(\d+)";/.exec(ws); return m && parseInt(m[1], 10) >= 157; })());
 
 // ---- 1) 命名规则类存在且被使用 ----
 ok('PartialMark 类存在（SUFFIX=.partial）', /public static final String SUFFIX = "\.partial"/.test(pm));

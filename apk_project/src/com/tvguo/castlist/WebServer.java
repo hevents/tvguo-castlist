@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "157"; // build 157 = v37 评审 P1-07（完整性未验证状态落盘：<file>.partial 旁路标记，重启后仍拦截播放/下载）；build 156 = v35 复审 F12-R（收藏页旧排序响应后到不覆盖新排序，请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
+    private static final String BUILD_NO = "158"; // build 158 = v37 评审 P0-01/P0-02（空间不足时不再先删后判；取消为终态、不再重试/清理）；build 157 = v37 P1-07（完整性标记落盘）+ P1-08（仓库构建链）；build 156 = v35 复审 F12-R（收藏页排序请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -986,9 +986,13 @@ public class WebServer implements Runnable {
         int retry = 0;
         long total = exist;
         while (total < remoteLen) {
+            // build 158（v37 P0-02）：取消是终态——命中即退出，不再当普通断流重试
+            // （旧实现把「任务已取消」当可重试异常：最多 30 轮，每轮重新建连、再次 ensureSpace 清理，C02）。
+            if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
             try {
                 total = doHttpDownload(url, out, total, job);
             } catch (Exception e) {
+                if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
                 // 复审 P2-3(v3): 不可重试错误（4xx/非媒体）立即失败，不写 retrying、不等 45 秒。
                 if (e instanceof PermanentDownloadException) {
                     if (job != null) jobPut(job, "retrying", false);
@@ -1018,6 +1022,7 @@ public class WebServer implements Runnable {
             continue;
         }
         if (job != null) { jobPut(job, "retrying", false); }
+        if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）"); // build 158 P0-02：取消后不删残片、不重下
         if (total < 0) {
                 // 探测失准收到 416：删残片整文件重下一次
                 Log.w("CastList", "416 fallback: delete and redownload whole file");
@@ -1091,6 +1096,8 @@ public class WebServer implements Runnable {
      * build 148 (OPT-13): 删除未使用的无 job 重载 probeContentLength(url) / doHttpDownload(url,out,exist)。
      */
     private long doHttpDownload(String url, File out, long exist, JSONObject j) throws IOException {
+        // build 158（v37 P0-02）：取消是终态——已取消的任务不再发新请求（旧实现只在读循环查，入口不查）
+        if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
@@ -1181,6 +1188,10 @@ public class WebServer implements Runnable {
             // A03: restart 时从 0 开始写独立临时文件，旧成品一个字节都不动
             long base = restart ? 0 : exist;
             File target = restart ? new File(out.getPath() + ".restart") : out;
+            // build 158（v37 P0-02）：等响应头期间可能已被取消（删记录 / 删批次）——进入清理前必须复核。
+            // 旧实现：线程卡在 getResponseCode()，响应一到就继续 ensureSpace 删旧片，
+            // 记录早已删掉也照删不误（C01）。取消在这里直接退出，一个文件都不碰。
+            if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");
             if (!ensureSpace(need, target)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载");
 
             // v17: 用 try-finally 保证中断时也 flush+close，残留字节完整落盘供下次续传
@@ -1827,13 +1838,13 @@ public class WebServer implements Runnable {
         // VOD 的 m3u8 不再被一律当成无限流。
         if (job != null) { try { jobPut(job, "live", liveSnapshot); } catch (Exception ignored) {} }
 
-        // v26 P3-1: 原实现按「分片数 × 2MB」预检——2 小时低码率片会预留 3.6GB，与真实体积无关；
-        // 空间不足时 ensureSpace 会删掉最旧的未收藏文件并级联删历史记录，而历史记录不可恢复
-        // （用户为一次可能失败的下载付出了不可逆代价）。
-        // 改为：首轮只做保守下限预检（最多 512MB），真实需求由首个分片落盘后的实测值复算，
-        // 之后仍由每 5 秒 ensureSpace(0, ...) 的实时守护按真实写入量兜底。
-        long roughNeed = Math.min(segs.size() * 2L * 1024 * 1024, 512L * 1024 * 1024);
-        if (!ensureSpace(roughNeed, out, hlsSpaceTrigger())) throw new IOException("空间不足，已清理旧文件仍不够，无法下载(HLS)");
+        // build 158（v37 P0-01）：旧实现首轮用「分片数×2MB（上限 512MB）」当 required 触发清理——
+        // 256 片的片子实际可能只要 64MB，也会按 512MB 去删旧片（再叠上旧 ensureSpace 的先删后判）。
+        // 现在首轮只守预留线（ensureSpace(0)：低于预留线才清理，可回收不够就一个都不删直接拒）；
+        // 真实「还需多少」交给第 20 片（短流一半）的实测均值外推 ensureSpace(need, ...) 判定，逐 5 秒的
+        // 实时守护（ensureSpace(0, ...)）保持不变。
+        if (!ensureSpace(0, out, hlsSpaceTrigger()))
+            throw new IOException("空间不足（可用空间低于预留线，且可清理空间不够），无法开始 HLS 下载");
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
         // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
         // cleanupPartFiles()/isTransientFile() 都不认（后缀不再是纯数字）。
@@ -1919,6 +1930,7 @@ public class WebServer implements Runnable {
                         break;
                     } catch (IOException e) {
                         lastErr = e;
+                        if (jobCanceled(job)) throw e; // build 158（v37 P0-02）：取消后不再重试本片
                         // 本片已写入的字节必须物理截断并回退文件指针，否则残片会污染输出、
                         // 且下一次写入从错误偏移继续。
                         fos.flush();
@@ -2156,6 +2168,19 @@ public class WebServer implements Runnable {
             // 删除前一刻重新取一次收藏快照：堵住「生成名单 → 实际删除」之间用户刚点收藏的竞态窗口。
             // 取整份快照一次（O(记录数)）而非逐文件 isFavoriteFile()（避免 N×M 性能退化）。
             Set<String> favBeforeDelete = favoriteFileNames();
+            // build 158（v37 P0-01）：删之前先算「可回收上限」。
+            // 旧实现是「先删后判」——删到底仍不够才返回 false，旧片与历史记录已被不可逆删掉却什么也没换来。
+            // 现在：avail + 可回收 仍凑不够 required + reserve → 一个文件都不删，直接拒绝。
+            long reclaimable = 0;
+            for (File f : plain) {
+                if (!favBeforeDelete.contains(f.getName())) reclaimable += f.length();
+            }
+            if (!SpaceGuard.canReach(avail, reclaimable, required, reserve)) {
+                Log.w("CastList", "space refused before any delete: avail=" + avail
+                        + " reclaimable=" + reclaimable + " need=" + required + " reserve=" + reserve
+                        + " shortfall=" + SpaceGuard.shortfall(avail, reclaimable, required, reserve));
+                return false;
+            }
             // v26 P4-4: 先一次性建立「文件名 → 记录 id 列表」映射。
             // 原实现每删一个文件就 store.all() 全量深拷贝一次、再 deleteIds() 一次全量落盘：
             // 清 20 个文件 = 20 次全量序列化 + 20 次全量写盘（每次都 fsync + rename），
