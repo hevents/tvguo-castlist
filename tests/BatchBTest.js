@@ -73,7 +73,7 @@ ok('约束: 版本号已随 v2.7 发版升为 26 / 2.7（手机清单）',
   /android:versionCode="26"/.test(mman) && /android:versionName="2[.]7"/.test(mman));
 
 // ---- BUILD_NO ----
-ok('BUILD_NO = 156', /private static final String BUILD_NO = "156";/.test(ws));
+ok('BUILD_NO = 157', /private static final String BUILD_NO = "157";/.test(ws));
 ok('BUILD_TAG 仍由 BUILD_NO 派生', /private static final String BUILD_TAG = "build " \+ BUILD_NO;/.test(ws));
 
 console.log('---');

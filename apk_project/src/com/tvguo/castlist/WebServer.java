@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "156"; // build 156 = v35 复审 F12-R（收藏页旧排序响应后到不覆盖新排序，请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
+    private static final String BUILD_NO = "157"; // build 157 = v37 评审 P1-07（完整性未验证状态落盘：<file>.partial 旁路标记，重启后仍拦截播放/下载）；build 156 = v35 复审 F12-R（收藏页旧排序响应后到不覆盖新排序，请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -384,6 +384,7 @@ public class WebServer implements Runnable {
                 if (!f.isFile()) continue;
                 String n = f.getName();
                 if (n.endsWith(".old")) continue; // .old 由 recoverOldFiles() 处理，不在这里删
+                if (PartialMark.isMarker(n)) continue; // build 157: 完整性标记不是残片，不能按 24h 回收（否则未验证文件会被"洗白"）
                 if (!isTransientFile(n)) continue; // 精确匹配 .part.<数字> / .restart
                 if (activePartFiles.contains(n)) continue; // 活跃下载任务，绝不动
                 if (f.lastModified() >= cutoff) continue; // 24h 内的可能是刚失败待重试，保留
@@ -451,6 +452,8 @@ public class WebServer implements Runnable {
                     cleanupStaleParts();
                     // v20 P3-4: 回收「正式文件仍在、超 24h」的 .old 备份（删除失败遗留的隐形占盘）
                     cleanupOldBackups();
+                    // build 157（v37 P1-07）：成品已不在的孤儿完整性标记顺手清掉（成品仍在的标记保留）
+                    cleanupOrphanPartialMarkers();
                     Log.i("CastList", "startup migration done (background)");
                 } catch (Exception e) {
                     Log.w("CastList", "startup migration failed: " + e.getMessage());
@@ -518,6 +521,8 @@ public class WebServer implements Runnable {
         if (name == null || name.isEmpty()) return "文件名不能为空";
         File f = new File(dlDir, new File(name).getName()); // getName 防路径穿越
         if (!f.isFile()) return "文件不存在: " + name;
+        // build 157（v37 P1-07）：完整性未验证的文件禁止投到电视（重启后同样拦截）
+        if (isPartialNow(f.getName())) return "文件完整性未验证，已禁用播放（请先在列表点「重试补全」）: " + name;
         String uri = "http://" + localIp() + ":" + PORT + "/file/" + urlEncode(f.getName());
         try {
             soapDlna("SetAVTransportURI",
@@ -545,6 +550,11 @@ public class WebServer implements Runnable {
             String title = r.optString("title", "");
             if (title.isEmpty() || "(无标题)".equals(title)) continue;
             String fn = recFileName(r); // M1: 用记录实际文件名，不再按标题反推
+            // build 157（v37 P1-07）：完整性未验证的成品（含重启后靠磁盘标记恢复的）跳过，继续找更早的完整文件
+            if (isPartialNow(fn)) {
+                Log.i("CastList", "auto resume skip partial: " + fn);
+                continue;
+            }
             File f = new File(dlDir, fn);
             // 小于 100KB 的多半是下载中断的残片，跳过
             if (f.isFile() && f.length() > 100L * 1024) {
@@ -742,6 +752,9 @@ public class WebServer implements Runnable {
                             publishFile(out, finalOut);
                             // v21 P3-4: 发布后最终校验，关闭「检查通过 → 发布」与删除记录之间的 TOCTOU
                             if (discardIfOrphaned(id, j, finalOut)) return;
+                            // build 157（v37 P1-07）：HLS 逐片下载成功即视为已通过校验——
+                            // 清掉旧的「完整性未验证」旁路标记（重下成功后不再被拦截）。
+                            clearPartial(fname);
                             // build 155: HLS 时长回填——downloadHls 从 media playlist 的 #EXTINF 累加得出
                             // （直播快照不回填，先不管）。与 mp4 流程同一闸门：只补缺失/为 0 的时长，
                             // 已有准确时长的不动；解析失败（null）保持原时长不变，绝不写坏数据。
@@ -812,6 +825,9 @@ public class WebServer implements Runnable {
                         // 前端据此给出「重试」入口，不改下载/发布判定链路。
                         JSONObject jsnap = jobSnapshot(j);
                         boolean lenUnknown = jsnap != null && jsnap.optBoolean("lenUnknown", false);
+                        // build 157（v37 P1-07）：未通过校验 → 落盘旁路标记 <file>.partial（重启后仍按 partial 拦截）；
+                        // 校验通过 → 清掉旧标记。此处是唯一会清标记的下载完成点，失败/取消分支都不清。
+                        if (lenUnknown) markPartial(fname); else clearPartial(fname);
                         JSONObject done = new JSONObject();
                         done.put("status", lenUnknown ? "partial" : "done");
                         done.put("file", fname);
@@ -880,6 +896,7 @@ public class WebServer implements Runnable {
         if (finalOut.exists() && !finalOut.delete()) {
             Log.w("CastList", "orphan published file delete failed: " + finalOut.getName());
         }
+        clearPartial(finalOut.getName()); // build 157: 孤儿成品都删了，别留孤儿标记
         jobs.remove(id);
         Log.w("CastList", "record gone / canceled after publish, orphan removed: #" + id
                 + " " + finalOut.getName());
@@ -1517,6 +1534,7 @@ public class WebServer implements Runnable {
             File f = new File(dlDir, new File(fn).getName());
             fileDeleted = !f.exists() || (f.isFile() && f.delete());
             cleanupPartFiles(fn);
+            clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
         }
         String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
                 : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
@@ -1547,6 +1565,7 @@ public class WebServer implements Runnable {
                 boolean ok = !f.exists() || (f.isFile() && f.delete());
                 if (ok) fileOk++; else fileFail++;
                 cleanupPartFiles(fn);
+                clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
             }
         } else {
             fileFail = names.size();
@@ -1639,6 +1658,7 @@ public class WebServer implements Runnable {
      */
     private static boolean isTransientFile(String name) {
         if (name == null || name.isEmpty()) return false;
+        if (PartialMark.isMarker(name)) return true; // build 157 (v37 P1-07): 完整性未验证旁路标记对列表/WebDAV/统计不可见
         if (name.endsWith(".old")) return true;
         int idx = name.lastIndexOf(".part.");
         if (idx < 0) return false;
@@ -2114,6 +2134,7 @@ public class WebServer implements Runnable {
             long now = System.currentTimeMillis();
             for (File f : fs) {
                 if (!f.isFile()) continue;
+                if (PartialMark.isMarker(f.getName())) continue; // build 157: 完整性标记绝不清理（只能随成品删或由 done 清），否则未验证文件会被"洗白"
                 if (!excludePath.isEmpty() && f.getAbsolutePath().equals(excludePath)) continue;
                 if (protectedFinal.contains(f.getName())) continue; // P2-4A: 保护在途正式文件
                 if (isTransientFile(f.getName())) {
@@ -2163,6 +2184,7 @@ public class WebServer implements Runnable {
                 long sz = f.length();
                 if (f.delete()) {
                     avail += sz;
+                    clearPartial(f.getName()); // build 157 (v37 P1-07): 成品被清理，完整性标记跟着删（不留孤儿）
                     // v21: 删文件连记录一起删——历史条数随清理真实下降（用户口径：删了就是删了）。
                     // 提醒方式 = 历史计数即时下降 + 条目从列表消失（页面 SSE 指纹变化自动重绘）。
                     List<String> ids = idsByFile.get(f.getName());
@@ -2445,6 +2467,7 @@ public class WebServer implements Runnable {
                 }
                 File f = new File(dlDir, fn); // getName 防路径穿越
                 boolean ok = f.exists() && f.isFile() && f.delete();
+                if (ok) clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
                 sendJson("{\"ok\":" + ok + "}");
 
             } else if (path.equals("/api/deletepreview")) {
@@ -2748,7 +2771,9 @@ public class WebServer implements Runnable {
                         String n = new File(urlDecode(enc)).getName();
                         if (isTransientFile(n)) { fail++; continue; }
                         File f = new File(dlDir, n); // getName 防路径穿越
-                        if (f.exists() && f.isFile() && f.delete()) ok++; else fail++;
+                        boolean del = f.exists() && f.isFile() && f.delete();
+                        if (del) clearPartial(n); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
+                        if (del) ok++; else fail++;
                     }
                 }
                 sendJson("{\"ok\":" + (fail == 0) + ",\"deleted\":" + ok + ",\"failed\":" + fail + "}");
@@ -3511,6 +3536,13 @@ public class WebServer implements Runnable {
          *  红线：我们全是 mp4，TYPE 恒 MP4；esc(name) / urlEncode(name) 保留；接口/协议/DOM 结构不动。 */
         /** UI-4: 播放页在 assets/ui/play.html；title 仍必须 esc（name 来自 URL 路径）。 */
         private void servePlayPage(String name) throws IOException {
+            // build 157（v37 P1-07）：完整性未验证的文件不给播放页（与 /file/ 409 同口径）
+            if (isPartialNow(new File(name).getName())) {
+                send(page("完整性未验证", "<h2>完整性未验证</h2><p>该文件尚未通过完整性校验，已禁用播放。</p>"
+                        + "<p>请返回 <a href=\"/\">播放列表</a> 点「↻ 重试补全」。</p>"),
+                        "text/html; charset=utf-8");
+                return;
+            }
             String enc = urlEncode(name);
             String streamUrl = "http://" + localIp() + ":" + PORT + "/file/" + enc;
             String body = render("ui/play.html", uiMap(
@@ -3530,6 +3562,15 @@ public class WebServer implements Runnable {
             }
             if (!f.exists() || !f.isFile()) {
                 send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                return;
+            }
+            // build 157（v37 P1-07）：完整性未验证（磁盘标记 <file>.partial 或内存 job=partial）→
+            // 与收藏页 / 手机端同一判断：/file/ 与 /dav/ 都不给播、不给下，统一回 409。
+            if (isPartialNow(f.getName())) {
+                byte[] pb = "该文件完整性未验证，已禁用播放/下载；请在播放列表点「重试补全」".getBytes("UTF-8");
+                send("HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+                        + pb.length + "\r\nConnection: close\r\n\r\n");
+                if (!headOnly) socket.getOutputStream().write(pb);
                 return;
             }
             long size = f.length();
@@ -4354,6 +4395,10 @@ public class WebServer implements Runnable {
             JSONArray arr = store.all();
             // build 148 (OPT-08): 一次目录扫描得到 文件名→字节数，不再每条记录 isFile()+length() 重复 stat。
             DlScan scan = scanDlDir();
+            // build 157（v37 P1-07）：完整性未验证集合 = 磁盘旁路标记（重启后仍在）∪ 内存 job=partial。
+            // 页面对 partial 的判断不再只看内存 job——否则重启后同一份未验证成品会显示成「已保存·可播放」。
+            Set<String> partialNames = new HashSet<String>(scan.partialMarkers);
+            partialNames.addAll(jobPartialFileNames());
             // build 149 (N-1): 一次 StatFs 供下方 diskStatsJson 与统计欄（total/used/free）共用——
             // 原先 diskStatsJson() 与 totalBytes()/usedBytes()/freeBytes() 各自 statPair（合计 4 次）。
             long[] tf = statPair();
@@ -4386,18 +4431,17 @@ public class WebServer implements Runnable {
                 } else if ("downloading".equals(st)) {
                     actions = downloadProgressHtml(id, job, r.optString("site_id"));
                     state = "下载中";
-                } else if ("partial".equals(st)) {
-                    // v6 P2-7: 长度未知无法确认完整性——文件已发布但绝不显示「完成」，
-                    // 给播放 + 重试补全入口，并明确提示完整性未验证（用户可决定是否重下）。
-                    String fn = job.optString("file", "");
-                    long size = job.optLong("size");
-                    actions = "<a class=\"btn\" href=\"/play/" + urlEncode(fn) + "\">▶ 电脑播放</a> "
-                            + "<a class=\"btn tv\" href=\"/api/playontv?name=" + urlEncode(fn)
-                            + "\" onclick=\"return tvPlay(this)\">📺 电视播放</a> "
-                            + "<a class=\"btn\" href=\"/api/download?id=" + id
+                } else if ("partial".equals(st) || (hasFile && partialNames.contains(savedName))) {
+                    // v6 P2-7: 长度未知无法确认完整性——文件已发布但绝不显示「完成」。
+                    // build 157（v37 P1-07）：重启后内存 job 没了，靠磁盘旁路标记仍然命中本分支；
+                    // 与收藏页 / 手机端同一口径——不提供播放 / 下载，只留「重试补全」。
+                    boolean liveJob = "partial".equals(st);
+                    long size = liveJob ? job.optLong("size") : savedLen;
+                    String pmsg = liveJob ? job.optString("msg", "") : "已下载，但无法确认完整性（长度未知），建议重试";
+                    actions = "<a class=\"btn\" href=\"/api/download?id=" + id
                             + "&uuid=" + urlEncode(r.optString("uuid", ""))
                             + "\" onclick=\"return dlStart(this)\">↻ 重试补全</a> "
-                            + "<span class=\"st\">" + esc(job.optString("msg", "")) + "</span>";
+                            + "<span class=\"st\">" + esc(pmsg) + "</span>";
                     state = "部分下载 · 完整性未验证 · " + fmtSize(size);
                 } else if ("done".equals(st) || hasFile) {
                     String fn = "done".equals(st) ? job.optString("file", "") : savedName;
@@ -4702,9 +4746,27 @@ public class WebServer implements Runnable {
     }
 
     /** v7 P2-3: 完整性未验证（status=partial）的文件名集合，供 /api/files 透出给手机端。
-     *  只读 jobs 快照，不改发布行为、不写 Store 字段——partial 仅在本次进程存活期间可见，
-     *  重启后自然消失（这是复审评估「只透出、不持久化」的既定边界）。 */
+     *
+     *  build 157（v37 P1-07）：从「只读内存 job」改为「内存 job ∪ 磁盘旁路标记 &lt;file&gt;.partial」——
+     *  重启后内存清空但标记还在，同一份未通过校验的成品仍然按 partial 对待（不再自动升级为完整）。
+     *  仍只读：不改发布行为、不写 Store 字段。 */
     private Set<String> partialFileNames() {
+        Set<String> names = jobPartialFileNames();
+        try {
+            File[] fs = dlDir.listFiles();
+            if (fs != null) for (File f : fs) {
+                String n = f.getName();
+                if (!PartialMark.isMarker(n)) continue;
+                String base = PartialMark.fileNameOf(n);
+                if (new File(dlDir, base).isFile()) names.add(base); // 成品还在才算数
+            }
+        } catch (Exception ignored) {}
+        return names;
+    }
+
+    /** build 157: 仅「内存 job status=partial」的文件名集合（O(jobs)）。
+     *  页面渲染已经用 scanDlDir() 扫过一遍目录时，用 DlScan.partialMarkers ∪ 本方法，避免重复 listFiles。 */
+    private Set<String> jobPartialFileNames() {
         Set<String> names = new HashSet<String>();
         for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
             JSONObject snap = jobSnapshot(e.getValue());
@@ -4714,6 +4776,65 @@ public class WebServer implements Runnable {
             }
         }
         return names;
+    }
+
+    /** build 157（v37 P1-07）：给成品写「完整性未验证」旁路标记（&lt;file&gt;.partial），重启后仍生效。 */
+    private void markPartial(String fname) {
+        if (fname == null || fname.isEmpty()) return;
+        try {
+            File m = new File(dlDir, PartialMark.markerName(new File(fname).getName()));
+            if (m.isFile()) m.setLastModified(System.currentTimeMillis());
+            else if (m.createNewFile()) Log.w("CastList", "partial marker set: " + m.getName());
+            else Log.w("CastList", "partial marker create failed: " + m.getName());
+        } catch (Exception e) {
+            Log.w("CastList", "partial marker set: " + e.getMessage());
+        }
+    }
+
+    /** build 157（v37 P1-07）：仅当成品通过校验（done）或成品已被删除时清标记。
+     *  下载失败 / 中止 / 再次 partial 绝不能走到这里——那就等于「自动升级为完整」。 */
+    private void clearPartial(String fname) {
+        if (fname == null || fname.isEmpty()) return;
+        try {
+            File m = new File(dlDir, PartialMark.markerName(new File(fname).getName()));
+            if (m.exists() && !m.delete()) Log.w("CastList", "partial marker delete failed: " + m.getName());
+        } catch (Exception ignored) {}
+    }
+
+    /** build 157: 成品此刻是否处于「完整性未验证」——磁盘旁路标记命中，或内存 job 正标 partial。 */
+    private boolean isPartialNow(String fname) {
+        if (fname == null || fname.isEmpty()) return false;
+        try {
+            if (new File(dlDir, PartialMark.markerName(new File(fname).getName())).isFile()) return true;
+        } catch (Exception ignored) {}
+        for (Map.Entry<String, JSONObject> e : jobs.entrySet()) {
+            JSONObject snap = jobSnapshot(e.getValue());
+            if (snap != null && "partial".equals(snap.optString("status", ""))) {
+                String f = snap.optString("file", "");
+                if (!f.isEmpty() && fname.equals(new File(f).getName())) return true;
+            }
+        }
+        return false;
+    }
+
+    /** build 157（v37 P1-07）：启动回收孤儿旁路标记——对应成品已不在（手工删除等）时清掉；
+     *  成品仍在的标记一律保留（标记本身就是「未验证」）。 */
+    private void cleanupOrphanPartialMarkers() {
+        try {
+            File[] fs = dlDir.listFiles();
+            if (fs == null) return;
+            int removed = 0;
+            for (File f : fs) {
+                if (!f.isFile()) continue;
+                String n = f.getName();
+                if (!PartialMark.isMarker(n)) continue;
+                if (new File(dlDir, PartialMark.fileNameOf(n)).isFile()) continue;
+                if (f.delete()) removed++;
+            }
+            if (removed > 0) Log.i("CastList", "orphan partial markers removed: " + removed);
+        } catch (Exception e) {
+            Log.w("CastList", "cleanupOrphanPartialMarkers: " + e.getMessage());
+        }
     }
 
     /** build 122: /api/files 并发请求合并状态（详见 coalescedFilesScan）。非缓存：结果只在
@@ -4866,6 +4987,8 @@ public class WebServer implements Runnable {
      */
     private static final class DlScan {
         final Map<String, Long> fileSizes = new HashMap<String, Long>();
+        /** build 157 (v37 P1-07): 磁盘上有 &lt;file&gt;.partial 且成品仍在的文件名（完整性未验证）。 */
+        final Set<String> partialMarkers = new HashSet<String>();
         long downloadBytes;
         int fileCount;
     }
@@ -4880,8 +5003,10 @@ public class WebServer implements Runnable {
                 String n = f.getName();
                 long len = f.length();
                 s.fileSizes.put(n, len);
+                if (PartialMark.isMarker(n)) s.partialMarkers.add(PartialMark.fileNameOf(n));
                 if (!isTransientFile(n)) { s.downloadBytes += len; s.fileCount++; }
             }
+            s.partialMarkers.retainAll(s.fileSizes.keySet()); // 成品不在的孤儿标记不算
         } catch (Exception e) {
             Log.w("CastList", "scanDlDir: " + e.getMessage());
         }

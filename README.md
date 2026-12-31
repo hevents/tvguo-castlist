@@ -196,7 +196,7 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 
 **环境**：Windows + **Git Bash (MSYS2)** + **JDK 17**（`javac -source 8`）+ **Android SDK**（build-tools `34.0.0`、platform `android-34`）+ **Python 3**。不需要 Gradle / Android Studio。脚本使用 `cygpath` 与 `.exe` 工具，面向 Windows；Linux/macOS 需自行改造。
 
-可用环境变量覆盖：`ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）、`JAVA_HOME`、`TVGUO_BUILD_DIR`、`TVGUO_PYTHON`、`TVGUO_KEYSTORE`。
+可用环境变量覆盖：`ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）、`JAVA_HOME`、`TVGUO_BUILD_DIR`、`TVGUO_PYTHON`、`TVGUO_KS_PASS`（签名口令，默认 123456）、`TVGUO_KEYSTORE`、`OUT_DIR`（单编产物重定向，供成套发布脚本使用）。
 
 ```bash
 # 顺序不能反：TV 版 build.sh 会把手机版产物同步进 assets/mobile.apk
@@ -204,7 +204,13 @@ bash mobile_apk_project/build.sh     # -> tvguo-castlist-mobile.apk
 bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 
-若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（2.7 内置包），二维码开箱可用。
+成套发布（推荐，任意一步失败自动回滚旧产物、不留半截 APK）：
+
+```bash
+bash build_all.sh   # 手机版 + TV 版 + 内嵌哈希校验，一次到位
+```
+
+**不能**跳过手机版直接编 TV：`apk_project/build.sh` 内建**手机包版本闸门**（`apk_project/_mobile_gate.sh`）——`tvguo-castlist-mobile.apk` 缺失、或其 versionCode 与手机工程 Manifest 不一致时直接失败。仓库预置的 `apk_project/assets/mobile.apk` 只会作为**上一次成功构建**的快照与源码一起保持一致，不再作为「无需手机包就能编 TV」的依据（旧脚本因此会把**旧手机包**静默嵌进新 TV 包，v37 评审 P1-08 已移除）。
 
 **两个已知坑**：
 - `aapt2` 是两阶段工具，`link` **没有 `-S` 选项**（那是旧 aapt1 的）。必须先 `aapt2 compile --dir res -o res.zip`，再把 `res.zip` 作为**位置参数**传给 `link`。
