@@ -194,8 +194,11 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
             // 影响下载文件名并互相冲突。这里允许每会话最多 2 次"仅补全元数据"的 add()
             // （重复 URL 走 fillMissing，不新增、不触发下载），之后仍按 quiet 处理。
             if (sameSession || fallbackQuiet) {
-                boolean metaMissing = title.isEmpty() || duration.isEmpty()
-                        || "(无标题)".equals(title);
+                // build 160（v37 P2-05）：以「已保存记录还缺什么、本轮能补什么」决定是否补全，
+                // 不再看本次 SOAP 值——旧口径下标题与时长同轮到达时（时长已先被 L165 回填）
+                // metaMissing 判 false 提前 return，标题永远进不了记录。
+                // fillAttempts 上限与 quietFill 语义不变：不更新进度基线、不触发下载、不改投屏时间与排序。
+                boolean metaMissing = store.metaMissingFor(uri, title, duration, image);
                 if (metaMissing && fillAttempts < 2) {
                     fillAttempts++;
                     quietFill = true; // 继续往下补全，但不更新进度基线、不触发下载

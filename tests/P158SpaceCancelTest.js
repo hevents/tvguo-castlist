@@ -26,7 +26,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 159', /private static final String BUILD_NO = "159";/.test(ws));
+ok('BUILD_NO = 160', /private static final String BUILD_NO = "160";/.test(ws));
 ok('SpaceGuard 类存在（canReach / shortfall）', /public static boolean canReach\(/.test(sg) && /public static long shortfall\(/.test(sg));
 
 // ---- P0-01：ensureSpace 先算可回收，再决定要不要删 ----
@@ -62,7 +62,7 @@ ok('downloadProgressive：catch 里先查取消再谈重试（不再当普通断
   /catch \(Exception e\) \{\s*\n\s*if \(jobCanceled\(job\)\) throw new IOException\("任务已取消（记录已删除）"\);/.test(prog));
 ok('downloadProgressive：416 删残片前查取消', /if \(jobCanceled\(job\)\) throw new IOException\("任务已取消（记录已删除）"\); \/\/ build 158 P0-02：取消后不删残片、不重下/.test(prog));
 
-const hls = between(ws, 'private long downloadHls(', 'private String httpGetText(');
+const hls = between(ws, 'private long downloadHls(', 'private String[] httpGetText(');
 ok('HLS 分片重试 catch：取消后不再重试本片', /if \(jobCanceled\(job\)\) throw e;/.test(hls));
 ok('HLS 读循环内仍有取消检查', /if \(jobCanceled\(job\)\) throw new IOException\("任务已取消（记录已删除）"\);\s*\n\s*fos\.write/.test(hls));
 

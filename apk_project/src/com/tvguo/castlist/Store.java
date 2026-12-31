@@ -451,6 +451,44 @@ public class Store {
     }
 
     /**
+     * build 160（v37 评审 P2-05）：按 URL 查「已保存记录」是否仍缺「本轮已拿到」的元数据字段。
+     *
+     * 旧口径（Poller 里用本次 SOAP 值判断 metaMissing）有个窗口：标题与时长在同一轮到达时，
+     * 时长先被 fillDurationIfMissing 回填、metaMissing 随即判 false 提前 return，
+     * 走不到 store.add→fillMissing——记录里的占位标题「(无标题)」永远补不上。
+     * 新口径：只看**已保存记录**缺什么、本轮能补什么；不改投屏时间与排序（不 touch）。
+     *
+     * @return true = 已存记录确有本轮可补的缺失字段（调用方值得再走一次 add→fillMissing）
+     */
+    public synchronized boolean metaMissingFor(String url, String title, String duration, String image) {
+        if (url == null || url.isEmpty()) return false;
+        for (int i = 0; i < records.size(); i++) {
+            JSONObject o = records.get(i);
+            if (!url.equals(o.optString("video_url", ""))) continue;
+            // 标题：已存空/占位，且本轮拿到真实标题 → 缺
+            String t = o.optString("title", "");
+            if ((t.isEmpty() || "null".equals(t) || "(无标题)".equals(t))
+                    && title != null && !title.isEmpty() && !"null".equals(title)
+                    && !"(无标题)".equals(title)) {
+                return true;
+            }
+            // 时长：已存缺失/0，且本轮拿到 >0 → 缺（fillDurationIfMissing 通常已在前面补过，此处兜底）
+            if (durationSeconds(o.optString("duration", "")) <= 0
+                    && duration != null && durationSeconds(duration) > 0) {
+                return true;
+            }
+            // 封面：已存空，且本轮拿到 → 缺
+            String img = o.optString("image_url", "");
+            if ((img.isEmpty() || "null".equals(img))
+                    && image != null && !image.isEmpty() && !"null".equals(image)) {
+                return true;
+            }
+            return false; // 找到该 URL 的记录，判断完毕
+        }
+        return false; // 无记录（同 URI 会话必已入库），不触发补全
+    }
+
+    /**
      * 返回全部记录的快照（JSONArray）。
      *
      * v26 P4-4: 同一个 rev 下复用同一份深拷贝快照，不再每次「全量序列化 + 全量重新解析」。

@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "159"; // build 159 = v37 批次1收尾（119 核查：P2-04 读循环周期空间守护 + F-1 删除失败不清完整性标记 + F-2 ensureSpace 取消感知；P2-12/P3-05 发布仓零风险项）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
+    private static final String BUILD_NO = "160"; // build 160 = v37 批次2（P1-02 Content-Range 总长解析互校 + P1-03 HLS 空片断言 + P1-01 断点实体旁路 meta 绑定 + P2-10 m3u8 跳转后按最终地址解析 + P2-05 Poller 按已存记录补全元数据）；build 159 = v37 批次1收尾（P2-04/F-1/F-2/P2-12/P3-05）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -385,12 +385,17 @@ public class WebServer implements Runnable {
                 String n = f.getName();
                 if (n.endsWith(".old")) continue; // .old 由 recoverOldFiles() 处理，不在这里删
                 if (PartialMark.isMarker(n)) continue; // build 157: 完整性标记不是残片，不能按 24h 回收（否则未验证文件会被"洗白"）
+                // build 160（P1-01）：断点旁路 meta——残片仍在就跟着残片（不单删），孤儿 meta 才按 24h 回收
+                if (ResumeMeta.isMarker(n) && new File(dlDir, ResumeMeta.fileNameOf(n)).isFile()) continue;
                 if (!isTransientFile(n)) continue; // 精确匹配 .part.<数字> / .restart
                 if (activePartFiles.contains(n)) continue; // 活跃下载任务，绝不动
                 if (f.lastModified() >= cutoff) continue; // 24h 内的可能是刚失败待重试，保留
                 if (f.delete()) {
                     removed++;
                     Log.i("CastList", "stale part removed: " + n);
+                    // build 160（P1-01）：残片被回收，其旁路 meta 成对删除
+                    File rm = new File(dlDir, n + ResumeMeta.SUFFIX);
+                    if (rm.exists() && !rm.delete()) Log.w("CastList", "rmeta cleanup delete failed: " + rm.getName());
                 }
             }
             if (removed > 0) Log.i("CastList", "cleanupStaleParts removed " + removed + " orphan part file(s)");
@@ -731,6 +736,7 @@ public class WebServer implements Runnable {
                             // v20 P2-2b: 记录已被删除 / 任务已取消 → 不发布孤儿文件
                             if (downloadOrphaned(id, j)) {
                                 if (out.exists() && !out.delete()) Log.w("CastList", "canceled hls part delete failed: " + out.getName());
+                                clearRmetaOf(out); // build 160（P1-01）：断点与旁路 meta 成对回收
                                 jobs.remove(id);
                                 Log.w("CastList", "record gone / canceled, skip HLS publish: #" + id);
                                 return;
@@ -782,6 +788,7 @@ public class WebServer implements Runnable {
                         // v20 P2-2b: 记录已被删除 / 任务已取消 → 不发布孤儿文件
                         if (downloadOrphaned(id, j)) {
                             if (out.exists() && !out.delete()) Log.w("CastList", "canceled part delete failed: " + out.getName());
+                            clearRmetaOf(out); // build 160（P1-01）：断点与旁路 meta 成对回收
                             jobs.remove(id);
                             Log.w("CastList", "record gone / canceled, skip publish: #" + id);
                             return;
@@ -848,6 +855,8 @@ public class WebServer implements Runnable {
                         if (part.exists() && !part.delete()) Log.w("CastList", "canceled part delete failed: " + part.getName());
                         File restart = new File(dlDir, new File(fname).getName() + ".part." + id + ".restart");
                         if (restart.exists() && !restart.delete()) Log.w("CastList", "canceled restart delete failed: " + restart.getName());
+                        clearRmetaOf(part); // build 160（P1-01）：断点与旁路 meta 成对回收
+                        clearRmetaOf(restart);
                         Log.i("CastList", "download canceled by delete: #" + id + " " + fname);
                         return;
                     }
@@ -928,10 +937,51 @@ public class WebServer implements Runnable {
         }
         long exist = out.exists() ? out.length() : 0;
 
+        // build 160（v37 P1-01）：重启后续传前先读断点旁路 meta 绑定实体。
+        // 旧实现 If-Range/ETag 校验只活在内存 job——重启后新 job 没有旧断点的实体信息，
+        // 206 直接拼接，可能把「旧断点 + 新实体」拼成等长假文件。
+        if (exist > 0) {
+            JSONObject rm = ResumeMeta.read(out);
+            String freshV = (job != null) ? job.optString("validator", "") : "";
+            if (rm == null) {
+                // 本轮能拿到实体信息（长度或 validator）而旧断点没有 meta → 无法绑定，整份重下。
+                // 双方都拿不到（HEAD 失败且无 validator 的源）→ 维持旧「盲续传」行为。
+                if (remoteLen > 0 || !freshV.isEmpty()) {
+                    Log.w("CastList", "resume meta missing but entity known — discard partial, redownload: "
+                            + out.getName() + " " + exist + "B");
+                    if (out.exists() && !out.delete()) throw new IOException("无法删除旧断点");
+                    clearRmetaOf(out);
+                    exist = 0;
+                }
+            } else {
+                long mLen = rm.optLong("len", -1);
+                String mV = rm.optString("v", "");
+                if (mLen > 0 && remoteLen > 0 && mLen != remoteLen) {
+                    Log.w("CastList", "entity length changed (" + mLen + " -> " + remoteLen
+                            + ") — discard partial: " + out.getName());
+                    if (out.exists() && !out.delete()) throw new IOException("无法删除旧断点");
+                    clearRmetaOf(out);
+                    exist = 0;
+                } else if (!mV.isEmpty()) {
+                    // 绑定旧断点实体：续传带 If-Range，响应 ETag 变化即整份重下（既有逻辑生效）
+                    if (job != null) jobPut(job, "validator", mV);
+                }
+            }
+        }
+
         // v17: 已下满直接返回，不再删掉重下（避免同标题重复任务白下一遍）
+        // build 160（v37 P1-01）：捷径不再只信 HEAD（评审 R03：只经 HEAD 就发布、无 GET）——
+        // 先拉一小段实体前缀与本地逐字节核对，总长以 Content-Range 为准；对不上整份重下。
         if (remoteLen > 0 && exist == remoteLen) {
-            Log.i("CastList", "already complete: " + out.getName() + " " + exist + "B");
-            return exist;
+            if (verifyEntityPrefix(url, out, remoteLen, job)) {
+                Log.i("CastList", "already complete (entity verified): " + out.getName() + " " + exist + "B");
+                return exist;
+            }
+            Log.w("CastList", "entity mismatch on already-complete path — redownload: " + out.getName());
+            if (out.exists() && !out.delete()) throw new IOException("无法删除旧成品断点");
+            clearRmetaOf(out);
+            exist = 0;
+            // 落到正常流程整份重下
         }
         // v18 修复：HEAD 失败（remoteLen<=0，常见原因：直链过期返回 403）时**绝不删本地文件**。
         // 旧逻辑把"长度未知但有残片"也当垃圾删，导致用失效直链重试时把已下好的文件删掉。
@@ -941,46 +991,66 @@ public class WebServer implements Runnable {
             Log.w("CastList", "discard oversized partial: " + out.getName()
                     + " local=" + exist + " remote=" + remoteLen);
             if (!out.delete()) Log.w("CastList", "delete stale failed");
+            clearRmetaOf(out); // build 160（P1-01）：残片与其旁路 meta 成对回收
             exist = 0;
         } else if (exist > 0 && remoteLen <= 0) {
             Log.w("CastList", "remote length unknown, KEEP local file and try resume: "
                     + out.getName() + " local=" + exist);
         }
 
+        // build 160（v37 P1-01）：把当前已知实体标识 + 总长写进断点旁路 meta——
+        // 中断/重启后的续传据此绑定（对不上整份重下，绝不拼接）。
+        writeResumeMeta(out, job);
+
         // v17: 长度探测失败时尽力下载一次，不做重试（无从判断是否下满）
+        long total;
         if (remoteLen <= 0) {
             // v6 P2-7: 长度未知无法核对总长 → 在 job 上打标记，供 startDownload 完成时
             // 把状态标为 partial（不显示"完成"）。有历史 total 的短读仍走下方 throw 逻辑。
             if (job != null) jobPut(job, "lenUnknown", true);
-            long t = doHttpDownload(url, out, exist, job);
-            if (t < 0) {
+            total = doHttpDownload(url, out, exist, job);
+            if (total < 0) {
                 // 416：本地残片与服务端对不上，删掉整文件重下一次（仅此情况才删）
                 Log.w("CastList", "416 with unknown length, retry whole file: " + out.getName());
                 // build 159（119 核查 F-2 附注）：删残片前显式复核取消，与正常分支 416 路径对称
                 if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
                 if (out.exists() && !out.delete()) throw new IOException("无法删除残片");
-                t = doHttpDownload(url, out, 0, job);
-                if (t < 0) throw new IOException("HTTP 416（长度未知，整文件重试仍失败）");
+                clearRmetaOf(out); // build 160（P1-01）：残片与旁路 meta 成对回收
+                total = doHttpDownload(url, out, 0, job);
+                if (total < 0) throw new IOException("HTTP 416（长度未知，整文件重试仍失败）");
+                writeResumeMeta(out, job); // 重下成功一轮，刷新实体绑定
             }
-            // v20 P2-1: HEAD 失败但 GET 明确拿到 Content-Length 且已下满——长度其实已知，
-            // 必须把 lenUnknown 清回 false，否则完整文件永久标 partial（手机端禁用播放/转存）。
-            if (job != null) {
-                long getLen = job.optLong("getLen", -1);
-                if (getLen > 0 && t >= getLen) {
-                    jobPut(job, "lenUnknown", false);
-                    Log.i("CastList", "length known via GET (" + getLen + "B), clear lenUnknown: " + out.getName());
+            // build 160（v37 P1-02）：HEAD 失败但 206 的 Content-Range 声明了实体总长——
+            // 总长已核实，绝不把「一次区间响应」当全部：转入下方已知总长循环补齐。
+            long crTotal = (job != null) ? job.optLong("crTotal", -1) : -1;
+            if (crTotal > 0) {
+                Log.i("CastList", "length known via Content-Range (" + crTotal + "B), fill the rest: " + out.getName());
+                remoteLen = crTotal;
+                if (job != null) jobPut(job, "lenUnknown", false);
+                // 落到下方 while (total < remoteLen) 循环继续补齐
+            } else {
+                // v20 P2-1: HEAD 失败但 GET 明确拿到 Content-Length 且已下满——长度其实已知，
+                // 必须把 lenUnknown 清回 false，否则完整文件永久标 partial（手机端禁用播放/转存）。
+                if (job != null) {
+                    long getLen = job.optLong("getLen", -1);
+                    if (getLen > 0 && total >= getLen) {
+                        jobPut(job, "lenUnknown", false);
+                        Log.i("CastList", "length known via GET (" + getLen + "B), clear lenUnknown: " + out.getName());
+                    }
                 }
-            }
-            // v4 P2-7: HEAD 失败但 job 里保留着上一次探测到的 total 时，必须比对最终字节数，
-            // 短读不能再当成功发布。没有 total 时维持原行为（仅 requireNonEmpty 兜底），
-            // 不引入 UI 标注——那需要改前端契约，留作后续。
-            if (job != null) {
-                long known = job.optLong("total", -1);
-                if (known > 0 && t < known) {
-                    throw new IOException("下载不完整(" + t + "/" + known + ")，长度探测失败但已知期望长度");
+                // v4 P2-7: HEAD 失败但 job 里保留着上一次探测到的 total 时，必须比对最终字节数，
+                // 短读不能再当成功发布。没有 total 时维持原行为（仅 requireNonEmpty 兜底），
+                // 不引入 UI 标注——那需要改前端契约，留作后续。
+                if (job != null) {
+                    long known = job.optLong("total", -1);
+                    if (known > 0 && total < known) {
+                        throw new IOException("下载不完整(" + total + "/" + known + ")，长度探测失败但已知期望长度");
+                    }
                 }
+                return total;
             }
-            return t;
+        } else {
+            total = exist;
         }
 
         // v17: 自动重试循环。西瓜等 CDN 大文件常每传 100~200MB 断一次（timeout /
@@ -988,13 +1058,13 @@ public class WebServer implements Runnable {
         //      现在失败后从磁盘实际大小续传，直到下满 remoteLen 为止。
         final int MAX_RETRY = 30;
         int retry = 0;
-        long total = exist;
         while (total < remoteLen) {
             // build 158（v37 P0-02）：取消是终态——命中即退出，不再当普通断流重试
             // （旧实现把「任务已取消」当可重试异常：最多 30 轮，每轮重新建连、再次 ensureSpace 清理，C02）。
             if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
             try {
                 total = doHttpDownload(url, out, total, job);
+                writeResumeMeta(out, job); // build 160（P1-01）：每轮成功后刷新实体绑定（中断后可核对）
             } catch (Exception e) {
                 if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
                 // 复审 P2-3(v3): 不可重试错误（4xx/非媒体）立即失败，不写 retrying、不等 45 秒。
@@ -1027,12 +1097,22 @@ public class WebServer implements Runnable {
         }
         if (job != null) { jobPut(job, "retrying", false); }
         if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）"); // build 158 P0-02：取消后不删残片、不重下
-        if (total < 0) {
-                // 探测失准收到 416：删残片整文件重下一次
-                Log.w("CastList", "416 fallback: delete and redownload whole file");
-                if (out.exists() && !out.delete()) throw new IOException("无法删除残片");
-                total = 0;
+            // build 160（v37 P1-02）：HEAD 与 206 Content-Range 声明的实体总长不一致时，
+            // 以 Content-Range 为准（它来自本次实际响应的实体）：短了继续补齐，长了就此收口。
+            long crNow = (job != null) ? job.optLong("crTotal", -1) : -1;
+            if (crNow > 0 && crNow != remoteLen) {
+                Log.w("CastList", "entity total mismatch (HEAD=" + remoteLen
+                        + ", Content-Range=" + crNow + ") — 以 Content-Range 为准: " + out.getName());
+                remoteLen = crNow;
+                if (job != null) jobPut(job, "total", remoteLen);
             }
+            if (total < 0) {
+                    // 探测失准收到 416：删残片整文件重下一次
+                    Log.w("CastList", "416 fallback: delete and redownload whole file");
+                    if (out.exists() && !out.delete()) throw new IOException("无法删除残片");
+                    clearRmetaOf(out); // build 160（P1-01）：残片与旁路 meta 成对回收
+                    total = 0;
+                }
             if (total >= remoteLen) break;
             // 连接正常关闭但没下满：当作一次中断重试，避免误报"完成"
             retry++;
@@ -1137,6 +1217,7 @@ public class WebServer implements Runnable {
             // 服务器忽略 Range 直接返回 200 时**绝不追加**——旧实现会把「旧片 + 完整新片」
             // 拼成一个文件并照常报「完成」。此处改为写入全新临时文件，成功后原子替换。
             boolean restart = false;
+            long crTotal = -1, crEnd = -1; // build 160（P1-02）：206 Content-Range 的实体总长 / 区间终点
             if (exist > 0) {
                 if (code != 206) {
                     Log.w("CastList", "range ignored (HTTP " + code + "), restart from scratch: "
@@ -1147,6 +1228,19 @@ public class WebServer implements Runnable {
                     long start = parseContentRangeStart(cr);
                     if (start != exist) {
                         throw new IOException("Content-Range 起点不符（期望 " + exist + "）: " + cr);
+                    }
+                    // build 160（v37 P1-02）：完整解析 Content-Range，实体总长交给上层互校与循环补齐
+                    long[] crParts = parseContentRange(cr);
+                    if (crParts != null) {
+                        crEnd = crParts[1];
+                        crTotal = crParts[2];
+                        if (j != null && crTotal > 0) jobPut(j, "crTotal", crTotal);
+                    }
+                    // build 160（v37 P1-01）：HEAD 没拿到实体标识而本次 206 带 ETag → 采纳，
+                    // 同轮后续重试与重启后的旁路 meta 都有可绑定的标识
+                    if (j != null && (savedValidator == null || savedValidator.isEmpty())) {
+                        String e0 = conn.getHeaderField("ETag");
+                        if (e0 != null && !e0.isEmpty()) jobPut(j, "validator", e0);
                     }
                     // HHZ.3 M3: 起点正确**不代表**是同一个实体。服务端若不理会 If-Range
                     // 仍返回 206，但 ETag 已经变了，说明资源被替换——此时拼接出来的
@@ -1188,6 +1282,12 @@ public class WebServer implements Runnable {
             long need = -1;
             try { need = Long.parseLong(conn.getHeaderField("Content-Length")); }
             catch (Exception ignored) {}
+            // build 160（P1-02）：区间终点与 Content-Length 互校——不一致只记日志，
+            // 实际判据是「实收字节 + Content-Range 总长」（上层循环补齐，不提前报 done）。
+            if (crEnd >= 0 && need > 0 && crEnd != exist + need - 1) {
+                Log.w("CastList", "Content-Range 区间与 Content-Length 不一致（end=" + crEnd
+                        + " CL=" + need + "），按实际读取核对总长");
+            }
 
             // A03: restart 时从 0 开始写独立临时文件，旧成品一个字节都不动
             long base = restart ? 0 : exist;
@@ -1225,7 +1325,8 @@ public class WebServer implements Runnable {
                 // build 159（v37 P2-04）：读循环内周期复核预留线——无总长（need=-1）或长文件写到一半
                 // 跌破预留线时，按与入口同一保护策略清理或中止；与 HLS 每 5 秒守护同款（X01 场景）。
                 long lastSpaceCheck = System.currentTimeMillis();
-                long remote = (need > 0) ? (base + need) : j == null ? 0 : j.optLong("total", 0);
+                // build 160（P1-02）：进度分母优先用 206 声明的实体总长（base+need 只是本段响应的终点）
+                long remote = (crTotal > 0) ? crTotal : (need > 0) ? (base + need) : (j == null ? 0 : j.optLong("total", 0));
                 if (j != null) {
                     // v20 P2-1: GET 拿到的长度单独记一笔——HEAD 失败时不能据此判定「长度未知」
                     if (need > 0) jobPut(j, "getLen", base + need);
@@ -1298,6 +1399,9 @@ public class WebServer implements Runnable {
                     fos = null;
                     publishFile(target, out);
                     Log.i("CastList", "restart download published: " + out.getName() + " " + total + "B");
+                    // build 160（P1-01）：新实体整份落到断点位后，把新实体标识写进旁路 meta
+                    //（旧 meta 属于被放弃的旧实体，留着会让重启后续传误判「实体已变化」）
+                    writeResumeMeta(out, j);
                 }
                 return total;
             } finally {
@@ -1687,6 +1791,7 @@ public class WebServer implements Runnable {
     private static boolean isTransientFile(String name) {
         if (name == null || name.isEmpty()) return false;
         if (PartialMark.isMarker(name)) return true; // build 157 (v37 P1-07): 完整性未验证旁路标记对列表/WebDAV/统计不可见
+        if (ResumeMeta.isMarker(name)) return true; // build 160 (v37 P1-01): 断点实体旁路 meta 同样不可见
         if (name.endsWith(".old")) return true;
         int idx = name.lastIndexOf(".part.");
         if (idx < 0) return false;
@@ -1717,6 +1822,36 @@ public class WebServer implements Runnable {
             return Long.parseLong(s.substring(0, dash).trim());
         } catch (Exception e) {
             return -1;
+        }
+    }
+
+    /**
+     * build 160（v37 P1-02）：完整解析 Content-Range（"bytes start-end/total"，total 可为 *）。
+     *  旧 {@link #parseContentRangeStart} 只看起点：一次区间响应的 Content-Length 被
+     *  当成「剩余全部」，base+need 被当成实体总长——服务器只给部分区间时提前报 done
+     *  （评审 R04：只存 25% 仍报完成）。解析失败返回 null；start/end/total 任一缺失为 -1。
+     */
+    private static long[] parseContentRange(String cr) {
+        if (cr == null) return null;
+        try {
+            String s = cr.trim();
+            int sp = s.indexOf(' ');
+            if (sp >= 0) s = s.substring(sp + 1).trim();
+            int dash = s.indexOf('-');
+            if (dash <= 0) return null;
+            long start = Long.parseLong(s.substring(0, dash).trim());
+            long end = -1, total = -1;
+            int slash = s.indexOf('/');
+            String endPart = (slash > dash) ? s.substring(dash + 1, slash).trim()
+                    : s.substring(dash + 1).trim();
+            if (!endPart.isEmpty() && !endPart.equals("*")) end = Long.parseLong(endPart);
+            if (slash > dash) {
+                String tot = s.substring(slash + 1).trim();
+                if (!tot.isEmpty() && !tot.equals("*")) total = Long.parseLong(tot);
+            }
+            return new long[]{start, end, total};
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -1775,7 +1910,7 @@ public class WebServer implements Runnable {
      * @throws IOException 发布失败（此时旧成品保持原样可继续使用）
      */
     private void publishFile(File tmp, File target) throws IOException {
-        if (tmp.renameTo(target)) return;
+        if (tmp.renameTo(target)) { clearRmetaOf(tmp); return; } // build 160（P1-01）：断点发布，旁路 meta 成对回收
         File bak = new File(target.getPath() + ".old");
         if (bak.exists() && !bak.delete()) {
             throw new IOException("无法清理残留备份文件: " + bak.getName());
@@ -1788,6 +1923,7 @@ public class WebServer implements Runnable {
             }
             throw new IOException("发布下载文件失败: " + target.getName());
         }
+        clearRmetaOf(tmp); // build 160（P1-01）：断点发布，旁路 meta 成对回收
         if (bak.exists() && !bak.delete()) {
             Log.w("CastList", "publishFile: 旧成品清理失败 " + bak.getName());
         }
@@ -1804,7 +1940,11 @@ public class WebServer implements Runnable {
      * @return 写入的总字节数
      */
     private long downloadHls(String masterUrl, File out, String taskId, JSONObject job, String[] durOut) throws IOException {
-        String text = httpGetText(masterUrl);
+        // build 160（v37 P2-10）：正文与**最终响应地址**一起拿——跳转（30x）后相对路径必须
+        // 按真实地址解析，否则分片仍指回旧目录（评审：主清单/变体/分片各按实际响应地址解析）。
+        String[] got = httpGetText(masterUrl);
+        String text = got[0];
+        String baseUrl = got[1];
         if (text == null || text.trim().isEmpty()) throw new IOException("m3u8 为空");
         // v21 P3-1: httpGetText 现在把 HTTP 4xx/5xx、超时、超限等真实原因以 IOException 抛出，
         // 不再被内部 catch-all 吞成 null 后统一报「m3u8 为空」。
@@ -1825,8 +1965,9 @@ public class WebServer implements Runnable {
                 break;
             }
             if (first == null) throw new IOException("master playlist 无变体");
-            mediaUrl = resolveUrl(masterUrl, first);
-            text = httpGetText(mediaUrl);
+            String[] vg = httpGetText(resolveUrl(baseUrl, first));
+            mediaUrl = vg[1]; // build 160（P2-10）：变体同样以最终响应地址为分片解析基址（可能又跳了一跳）
+            text = vg[0];
             if (text == null || text.trim().isEmpty()) throw new IOException("变体 playlist 为空");
         }
         if (text.contains("#EXT-X-KEY")) throw new IOException("加密 HLS(EXT-X-KEY) 暂不支持");
@@ -1941,6 +2082,26 @@ public class WebServer implements Runnable {
                             }
                         }
                         is.close();
+                        // build 160（v37 P1-03）：逐片核对实收字节数——0 字节 / 与 Content-Length
+                        // 不符的空段不算成功：回退本片并重试；重试仍失败则整任务失败，不发布、
+                        // 不回填总时长（旧实现 0 字节直接 break 且 lastErr=null，中间缺段的
+                        // 文件照常报完成）。直播快照继续「不填时长」的旧口径，不受影响。
+                        long segGot = total - before;
+                        long segLen = -1;
+                        try { segLen = Long.parseLong(c.getHeaderField("Content-Length")); } catch (Exception ignored) {}
+                        if (segGot <= 0 || (segLen > 0 && segGot != segLen)) {
+                            lastErr = new IOException("分片 " + i + " 实收 " + segGot + "B"
+                                    + (segLen > 0 ? "（声明 " + segLen + "B）" : "（空响应）"));
+                            fos.flush();
+                            fos.getChannel().truncate(before);
+                            fos.getChannel().position(before);
+                            total = before;
+                            if (attempt < 2) {
+                                Log.w("CastList", "HLS 分片 " + i + " 第 " + (attempt + 1) + " 次实收 " + segGot + "B，重试");
+                                try { Thread.sleep(1000); } catch (InterruptedException ie) { break; }
+                            }
+                            continue; // finally 会 disconnect，进入下一次 attempt
+                        }
                         lastErr = null;
                         // 分片读完补一次终值（保证 speed 最终归零前准确）
                         if (job != null) { jobPut(job, "size", total); jobPut(job, "msg", liveSnapshot ? "下载中 · 直播快照" : "下载中"); }
@@ -2008,8 +2169,10 @@ public class WebServer implements Runnable {
     }
 
     /** HTTP GET 文本（m3u8）。v21 P3-1: 失败抛 IOException 并保留真实原因（HTTP 状态码/超时/超限），
-     *  不再吞成 null 让上层统一误报「m3u8 为空」。 */
-    private String httpGetText(String url) throws IOException {
+     *  不再吞成 null 让上层统一误报「m3u8 为空」。
+     *  build 160（v37 P2-10）：返回 [正文, 最终响应地址]——跳转后相对路径必须按
+     *  c.getURL() 的真实地址解析，按原始请求地址解析会把分片指回旧目录。 */
+    private String[] httpGetText(String url) throws IOException {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
@@ -2034,7 +2197,8 @@ public class WebServer implements Runnable {
                 }
             }
             is.close();
-            return new String(baos.toByteArray(), "UTF-8");
+            // build 160（P2-10）：正文 + 最终响应地址（跳转后相对路径按真实地址解析）
+            return new String[]{ new String(baos.toByteArray(), "UTF-8"), c.getURL().toString() };
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {
@@ -2180,6 +2344,10 @@ public class WebServer implements Runnable {
                 if (isTransientFile(f.getName())) {
                     // v18 P2-3: 回收非活跃的 stale .part 残片（>30 分钟没动过；活跃集合绝不触碰）。
                     if (activePartFiles.contains(f.getName())) continue;
+                    // build 160（P1-01）：断点旁路 meta 与其残片同生共死——残片仍在就绝不单删 meta，
+                    // 否则重启后续传无法核对实体；孤儿 meta（残片已不在）按残片口径回收。
+                    if (ResumeMeta.isMarker(f.getName())
+                            && new File(dlDir, ResumeMeta.fileNameOf(f.getName())).isFile()) continue;
                     if (now - f.lastModified() < 30L * 60 * 1000) continue;
                     staleParts.add(f);
                 } else {
@@ -2244,6 +2412,9 @@ public class WebServer implements Runnable {
                 if (f.delete()) {
                     avail += sz;
                     clearPartial(f.getName()); // build 157 (v37 P1-07): 成品被清理，完整性标记跟着删（不留孤儿）
+                    // build 160（P1-01）：被清理的是断点残片时，旁路 meta 成对回收
+                    File rm = new File(dlDir, f.getName() + ResumeMeta.SUFFIX);
+                    if (rm.exists() && !rm.delete()) Log.w("CastList", "rmeta cleanup delete failed: " + rm.getName());
                     // v21: 删文件连记录一起删——历史条数随清理真实下降（用户口径：删了就是删了）。
                     // 提醒方式 = 历史计数即时下降 + 条目从列表消失（页面 SSE 指纹变化自动重绘）。
                     List<String> ids = idsByFile.get(f.getName());
@@ -4858,6 +5029,93 @@ public class WebServer implements Runnable {
             File m = new File(dlDir, PartialMark.markerName(new File(fname).getName()));
             if (m.exists() && !m.delete()) Log.w("CastList", "partial marker delete failed: " + m.getName());
         } catch (Exception ignored) {}
+    }
+
+    /** build 160（v37 P1-01）：把当前已知实体标识 + 总长写进断点旁路 meta。
+     *  len 优先级 crTotal > total > getLen（crTotal 来自 206 Content-Range，最可信）。 */
+    private void writeResumeMeta(File partial, JSONObject j) {
+        if (partial == null) return;
+        String v = (j != null) ? j.optString("validator", "") : "";
+        long len = 0;
+        if (j != null) {
+            long cr = j.optLong("crTotal", -1);
+            long tot = j.optLong("total", -1);
+            long gl = j.optLong("getLen", -1);
+            len = cr > 0 ? cr : (tot > 0 ? tot : (gl > 0 ? gl : 0));
+        }
+        ResumeMeta.write(partial, v, len);
+    }
+
+    /** build 160（v37 P1-01）：删除某文件的断点旁路 meta（文件本身可能已不存在/已发布）。 */
+    private void clearRmetaOf(File base) {
+        if (base == null) return;
+        try {
+            File m = ResumeMeta.metaFile(base);
+            if (m.exists() && !m.delete()) Log.w("CastList", "rmeta delete failed: " + m.getName());
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * build 160（v37 P1-01）：「已下满」捷径的实体核对（评审 R03：旧实现只经 HEAD 就发布，无 GET）。
+     * 拉取前 16 字节与本地文件逐字节比对，同时核对 Content-Range 总长；带 If-Range。
+     * 任一不符 / 拉取失败返回 false（调用方整份重下，绝不拿长度巧合当同一实体）。
+     */
+    private boolean verifyEntityPrefix(String url, File out, long remoteLen, JSONObject job) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0");
+            c.setRequestProperty("Range", "bytes=0-15");
+            String v = (job != null) ? job.optString("validator", "") : "";
+            if (!v.isEmpty()) c.setRequestProperty("If-Range", v);
+            int code = c.getResponseCode();
+            if (code >= 400) {
+                Log.w("CastList", "already-complete check: HTTP " + code);
+                return false;
+            }
+            if (code == 206) {
+                long[] crParts = parseContentRange(c.getHeaderField("Content-Range"));
+                if (crParts != null && crParts[2] > 0 && crParts[2] != remoteLen) {
+                    Log.w("CastList", "already-complete check: entity total " + crParts[2] + " != " + remoteLen);
+                    return false;
+                }
+            }
+            InputStream is = c.getInputStream();
+            byte[] remote = new byte[16];
+            int rn = 0;
+            while (rn < remote.length) {
+                int k = is.read(remote, rn, remote.length - rn);
+                if (k <= 0) break;
+                rn += k;
+            }
+            is.close();
+            int want = (int) Math.min(16L, out.length());
+            if (want <= 0 || rn < want) return false; // 远端前缀比本地短 → 实体不同或异常
+            FileInputStream fis = new FileInputStream(out);
+            byte[] local = new byte[want];
+            int ln = 0;
+            while (ln < want) {
+                int k = fis.read(local, ln, want - ln);
+                if (k <= 0) break;
+                ln += k;
+            }
+            fis.close();
+            if (ln != want) return false;
+            for (int i = 0; i < want; i++) {
+                if (remote[i] != local[i]) {
+                    Log.w("CastList", "already-complete check: prefix mismatch @" + i);
+                    return false;
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w("CastList", "already-complete entity check failed: " + e.getMessage());
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     /** build 157: 成品此刻是否处于「完整性未验证」——磁盘旁路标记命中，或内存 job 正标 partial。 */
