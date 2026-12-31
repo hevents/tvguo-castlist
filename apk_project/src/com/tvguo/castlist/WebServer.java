@@ -62,7 +62,7 @@ public class WebServer implements Runnable {
     /** UI-4 build 69: 网页构建徽标（layout.html 的 {{BUILD}}） */
     // v16 P3-2: 构建号抽成独立常量——BUILD_NO 严格纯数字（破缓存号用），BUILD_TAG 由它派生，
     // 同一事实不再两处表述，避免「build 100 hotfix」这类值让空格复发且无人察觉。
-    private static final String BUILD_NO = "158"; // build 158 = v37 评审 P0-01/P0-02（空间不足时不再先删后判；取消为终态、不再重试/清理）；build 157 = v37 P1-07（完整性标记落盘）+ P1-08（仓库构建链）；build 156 = v35 复审 F12-R（收藏页排序请求序号守卫）；build 155 = HLS 下载时长回填（v2.7 发版）
+    private static final String BUILD_NO = "159"; // build 159 = v37 批次1收尾（119 核查：P2-04 读循环周期空间守护 + F-1 删除失败不清完整性标记 + F-2 ensureSpace 取消感知；P2-12/P3-05 发布仓零风险项）；build 158 = P0-01/P0-02；build 157 = P1-07/P1-08；build 155~156 = v2.7 发版
     private static final String BUILD_TAG = "build " + BUILD_NO;
     /** v4 P2-2: Host 白名单的显式主机名。只查表、绝不做 DNS 解析——解析任意 Host 会重开 DNS Rebinding 口子。
      *  项目日常用 IP 访问，这些只是给习惯用主机名的人留的入口；要加新名字在这里改并重编。 */
@@ -896,7 +896,9 @@ public class WebServer implements Runnable {
         if (finalOut.exists() && !finalOut.delete()) {
             Log.w("CastList", "orphan published file delete failed: " + finalOut.getName());
         }
-        clearPartial(finalOut.getName()); // build 157: 孤儿成品都删了，别留孤儿标记
+        // build 159（119 核查 F-1）：仅当成品确实不在了才清完整性标记——删除失败时文件仍在盘上，
+        // 清掉标记等于把「未验证」成品洗成可播放，违背 118「只有成品被删除才清」的承诺。
+        if (!finalOut.exists()) clearPartial(finalOut.getName());
         jobs.remove(id);
         Log.w("CastList", "record gone / canceled after publish, orphan removed: #" + id
                 + " " + finalOut.getName());
@@ -954,6 +956,8 @@ public class WebServer implements Runnable {
             if (t < 0) {
                 // 416：本地残片与服务端对不上，删掉整文件重下一次（仅此情况才删）
                 Log.w("CastList", "416 with unknown length, retry whole file: " + out.getName());
+                // build 159（119 核查 F-2 附注）：删残片前显式复核取消，与正常分支 416 路径对称
+                if (jobCanceled(job)) throw new IOException("任务已取消（记录已删除）");
                 if (out.exists() && !out.delete()) throw new IOException("无法删除残片");
                 t = doHttpDownload(url, out, 0, job);
                 if (t < 0) throw new IOException("HTTP 416（长度未知，整文件重试仍失败）");
@@ -1191,8 +1195,9 @@ public class WebServer implements Runnable {
             // build 158（v37 P0-02）：等响应头期间可能已被取消（删记录 / 删批次）——进入清理前必须复核。
             // 旧实现：线程卡在 getResponseCode()，响应一到就继续 ensureSpace 删旧片，
             // 记录早已删掉也照删不误（C01）。取消在这里直接退出，一个文件都不碰。
+            // build 159（F-2）：ensureSpace 带取消任务——清理进行中取消也能停下来。
             if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");
-            if (!ensureSpace(need, target)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载");
+            if (!ensureSpace(need, target, -1, j)) throw new IOException("空间不足，已清理旧文件仍不够，无法下载");
 
             // v17: 用 try-finally 保证中断时也 flush+close，残留字节完整落盘供下次续传
             InputStream is = null;
@@ -1217,6 +1222,9 @@ public class WebServer implements Runnable {
                 long total = base;
                 // v18: 网速/进度采样窗口（每 1 秒算一次，避免频繁写 JSON）
                 long t0 = System.currentTimeMillis(), b0 = total;
+                // build 159（v37 P2-04）：读循环内周期复核预留线——无总长（need=-1）或长文件写到一半
+                // 跌破预留线时，按与入口同一保护策略清理或中止；与 HLS 每 5 秒守护同款（X01 场景）。
+                long lastSpaceCheck = System.currentTimeMillis();
                 long remote = (need > 0) ? (base + need) : j == null ? 0 : j.optLong("total", 0);
                 if (j != null) {
                     // v20 P2-1: GET 拿到的长度单独记一笔——HEAD 失败时不能据此判定「长度未知」
@@ -1253,6 +1261,15 @@ public class WebServer implements Runnable {
                     if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");
                     fos.write(buf, 0, n);
                     total += n;
+                    // build 159（v37 P2-04）：每 5 秒复核一次预留线（ensureSpace 带 j——清理中取消也能停）
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastSpaceCheck > 5000) {
+                        lastSpaceCheck = nowMs;
+                        if (!ensureSpace(0, target, -1, j)) {
+                            throw new IOException("空间不足：可用 " + fmtSize(freeBytes())
+                                    + "，低于预留线且可清理空间不够——下载中止");
+                        }
+                    }
                     if (j != null) {
                         long now = System.currentTimeMillis();
                         if (now - t0 >= 1000) {
@@ -1545,7 +1562,7 @@ public class WebServer implements Runnable {
             File f = new File(dlDir, new File(fn).getName());
             fileDeleted = !f.exists() || (f.isFile() && f.delete());
             cleanupPartFiles(fn);
-            clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
+            if (fileDeleted) clearPartial(fn); // build 159（119 核查 F-1）：删除失败不清标记，未验证成品不能被洗白
         }
         String msg = !recordCommitted ? "记录删除失败，文件已保留，请重试"
                 : (!fileDeleted ? "记录已删除，文件残留，请到管理页删除" : "");
@@ -1576,7 +1593,7 @@ public class WebServer implements Runnable {
                 boolean ok = !f.exists() || (f.isFile() && f.delete());
                 if (ok) fileOk++; else fileFail++;
                 cleanupPartFiles(fn);
-                clearPartial(fn); // build 157 (v37 P1-07): 成品删了，完整性标记跟着删
+                if (ok) clearPartial(fn); // build 159（119 核查 F-1）：删除失败不清标记，未验证成品不能被洗白
             }
         } else {
             fileFail = names.size();
@@ -1843,7 +1860,7 @@ public class WebServer implements Runnable {
         // 现在首轮只守预留线（ensureSpace(0)：低于预留线才清理，可回收不够就一个都不删直接拒）；
         // 真实「还需多少」交给第 20 片（短流一半）的实测均值外推 ensureSpace(need, ...) 判定，逐 5 秒的
         // 实时守护（ensureSpace(0, ...)）保持不变。
-        if (!ensureSpace(0, out, hlsSpaceTrigger()))
+        if (!ensureSpace(0, out, hlsSpaceTrigger(), job))
             throw new IOException("空间不足（可用空间低于预留线，且可清理空间不够），无法开始 HLS 下载");
         // 复审 P2-9: out 本身已是 <fname>.part.<id>，旧实现再拼一层
         // <fname>.part.<id>.part.<taskId> —— 失败时留下双层后缀孤儿，
@@ -1877,7 +1894,7 @@ public class WebServer implements Runnable {
                 // v20: 每 5 秒查一次剩余空间——低于阈值先删最旧未收藏历史，仍不够则干净中止（不再写爆磁盘）
                 if (System.currentTimeMillis() - lastSpaceCheck > 5000) {
                     lastSpaceCheck = System.currentTimeMillis();
-                    if (!ensureSpace(0, out, trigger)) {
+                    if (!ensureSpace(0, out, trigger, job)) {
                         long availNow = freeBytes();
                         throw new IOException("空间不足：可用 " + fmtSize(availNow)
                                 + "，已清理旧记录仍不够——录制中止（可删除部分已下载视频后重新投屏续录）");
@@ -1968,7 +1985,7 @@ public class WebServer implements Runnable {
                     Log.i("CastList", "HLS space estimate: samples=" + sampleCount
                             + " avg=" + avg + "B remaining=" + remaining
                             + " need=" + need + "B written=" + total + "B projected=" + projected + "B");
-                    if (!ensureSpace(need, out, trigger)) {
+                    if (!ensureSpace(need, out, trigger, job)) {
                         long availNow = freeBytes();
                         throw new IOException("空间不足：实测预计还需 " + fmtSize(need)
                                 + "，可用 " + fmtSize(availNow)
@@ -2101,11 +2118,22 @@ public class WebServer implements Runnable {
      * exclude 是当前正在写的文件，跳过。
      */
     private synchronized boolean ensureSpace(long required, File exclude) {
-        return ensureSpace(required, exclude, -1);
+        return ensureSpace(required, exclude, -1, null);
     }
 
-    /** v20: reserveOverride>0 时用调用方给的触发阈值（HLS 录制用 500MB 提案），否则用动态预留。 */
+    /** build 159（119 核查 F-2）：无取消感知的旧签名（内部调用沿用）。 */
     private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride) {
+        return ensureSpace(required, exclude, reserveOverride, null);
+    }
+
+    /**
+     * build 159（119 核查 F-2）：带取消感知的空间清理。
+     * cancelJob 非空时，删除循环每轮复核 jobCanceled——取消命中即停止再删
+     * （已删掉的文件仍按既有语义连记录一次性落盘，避免「文件没了记录还在」），
+     * 然后走结尾的不足判定返回 false，让上层中止下载。窗口：取消发生在
+     * doHttpDownload 清理前复核之后、ensureSpace 逐文件删除进行之中（可能数秒）。
+     */
+    private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride, JSONObject cancelJob) {
         try {
             StatFs sf = new StatFs(dlDir.getPath());
             long avail = sf.getAvailableBytes();
@@ -2202,6 +2230,12 @@ public class WebServer implements Runnable {
             List<String> batchIds = new ArrayList<String>();
             for (File f : plain) {
                 if (avail - required >= reserve) break;
+                // build 159（119 核查 F-2）：取消发生在清理进行中——不再继续删多余的旧片。
+                // break 而非 return：已删的仍走下方一次性 deleteIds 落盘，保持「文件+记录」同删语义。
+                if (cancelJob != null && jobCanceled(cancelJob)) {
+                    Log.w("CastList", "space cleanup canceled mid-way: stop deleting (task canceled)");
+                    break;
+                }
                 if (favBeforeDelete.contains(f.getName())) {
                     Log.i("CastList", "space cleanup skip (favorited meanwhile): " + f.getName());
                     continue;

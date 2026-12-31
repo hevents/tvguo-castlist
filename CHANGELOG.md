@@ -3,6 +3,31 @@
 本文件只记录**对外发版版本**（`AndroidManifest.xml` 里的 `versionName`）。
 网页右上角的 `build NN` 是**内部构建序号**，与产品版本无关，不在此记录。
 
+## 未发版（build 159，v37 批次1收尾：P2-04 / F-1 / F-2 / P2-12 / P3-05）
+
+**不改签名、不加鉴权、不动线程模型、接口与数据格式不变。** 来源：`docs/reviews/v37-HHZ/119` 核查报告的两项整改窗口观察（F-1 / F-2）+ 批次1剩余项 P2-04 + 仓库零风险项（P2-12 / P3-05）。
+
+### 🔧 TV 端（P2-04：下载读循环周期空间守护）
+- `doHttpDownload` 读循环新增每 5 秒一次的 `ensureSpace(0, target, -1, j)` 周期守护（与 HLS 同款）：长下载期间盘被其他任务占满时不再傻写到写盘失败，而是按同一套「先判后删 + 取消感知」策略中止，并带真实可用空间提示。
+
+### 🔧 TV 端（F-1：删除失败不清完整性标记）
+- `performCascadeDelete` / `performBatchCascadeDelete`：仅当文件删除成功（`fileDeleted` / `ok`）才 `clearPartial`——删除失败时保留 `.partial` 标记，不再把「完整性未验证」的成品洗白。
+- `discardIfOrphaned`：仅当成品确实不在磁盘才清标记（判据从「删除动作」改为「删除结果」）。
+
+### 🔧 TV 端（F-2：ensureSpace 取消感知）
+- 新增 4 参 `ensureSpace(required, exclude, reserveOverride, cancelJob)`：删除循环每轮复核 `jobCanceled`，清理进行中取消即停止再删多余的旧片（已删的仍一次性连记录落盘，保持「文件+记录」同删语义），随后走不足判定返回 false 让上层中止下载。旧 2/3 参签名保留并委托，内部调用不受影响。
+- `doHttpDownload` 清理调用与 HLS 首轮 / 5 秒守护 / 实测外推三处全部传 job；416 未知长度分支删残片前补取消检查，与正常分支对称。
+
+### 🧰 仓库零风险项
+- P2-12：`tests/BatchDTest.js` 的 `readWs` / `readGbk` / `.bat` 读取带 `scripts/` 回退——发布仓干净检出可直接跑测试（此前发布仓目录实跑 ENOENT exit=1）。
+- P3-05：README 接口表订正——favorites 四种排序齐全、deletefull 补 `id`/`uuid`/`sig` 说明、deletebatchfull / deletebatch 参数行订正、installapk / uploadmobile 标为 POST、移除错误的 `deletefull?title=` 写法。
+
+### 🧪 验证（build 159）
+- 单测全量：JVM 9 套 231 + Node 12 套 223 = **454 项 0 失败**（新增 `P159Batch1Test` 22 项；`P157`/`P158` 断言随 4 参签名与函数体加长同步更新，27/27 与 17/17）。
+- 发布仓干净目录 `node tests/BatchDTest.js` **31/31**（P2-12 实测闭环）。
+- 工作区与发布仓 `build_all.sh` 均 RELEASE_OK、内嵌手机包哈希一致；发布仓本地 APK 由 build 157 刷新为 **build 159**（119 观察 F-4 闭环），dex 实测含 `build 159` 徽标与 F-2 新日志串 `space cleanup canceled mid-way`。
+- 真机部署：设备盘 98% 满（1.28GB 可用低于固件安装会话阈值，`adb install` 报 `Requested internal only, but not enough space`；`pm trim-caches` 仅再腾约 225MB）——待设备腾出空间后部署验证。
+
 ## 未发版（build 158，v37 评审 P0-01 / P0-02 整改）
 
 **不改签名、不加鉴权、不动线程模型、接口与数据格式不变。**

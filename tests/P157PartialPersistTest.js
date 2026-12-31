@@ -39,7 +39,8 @@ ok('WebServer 使用 PartialMark.isMarker / markerName', /PartialMark\.isMarker\
 // ---- 2) 不可见 + 不被误清 ----
 const transient = fnBody('private static boolean isTransientFile(String name)', 600);
 ok('isTransientFile 命中标记（列表/WebDAV/统计/file 都不显示它）', /if \(PartialMark\.isMarker\(name\)\) return true;/.test(transient));
-const esc = fnBody('private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride)', 6000);
+// build 159（F-2）ensureSpace 函数体加长（含取消复核），窗口 6000 → 10000
+const esc = fnBody('private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride, JSONObject cancelJob)', 10000);
 ok('ensureSpace 跳过标记文件（不当作 stale .part 回收）', /if \(PartialMark\.isMarker\(f\.getName\(\)\)\) continue;/.test(esc));
 const csp = fnBody('private void cleanupStaleParts()', 1600);
 ok('cleanupStaleParts 跳过标记（24h 残片回收不能删除标记）', /if \(PartialMark\.isMarker\(n\)\) continue;/.test(csp));

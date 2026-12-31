@@ -26,11 +26,11 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 158', /private static final String BUILD_NO = "158";/.test(ws));
+ok('BUILD_NO = 159', /private static final String BUILD_NO = "159";/.test(ws));
 ok('SpaceGuard 类存在（canReach / shortfall）', /public static boolean canReach\(/.test(sg) && /public static long shortfall\(/.test(sg));
 
 // ---- P0-01：ensureSpace 先算可回收，再决定要不要删 ----
-const ensure = between(ws, 'private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride)', 'private class Handler implements Runnable');
+const ensure = between(ws, 'private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride, JSONObject cancelJob)', 'private class Handler implements Runnable');
 ok('ensureSpace 调用了 SpaceGuard.canReach', /SpaceGuard\.canReach\(avail, reclaimable, required, reserve\)/.test(ensure));
 ok('canReach 的拒绝分支在任何 f.delete() 之前并直接 return false',
   ensure.indexOf('SpaceGuard.canReach(avail, reclaimable, required, reserve)') > 0
@@ -39,19 +39,19 @@ ok('canReach 的拒绝分支在任何 f.delete() 之前并直接 return false',
 ok('可回收量按 favBeforeDelete 排除收藏后累加', /if \(!favBeforeDelete\.contains\(f\.getName\(\)\)\) reclaimable \+= f\.length\(\);/.test(ensure));
 ok('旧「先删后判」退出路径仍在且不再代表主要语义（删到底仍不够时）', /if \(avail - required < reserve\) \{/.test(ensure));
 
-// ---- P0-01：HLS 首轮不再用 512MB 固定预检 ----
-ok('HLS 首轮改为 ensureSpace(0, out, hlsSpaceTrigger())（只守预留线）', /ensureSpace\(0, out, hlsSpaceTrigger\(\)\)/.test(ws));
+// ---- P0-01：HLS 首轮不再用 512MB 固定预检（build 159 F-2：三处调用均带 job 传取消） ----
+ok('HLS 首轮改为 ensureSpace(0, out, hlsSpaceTrigger(), job)（只守预留线 + 取消感知）', /ensureSpace\(0, out, hlsSpaceTrigger\(\), job\)/.test(ws));
 ok('不再有 roughNeed / 分片数×2MB 的 512MB 预检', !/roughNeed/.test(ws) && !/segs\.size\(\) \* 2L \* 1024 \* 1024/.test(ws));
-ok('HLS 实测外推 ensureSpace(need, out, trigger) 仍在（真实需求判定）', /ensureSpace\(need, out, trigger\)/.test(ws));
+ok('HLS 实测外推 ensureSpace(need, out, trigger, job) 仍在（真实需求判定 + 取消感知）', /ensureSpace\(need, out, trigger, job\)/.test(ws));
 
 // ---- P0-02：取消为终态 ----
 const doHttp = between(ws, 'private long doHttpDownload(String url, File out, long exist, JSONObject j) throws IOException {', 'private long downloadHls(');
 ok('doHttpDownload 入口先查 jobCanceled（已取消不发新请求）',
   /throws IOException \{\s*\n\s*\/\/ build 158（v37 P0-02）[\s\S]{0,120}if \(jobCanceled\(j\)\) throw new IOException\("任务已取消（记录已删除）"\);/.test(doHttp));
 {
-  const iEnsure = doHttp.indexOf('ensureSpace(need, target)');
-  const iGuard = doHttp.indexOf('if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");\n            if (!ensureSpace(need, target))');
-  ok('ensureSpace(need, target) 前有取消复核（C01：响应头返回后、清理前）', iGuard > 0 && iGuard < iEnsure);
+  const iEnsure = doHttp.indexOf('ensureSpace(need, target, -1, j)');
+  const iGuard = doHttp.indexOf('if (jobCanceled(j)) throw new IOException("任务已取消（记录已删除）");\n            if (!ensureSpace(need, target, -1, j))');
+  ok('ensureSpace(need, target, -1, j) 前有取消复核（C01：响应头返回后、清理前；build 159 传取消任务进清理）', iGuard > 0 && iGuard < iEnsure);
 }
 ok('doHttpDownload 内 jobCanceled 至少 2 处（入口 + 清理前）', (doHttp.match(/jobCanceled\(j\)/g) || []).length >= 2,
   'count=' + (doHttp.match(/jobCanceled\(j\)/g) || []).length);

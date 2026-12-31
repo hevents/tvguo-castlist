@@ -165,7 +165,7 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 | 路径 | 作用 |
 |---|---|
 | `GET /api/list` | 记录、下载任务、磁盘统计等 JSON |
-| `GET /api/favorites?sort=` | 收藏列表（`favdate` / `name`） |
+| `GET /api/favorites?sort=` | 收藏列表（`favdate` / `date` / `name` / `size`） |
 | `GET /api/files?sort=` | 已下载文件列表（`date` / `name` / `size`） |
 | `GET /api/events` | SSE 事件流，数据指纹变化才推送 |
 | `GET /api/export` | 导出原始投屏记录 JSON |
@@ -179,15 +179,16 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 |---|---|
 | `GET /api/download?id=N` | 手动触发下载 |
 | `GET /api/delete?name=FILE` | 按文件名删除 |
-| `GET /api/deletefull?title=` | 级联删除（同文件所有记录 + 文件） |
-| `GET /api/deletebatch` | 批量删除 |
+| `GET /api/deletefull?id=&uuid=&sig=` | 级联删除（同文件所有记录 + 文件）；管理页也可用 `?name=&sig=`。`sig` 由 `/api/deletepreview` / `/api/deletebatchpreview` 返回，防「预览后删除范围已变」 |
+| `GET /api/deletebatchfull?names=&sig=` | 管理页批量级联删除（`sig` 来自 `/api/deletebatchpreview`） |
+| `GET /api/deletebatch?names=` | 旧版仅按名删文件（不动历史），保留给旧页面 / 手工调用 |
 | `GET /api/setresume?on=0\|1` | 开关开机自动重播 |
 | `GET /api/favorite`、`/api/favfile` | 收藏 / 取消收藏 |
 | `GET /api/playontv?name=FILE` | 让电视果播放器播放本地文件 |
 | `GET /api/setadb?on=1` | 开启 USB 调试 |
 | `GET /api/opensettings` | 打开系统设置 |
-| `GET /api/installapk` | 网页上传安装 APK（上传裸 APK 字节 → `PackageInstaller`；走 HTTP，不需要 ADB） |
-| `GET /api/uploadmobile`、`/api/resetmobile` | 覆盖 / 重置手机版包（v35 起无 UI，后端保留） |
+| `POST /api/installapk` | 网页上传安装 APK（上传裸 APK 字节 → `PackageInstaller`；走 HTTP，不需要 ADB） |
+| `POST /api/uploadmobile` | 覆盖手机版包；`GET /api/resetmobile` 重置（v35 起无 UI，后端保留） |
 | `GET /api/settheme?vars=` | 保存外观配色（变量名白名单 + 6 位 hex 校验，防 CSS 注入） |
 
 > **CSRF 规则**：写接口校验 `Origin` / `Sec-Fetch-Site`，跨站请求返回 403；**不带 `Origin` 的请求（手机 App / DLNA / curl）一律放行**，否则手机端无法工作。JSON 上下文用 `JSONObject.quote()` 转义（不用 HTML 转义），`/play/<name>` 的 title 则做 HTML 转义。
