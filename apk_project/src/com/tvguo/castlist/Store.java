@@ -22,6 +22,10 @@ public class Store {
     // 单例：WebServer 与 Poller 必须共享同一份内存状态，否则列表看不到新抓的记录
     private static volatile Store instance;
 
+    /** build 162（v37 P2-03）：索引文件长度上限——load() 的只读保护与 save() 的写盘拒绝同一口径，
+     *  避免「写得进、下次启动读不回来」的索引（旧实现 save 无上限）。 */
+    private static final long MAX_INDEX_BYTES = 16L * 1024 * 1024;
+
     private final File file;
     private final List<JSONObject> records = new ArrayList<>();
     private final Set<String> seenUrls = new HashSet<>();
@@ -130,9 +134,9 @@ public class Store {
     private synchronized void load() {
         if (!file.exists()) return;
         // P3-6: 索引文件异常膨胀（>16MB）进入只读保护并保留原件，避免 OOM / 长时间阻塞主线程
-        if (file.length() > 16L * 1024 * 1024) {
+        if (file.length() > MAX_INDEX_BYTES) {
             writable = false;
-            loadError = "索引文件超过 16MB，已进入只读保护（原件保留）";
+            loadError = "索引文件超过 16MB，已进入只读保护（原件保留：" + file.getAbsolutePath() + "）";
             Log.e("CastList", "Store load: file too large (" + file.length() + " bytes), read-only mode");
             return;
         }
@@ -201,7 +205,9 @@ public class Store {
             // 后续 save() 一律拒绝写入，避免把损坏内容当作最新状态覆盖回去。
             writable = false;
             // v5 P2-5: 记录错误摘要供前端显示（原文件保留不覆盖）
-            loadError = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            // build 162（v37 P2-03）：摘要里带上原件保留路径，方便远程排查（原文件绝不覆盖）
+            loadError = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())
+                    + "（原件保留：" + file.getAbsolutePath() + "）";
             Log.e("CastList", "Store load error (read-only mode): " + e.getMessage());
         } finally {
             if (r != null) try { r.close(); } catch (Exception ignored) {}
@@ -229,17 +235,27 @@ public class Store {
             // A04: 先完整序列化到内存字符串。任一元素异常时直接失败，绝不写出半截内容。
             String json = new JSONArray(records).toString();
             byte[] data = json.getBytes("UTF-8");
-            fos = new FileOutputStream(tmp);
-            fos.write(data);
-            fos.flush();
-            fos.getFD().sync(); // build 50 (R3): fsync 确保 rename 前数据真正落盘
-            fos.close();
-            fos = null;
-            ok = tmp.renameTo(file);
-            if (ok) {
-                rev++; // v42: 仅在真正落盘成功后递增版本号（R3 的 revision() 判定依赖此信号）
+            // build 162（v37 P2-03）：与 load() 同一 16MB 上限——超限拒绝写盘并进入只读保护，
+            // 绝不写出「下次启动 load 读不回来」的索引（旧实现能写不能读：重启即整份只读）。
+            if (data.length > MAX_INDEX_BYTES) {
+                writable = false;
+                loadError = "索引文件将超过 16MB 上限，已拒绝写盘并进入只读保护（原件保留）";
+                Log.e("CastList", "Store save refused: serialized " + data.length
+                        + " bytes > " + MAX_INDEX_BYTES + " bytes limit (read-only mode)");
+                ok = false;
             } else {
-                Log.e("CastList", "Store save: renameTo failed");
+                fos = new FileOutputStream(tmp);
+                fos.write(data);
+                fos.flush();
+                fos.getFD().sync(); // build 50 (R3): fsync 确保 rename 前数据真正落盘
+                fos.close();
+                fos = null;
+                ok = tmp.renameTo(file);
+                if (ok) {
+                    rev++; // v42: 仅在真正落盘成功后递增版本号（R3 的 revision() 判定依赖此信号）
+                } else {
+                    Log.e("CastList", "Store save: renameTo failed");
+                }
             }
         } catch (Exception e) {
             ok = false;
@@ -448,6 +464,44 @@ public class Store {
             return true;
         }
         return false;
+    }
+
+    /**
+     * build 160（v37 评审 P2-05）：按 URL 查「已保存记录」是否仍缺「本轮已拿到」的元数据字段。
+     *
+     * 旧口径（Poller 里用本次 SOAP 值判断 metaMissing）有个窗口：标题与时长在同一轮到达时，
+     * 时长先被 fillDurationIfMissing 回填、metaMissing 随即判 false 提前 return，
+     * 走不到 store.add→fillMissing——记录里的占位标题「(无标题)」永远补不上。
+     * 新口径：只看**已保存记录**缺什么、本轮能补什么；不改投屏时间与排序（不 touch）。
+     *
+     * @return true = 已存记录确有本轮可补的缺失字段（调用方值得再走一次 add→fillMissing）
+     */
+    public synchronized boolean metaMissingFor(String url, String title, String duration, String image) {
+        if (url == null || url.isEmpty()) return false;
+        for (int i = 0; i < records.size(); i++) {
+            JSONObject o = records.get(i);
+            if (!url.equals(o.optString("video_url", ""))) continue;
+            // 标题：已存空/占位，且本轮拿到真实标题 → 缺
+            String t = o.optString("title", "");
+            if ((t.isEmpty() || "null".equals(t) || "(无标题)".equals(t))
+                    && title != null && !title.isEmpty() && !"null".equals(title)
+                    && !"(无标题)".equals(title)) {
+                return true;
+            }
+            // 时长：已存缺失/0，且本轮拿到 >0 → 缺（fillDurationIfMissing 通常已在前面补过，此处兜底）
+            if (durationSeconds(o.optString("duration", "")) <= 0
+                    && duration != null && durationSeconds(duration) > 0) {
+                return true;
+            }
+            // 封面：已存空，且本轮拿到 → 缺
+            String img = o.optString("image_url", "");
+            if ((img.isEmpty() || "null".equals(img))
+                    && image != null && !image.isEmpty() && !"null".equals(image)) {
+                return true;
+            }
+            return false; // 找到该 URL 的记录，判断完毕
+        }
+        return false; // 无记录（同 URI 会话必已入库），不触发补全
     }
 
     /**

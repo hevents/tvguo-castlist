@@ -104,22 +104,35 @@ W.libRestorePicked();
 ok('全选后重建仍保持全选',boxes[0].checked===true&&boxes[1].checked===true,'');
 ok('全选后重建计数为 2',delBtn.textContent==='✕ 删除选中（2）',delBtn.textContent);
 
-// ---- 5) build 142: 批删请求的 500 条上限（P4-2） ----
+// ---- 5) build 142/164: 批删请求的 500 条上限（P4-2；P2-09 改为按列表当前显示顺序取前 500） ----
 let capturedUrl='';
 function thenable(){return {then:function(){return thenable();},catch:function(){return thenable();}};}
 global.showToast=function(){};
 global.pageFetch=function(url){capturedUrl=url;return thenable();};
+eval(extract('libBatchIds'));
 eval(extract('libDelSel'));
 function sentIds(){
   const q=(capturedUrl.split('?')[1]||'').split('&')[0];
   return decodeURIComponent(q).replace(/^ids=/,'').split(',');
 }
-W.libPicked={};
-for(let i=1;i<=800;i++)W.libPicked[String(i)]=1;
+// build 164（P2-09）：提交顺序 = #clipList .rpick 的 DOM 顺序（列表当前显示顺序），不再是 id 数值序
+boxes=[box(clip('0',0,false),5),box(clip('0',0,false),2),box(clip('0',0,false),8)];
+W.libPicked={'5':1,'2':1,'8':1};
 W.libDelSel();
 let sent=sentIds();
+ok('按显示顺序提交（非 id 升序）',sent.join(',')==='5,2,8',sent.join(','));
+boxes=[box(clip('0',0,false),3),box(clip('0',0,false),1)];
+W.libPicked={'3':1,'1':1,'99':1};
+W.libDelSel();
+sent=sentIds();
+ok('DOM 顺序优先，DOM 中不存在的 id 兜底补末',sent.join(',')==='3,1,99',sent.join(','));
+// 800 条：显示顺序 800→1（最新在前），只保留先显示的前 500
+boxes=[];for(let i=800;i>=1;i--)boxes.push(box(clip('0',0,false),i));
+W.libPicked={};for(let i=1;i<=800;i++)W.libPicked[String(i)]=1;
+W.libDelSel();
+sent=sentIds();
 ok('超 500 条时只提交 500 个 id',sent.length===500,String(sent.length));
-ok('截断保留最新（id 降序）',sent[0]==='800'&&sent[499]==='301','首 '+sent[0]+' 末 '+sent[499]);
+ok('截断保留列表显示顺序的前 500（显示序 800→1）',sent[0]==='800'&&sent[499]==='301','首 '+sent[0]+' 末 '+sent[499]);
 W.libPicked={};
 for(let i=1;i<=500;i++)W.libPicked[String(i)]=1;
 W.libDelSel();

@@ -15,9 +15,18 @@ const fs = require('fs');
 const path = require('path');
 const root = path.join(__dirname, '..');
 const read = function (p) { return fs.readFileSync(path.join(root, p), 'utf8'); };
-/** .bat 是 GBK 编码（chcp 936），按 GBK 解码；Node 缺 ICU 时退回 latin1（只断言 ASCII 部分） */
+/** build 159（v37 P2-12）：电脑端脚本在工作区位于根目录、在发布仓位于 scripts/ 子目录。
+ *  两处回退——干净检出发布仓后直接跑本测试不再 ENOENT（tests 与源码在两个仓里同文件）。 */
+const readWs = function (p) {
+  try { return fs.readFileSync(path.join(root, p), 'utf8'); }
+  catch (e) { return fs.readFileSync(path.join(root, 'scripts', p), 'utf8'); }
+};
+/** .bat 是 GBK 编码（chcp 936），按 GBK 解码；Node 缺 ICU 时退回 latin1（只断言 ASCII 部分）。
+ *  build 159（P2-12）：同样带 scripts/ 回退。 */
 function readGbk(p) {
-  const buf = fs.readFileSync(path.join(root, p));
+  let buf;
+  try { buf = fs.readFileSync(path.join(root, p)); }
+  catch (e) { buf = fs.readFileSync(path.join(root, 'scripts', p)); }
   try { return new TextDecoder('gbk').decode(buf); }
   catch (e) { return buf.toString('latin1'); }
 }
@@ -27,7 +36,7 @@ const store = read('apk_project/src/com/tvguo/castlist/Store.java');
 const ws = read('apk_project/src/com/tvguo/castlist/WebServer.java');
 const webdavBat = readGbk('电视果6-开启WebDAV.bat');
 const openBat = readGbk('电视果6-打开面板.bat');
-const openPs1 = read('tvguo-open_panel.ps1');
+const openPs1 = readWs('tvguo-open_panel.ps1');
 
 let pass = 0, fail = 0;
 function ok(n, c, d) {
@@ -88,7 +97,7 @@ ok('S10: ps1 不再用 return 结束（找不到设备的分支）',
 ok('S10: 调用方 bat 按 errorlevel 提示', /if errorlevel 2 \(/.test(openBat));
 
 // ---- BUILD_NO ----
-ok('BUILD_NO = 156', /private static final String BUILD_NO = "156";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
 ok('BUILD_TAG 仍由 BUILD_NO 派生', /private static final String BUILD_TAG = "build " \+ BUILD_NO;/.test(ws));
 
 console.log('---');

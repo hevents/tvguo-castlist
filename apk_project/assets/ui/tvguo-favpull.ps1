@@ -81,20 +81,65 @@ function Get-SafeFileName([string]$raw) {
     # 3) 去掉首尾空白与点（"." / ".." 会被清空）
     $n = $n.Trim().Trim('.')
     if ([string]::IsNullOrWhiteSpace($n)) { return "" }
-    # 4) 过长截断：保留扩展名。
-    #    服务端 safeFilename 是「标题截 80 + 拼 .mp4」→ 设备端文件名最长 84 字符；
-    #    对完整文件名直接截 80 会把 .mp4 切掉，落地文件没有扩展名、双击打不开。
+    # 4) 过长截断：保留扩展名 + 末尾的「 (n)」冲突序号（build 163 / v37 P1-06）。
+    #    旧实现只保扩展名：「 (2)」落在截断区被剪掉 → 「标题 (2).mp4」「标题 (3).mp4」
+    #    全塌缩成同一个 80 字符名，本地互相覆盖（三部视频只剩一个目标）。
+    #    服务端 safeFilename 是「标题截 80 + 拼 .mp4」→ 设备端文件名最长 84 字符，
+    #    对完整文件名直接截 80 会把 .mp4 切掉、落地文件没有扩展名、双击打不开。
     if ($n.Length -gt 80) {
-        $ext = [IO.Path]::GetExtension($n)
+        $ext = ""
+        try { $ext = [IO.Path]::GetExtension($n) } catch { }
+        $stem = $n
         if ($ext -and $ext.Length -lt 12 -and ($n.Length - $ext.Length) -gt 0) {
-            $keep = 80 - $ext.Length
-            if ($keep -lt 1) { $keep = 1 }
-            $n = $n.Substring(0, $keep) + $ext
+            $stem = $n.Substring(0, $n.Length - $ext.Length)
         } else {
-            $n = $n.Substring(0, 80)
+            $ext = ""
         }
+        $suffix = ""
+        $m = [regex]::Match($stem, '^(.*?)(\s\(\d{1,4}\))$')
+        if ($m.Success -and $m.Groups[1].Value.Length -gt 0) {
+            $stem = $m.Groups[1].Value
+            $suffix = $m.Groups[2].Value
+        }
+        $keep = 80 - $ext.Length - $suffix.Length
+        if ($keep -lt 1) { $keep = 1 }
+        if ($stem.Length -gt $keep) { $stem = $stem.Substring(0, $keep) }
+        $n = $stem + $suffix + $ext
     }
     return $n
+}
+
+# build 163（v37 P1-06）：本地唯一目标名——同一轮里不同 remote 映射到同一个本地名
+#（长标题截断后撞名 / 不同片同名）时，依次尝试「名 (2)」「名 (3)」…，复跑稳定、互不覆盖。
+# 判定：本轮已分配给别的片名的候选跳过；磁盘上已存在且大小正好等于 want 的候选视为
+# 「上次已下好的同一条目」→ 复用（主循环会走跳过分支，不重下）。
+$script:RemoteLocal = @{}
+$script:UsedLocal = @{}
+function Get-UniqueLocalName([string]$remote, [string]$base, [int64]$want) {
+    $key = $remote.ToLowerInvariant()
+    if ($script:RemoteLocal.ContainsKey($key)) { return $script:RemoteLocal[$key] }
+    $ext = [IO.Path]::GetExtension($base)
+    $stem = $base
+    if ($ext -and ($base.Length -gt $ext.Length)) { $stem = $base.Substring(0, $base.Length - $ext.Length) }
+    $cand = $base
+    $n = 1
+    while ($true) {
+        if (-not $script:UsedLocal.ContainsKey($cand.ToLowerInvariant())) {
+            $p = Join-Path $Dir $cand
+            if (-not [IO.File]::Exists($p)) { break }
+            if ($want -gt 0) {
+                $len = -1
+                try { $len = (Get-Item -LiteralPath $p).Length } catch { }
+                if ($len -eq $want) { break }
+            }
+        }
+        $n++
+        if ($n -gt 999) { return "" }
+        $cand = $stem + " (" + $n + ")" + $ext
+    }
+    $script:RemoteLocal[$key] = $cand
+    $script:UsedLocal[$cand.ToLowerInvariant()] = $key
+    return $cand
 }
 
 # ================= 方案A：地址自动发现 =================
@@ -262,7 +307,7 @@ function Scan-Prefix([string]$prefix, [int]$port) {
 
 function Read-CacheIp {
     try {
-        if (Test-Path $CachePath) {
+        if (Test-Path -LiteralPath $CachePath) {
             $t = [IO.File]::ReadAllText($CachePath).Trim()
             if ($t -match '^\d{1,3}(\.\d{1,3}){3}$') { return $t }
         }
@@ -301,25 +346,33 @@ function Resolve-Device {
 
 # ================= 下载（与旧版一致） =================
 
+# build 163（v37 P1-09）：.part 转正统一走这里——源路径用 -LiteralPath（标题里的 [ ] 等
+# 通配符字符不会被当成模式匹配），且必须 Move-Item 成功、目标确实存在、源已消失才返回 $true，
+# 失败不会被静默吞掉（旧版 Move-Item 失败后照样 return "ok"，文件其实没落地）。
+function Move-Part([string]$part, [string]$dest) {
+    try {
+        Move-Item -LiteralPath $part -Destination $dest -Force -ErrorAction Stop
+        if (-not $?) { return $false }
+        return ((Test-Path -LiteralPath $dest) -and (-not (Test-Path -LiteralPath $part)))
+    } catch { return $false }
+}
+
 # $remote = 设备上的文件名（用于 /dav/ 请求）；$safe = 净化后的本地文件名（用于落盘）
 function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string]$safe) {
     $dest = Join-Path $Dir $safe
     $part = $dest + ".part"
-    if (-not $Force -and (Test-Path $dest)) {
-        $len = (Get-Item $dest).Length
+    if (-not $Force -and (Test-Path -LiteralPath $dest)) {
+        $len = (Get-Item -LiteralPath $dest).Length
         if ($len -eq $want) { return "skip" }
     }
     $have = 0
-    if (Test-Path $part) { $have = (Get-Item $part).Length }
-    if ($have -gt $want) { Remove-Item $part -Force; $have = 0 }
+    if (Test-Path -LiteralPath $part) { $have = (Get-Item -LiteralPath $part).Length }
+    if ($have -gt $want) { Remove-Item -LiteralPath $part -Force; $have = 0 }
     # v27 P4-1: .part 已经是完整大小（上次 Move-Item 失败 / 两次运行撞车留下）时直接转正，
     # 不要再带 Range 续传——服务端会回 416，连续 3 次重试全失败，
     # 用户重跑脚本还是同一条路径，只能手工删 .part 才能恢复。
     if ($have -gt 0 -and $want -gt 0 -and $have -eq $want) {
-        try {
-            Move-Item -Force $part $dest
-            return "ok"
-        } catch { }
+        if (Move-Part $part $dest) { return "ok" }
     }
     $err = $null
     for ($try = 1; $try -le 3; $try++) {
@@ -342,13 +395,13 @@ function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string
                 $start = -1
                 if ($cr -match '^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$') { $start = [int64]$Matches[1] }
                 if ($start -lt 0) {
-                    if (Test-Path $part) { Remove-Item $part -Force }
+                    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
                     $have = 0
                     throw ("Content-Range 不可解析，已丢弃分片准备整份重下：{0}" -f $cr)
                 }
                 if ($start -ne $have) {
                     $expect = $have
-                    if (Test-Path $part) { Remove-Item $part -Force }
+                    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
                     $have = 0
                     throw ("Content-Range 起点不符（期望 {0}，实际 {1}），已丢弃分片准备整份重下" -f $expect, $start)
                 }
@@ -376,16 +429,17 @@ function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string
             if ($fs) { $fs.Close(); $fs = $null }
             $resp.Close(); $resp = $null
             if ($got -ne $want) { throw ("大小不符：收到 {0}，应为 {1}" -f $got, $want) }
-            Move-Item -Force $part $dest
-            return "ok"
+            if (Move-Part $part $dest) { return "ok" }
+            throw ("落盘失败：无法把 .part 转正为 " + $dest)
         } catch {
             $err = $_.Exception.Message
             if ($fs) { try { $fs.Close() } catch {} }
             if ($resp) { try { $resp.Close() } catch {} }
-            if (Test-Path $part) { $have = (Get-Item $part).Length } else { $have = 0 }
+            if (Test-Path -LiteralPath $part) { $have = (Get-Item -LiteralPath $part).Length } else { $have = 0 }
             # v27 P4-1: 服务端回 416（请求范围超出文件）但 .part 已经够大 —— 视为已下完，直接转正
             if ($err -match '416' -and $have -gt 0 -and $want -gt 0 -and $have -ge $want) {
-                try { Move-Item -Force $part $dest; return "ok" } catch { }
+                if (Move-Part $part $dest) { return "ok" }
+                $err = "落盘失败：无法把 .part 转正为 " + $dest
             }
             [Console]::WriteLine()
             Say ("  重试 {0}/3：{1}" -f $try, $err) "DarkYellow"
@@ -478,8 +532,17 @@ foreach ($r in $recs) {
         Say ("[{0}/{1}] 失败：取不到远端大小  {2}" -f $i, $recs.Count, $name) "Red"
         continue
     }
+    # build 163（v37 P1-06）：本地唯一目标名——截断撞名 / 不同片同名时依次 「名 (2)」「名 (3)」…，
+    # 同一条目复跑仍映射到同一个名字（已下好的走跳过、同长度 .part 续传）。
+    $baseName = $name
+    $name = Get-UniqueLocalName $remoteName $baseName $want
+    if (-not $name) {
+        $fail++
+        Say ("[{0}/{1}] 失败：同名冲突过多，已跳过  {2}" -f $i, $recs.Count, $baseName) "Red"
+        continue
+    }
     $dest = Join-Path $Dir $name
-    if (-not $Force -and (Test-Path $dest) -and ((Get-Item $dest).Length -eq $want)) {
+    if (-not $Force -and (Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -eq $want)) {
         $okSkip++
         Say ("[{0}/{1}] 跳过：已存在 {2} MB  {3}" -f $i, $recs.Count, (Mb $want), $name) "DarkGray"
         continue

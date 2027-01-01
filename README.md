@@ -2,8 +2,8 @@
 
 > 装在**电视果6**（Android TV 盒子）本机上的无界面 APK：抓取本机 DLNA 投屏视频直链，自动下载保存到电视果本地，并提供局域网 Web 面板查看 / 播放 / 管理。
 > 纯 Java + 原生 `ServerSocket` HTTP 服务，无 Gradle、无第三方依赖、无需 root。
-> 当前源码版本 **2.7**（`versionCode=26` / `versionName=2.7`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前值以 `apk_project/src/com/tvguo/castlist/WebServer.java` 的 `BUILD_TAG` 常量为准，每次构建自动 +1），不是产品版本。界面预览见 [screenshots/](screenshots/)。
-> **当前发布**：线上 [Release v2.7](https://github.com/hevents/tvguo-castlist/releases/tag/v2.7)（asset `tvguo-castlist-tv-2.7.zip`）。**v1.2 含 P0 下载阻断缺陷，请用 1.2.1 以上版本**。
+> 当前源码版本 **2.8**（`versionCode=27` / `versionName=2.8`，TV 版与手机版统一）；网页右上角的 `build NN` 是**内部构建序号**（当前值以 `apk_project/src/com/tvguo/castlist/WebServer.java` 的 `BUILD_TAG` 常量为准，每次构建自动 +1），不是产品版本。界面预览见 [screenshots/](screenshots/)。
+> **当前发布**：线上 [Release v2.8](https://github.com/hevents/tvguo-castlist/releases/tag/v2.8)（asset `tvguo-castlist-tv-2.8.zip`）。**v1.2 含 P0 下载阻断缺陷，请用 1.2.1 以上版本**。
 
 ---
 
@@ -15,15 +15,15 @@
 
 ## 发布物
 
-> **当前状态（2026-12-31）**：**线上 = [Release v2.7](https://github.com/hevents/tvguo-castlist/releases/tag/v2.7)**（对应内部构建 build 155~156：build 155 让 **HLS（m3u8）下载完成后自动补上视频时长**（累加 media playlist 的 `#EXTINF`，只在记录时长为空/为 0 时回填，直播快照不补）、build 156 修复**收藏页快速切换排序时旧请求晚到覆盖新排序结果**的问题（v35 独立复审唯一 P4 F12-R，加请求序号守卫）；详见 [CHANGELOG](CHANGELOG.md#27--2026-12-31)）。Release 只提供 `tvguo-castlist-tv-2.7.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。
+> **当前状态（2027-01-01）**：**线上 = [Release v2.8](https://github.com/hevents/tvguo-castlist/releases/tag/v2.8)**（对应内部构建 build 157~165：v37 外部评审 24 项整改全部闭环——下载正确性 / 断点续传 / 批删安全 / 收藏与网页交互修复，电脑端批量下载脚本长标题命名与特殊字符处理加固，构建脚本统一；详见 [CHANGELOG](CHANGELOG.md#28--2027-01-01)）。Release 只提供 `tvguo-castlist-tv-2.8.zip` 与 GitHub 自动生成的源码归档。**v1.2 含 P0 下载阻断缺陷，已由 1.2.1 取代**。下表为当前发布物清单。
 
 | 名称 | 装到哪 / 用途 | 怎么拿 |
 |---|---|---|
-| **`tvguo-castlist-tv-2.7.zip`** | 首次安装 / 日常使用 | [Release v2.7](https://github.com/hevents/tvguo-castlist/releases/tag/v2.7) **唯一自上传包**：内含 `tvguo-castlist-tv-2.7.apk` 与 5 个 BAT / PS1 脚本（`电视果6-打开面板.bat + tvguo-open_panel.ps1 + 电视果6-开启WebDAV.bat + tvguo-favpull.ps1 + 电视果6-收藏批量下载.bat`），**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
-| `tvguo-castlist-tv-2.7.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
-| `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v2.7` 自动生成，无需手动上传 |
+| **`tvguo-castlist-tv-2.8.zip`** | 首次安装 / 日常使用 | [Release v2.8](https://github.com/hevents/tvguo-castlist/releases/tag/v2.8) **唯一自上传包**：内含 `tvguo-castlist-tv-2.8.apk` 与 5 个 BAT / PS1 脚本（`电视果6-打开面板.bat + tvguo-open_panel.ps1 + 电视果6-开启WebDAV.bat + tvguo-favpull.ps1 + 电视果6-收藏批量下载.bat`），**全部扁平放在根目录、无 `scripts/` 子目录**；不含 `README.md`、不含截图 |
+| `tvguo-castlist-tv-2.8.apk` | 电视果（TV 版） | 上述 zip 解压即得（也可按「从源码编译」自行构建） |
+| `Source code (zip)` / `Source code (tar.gz)` | 完整源码 | GitHub 按 tag `v2.8` 自动生成，无需手动上传 |
 | `screenshots/*.png` | 6 张 TV 界面预览（空数据、默认配色） | 本仓库 [screenshots/](screenshots/)；**不随 Release 分发** |
-| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 2.7）；**需重新扫码安装**（不自动升级，第 32 次）；**若此前用网页上传过手机包，升级后要调 `/api/resetmobile` 清掉覆盖包**，否则设备仍提供旧包 |
+| 手机版 App | 手机 | **不单独发版**：装好 TV 版后打开面板主页 → 页尾二维码 → 手机扫码安装；版本随 TV 版统一（线上 zip 内为 2.8）；**需重新扫码安装**（不自动升级，第 33 次）；**若此前用网页上传过手机包，升级后要调 `/api/resetmobile` 清掉覆盖包**，否则设备仍提供旧包 |
 
 两者包名与签名均不同（`com.tvguo.castlist` / `com.tvguo.castlist.mobile`），互不冲突。手机端只是查看与控制，**数据全部来自电视果 TV 版**，手机端不保存播放历史，卸载重装无影响。TV 版只是局域网文件服务器，Android 不能跨设备装 App——是手机把 APK 下载下来由手机自己的安装器安装。
 
@@ -35,7 +35,7 @@
 
 ### 1. U 盘安装 TV 版（最简单，推荐）
 
-1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-2.7.zip` 并解压，把里面的 `tvguo-castlist-tv-2.7.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
+1. 从 [Releases](https://github.com/hevents/tvguo-castlist/releases) 下载 `tvguo-castlist-tv-2.8.zip` 并解压，把里面的 `tvguo-castlist-tv-2.8.apk` 拷到 U 盘（FAT32 / exFAT 均可）。
 2. U 盘插到电视果 USB 口，电视果会提示浏览 U 盘；在**文件管理器 / 媒体中心 / 本地文件**里找到 U 盘里的 APK，选中安装。
 3. 首次若提示「未知来源 / 禁止安装未知应用」，在弹窗里允许该来源后重试（只需一次）。
 4. 安装完成点 **「完成」**，**不要点「打开」** —— 点图标会启动带界面的 Activity，会被电视果固件约 0.2 秒后 `forceStopPackage`（见「三条必读」第 1 条）。
@@ -60,10 +60,10 @@ adb devices
 
 #### 2.2 安装并启动
 
-下载 `tvguo-castlist-tv-2.7.zip` 解压，取出 `tvguo-castlist-tv-2.7.apk` 后：
+下载 `tvguo-castlist-tv-2.8.zip` 解压，取出 `tvguo-castlist-tv-2.8.apk` 后：
 
 ```
-adb install -r tvguo-castlist-tv-2.7.apk
+adb install -r tvguo-castlist-tv-2.8.apk
 adb shell pm grant com.tvguo.castlist android.permission.WRITE_SECURE_SETTINGS
 adb shell am broadcast -a com.tvguo.castlist.START -n com.tvguo.castlist/.BootReceiver
 ```
@@ -165,7 +165,7 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 | 路径 | 作用 |
 |---|---|
 | `GET /api/list` | 记录、下载任务、磁盘统计等 JSON |
-| `GET /api/favorites?sort=` | 收藏列表（`favdate` / `name`） |
+| `GET /api/favorites?sort=` | 收藏列表（`favdate` / `date` / `name` / `size`） |
 | `GET /api/files?sort=` | 已下载文件列表（`date` / `name` / `size`） |
 | `GET /api/events` | SSE 事件流，数据指纹变化才推送 |
 | `GET /api/export` | 导出原始投屏记录 JSON |
@@ -179,15 +179,16 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 |---|---|
 | `GET /api/download?id=N` | 手动触发下载 |
 | `GET /api/delete?name=FILE` | 按文件名删除 |
-| `GET /api/deletefull?title=` | 级联删除（同文件所有记录 + 文件） |
-| `GET /api/deletebatch` | 批量删除 |
+| `GET /api/deletefull?id=&uuid=&sig=` | 级联删除（同文件所有记录 + 文件）；管理页也可用 `?name=&sig=`。`sig` 由 `/api/deletepreview` / `/api/deletebatchpreview` 返回，防「预览后删除范围已变」 |
+| `GET /api/deletebatchfull?names=&sig=` | 管理页批量级联删除（`sig` 来自 `/api/deletebatchpreview`） |
+| `GET /api/deletebatch?names=` | 旧版仅按名删文件（不动历史），保留给旧页面 / 手工调用 |
 | `GET /api/setresume?on=0\|1` | 开关开机自动重播 |
 | `GET /api/favorite`、`/api/favfile` | 收藏 / 取消收藏 |
 | `GET /api/playontv?name=FILE` | 让电视果播放器播放本地文件 |
 | `GET /api/setadb?on=1` | 开启 USB 调试 |
 | `GET /api/opensettings` | 打开系统设置 |
-| `GET /api/installapk` | 网页上传安装 APK（上传裸 APK 字节 → `PackageInstaller`；走 HTTP，不需要 ADB） |
-| `GET /api/uploadmobile`、`/api/resetmobile` | 覆盖 / 重置手机版包（v35 起无 UI，后端保留） |
+| `POST /api/installapk` | 网页上传安装 APK（上传裸 APK 字节 → `PackageInstaller`；走 HTTP，不需要 ADB） |
+| `POST /api/uploadmobile` | 覆盖手机版包；`GET /api/resetmobile` 重置（v35 起无 UI，后端保留） |
 | `GET /api/settheme?vars=` | 保存外观配色（变量名白名单 + 6 位 hex 校验，防 CSS 注入） |
 
 > **CSRF 规则**：写接口校验 `Origin` / `Sec-Fetch-Site`，跨站请求返回 403；**不带 `Origin` 的请求（手机 App / DLNA / curl）一律放行**，否则手机端无法工作。JSON 上下文用 `JSONObject.quote()` 转义（不用 HTML 转义），`/play/<name>` 的 title 则做 HTML 转义。
@@ -196,7 +197,7 @@ powershell -ExecutionPolicy Bypass -File scripts\tvguo-open_panel.ps1 -Ip 192.16
 
 **环境**：Windows + **Git Bash (MSYS2)** + **JDK 17**（`javac -source 8`）+ **Android SDK**（build-tools `34.0.0`、platform `android-34`）+ **Python 3**。不需要 Gradle / Android Studio。脚本使用 `cygpath` 与 `.exe` 工具，面向 Windows；Linux/macOS 需自行改造。
 
-可用环境变量覆盖：`ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）、`JAVA_HOME`、`TVGUO_BUILD_DIR`、`TVGUO_PYTHON`、`TVGUO_KEYSTORE`。
+可用环境变量覆盖：`ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）、`JAVA_HOME`、`TVGUO_BUILD_DIR`、`TVGUO_PYTHON`、`TVGUO_KS_PASS`（签名口令，默认 123456）、`TVGUO_KEYSTORE`、`OUT_DIR`（单编产物重定向，供成套发布脚本使用）。
 
 ```bash
 # 顺序不能反：TV 版 build.sh 会把手机版产物同步进 assets/mobile.apk
@@ -204,7 +205,13 @@ bash mobile_apk_project/build.sh     # -> tvguo-castlist-mobile.apk
 bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 
-若只想编译 TV 版，可跳过手机版——仓库已预置 `apk_project/assets/mobile.apk`（2.7 内置包），二维码开箱可用。
+成套发布（推荐，任意一步失败自动回滚旧产物、不留半截 APK）：
+
+```bash
+bash build_all.sh   # 手机版 + TV 版 + 内嵌哈希校验，一次到位
+```
+
+**不能**跳过手机版直接编 TV：`apk_project/build.sh` 内建**手机包版本闸门**（`apk_project/_mobile_gate.sh`）——`tvguo-castlist-mobile.apk` 缺失、或其 versionCode 与手机工程 Manifest 不一致时直接失败。仓库预置的 `apk_project/assets/mobile.apk` 只会作为**上一次成功构建**的快照与源码一起保持一致，不再作为「无需手机包就能编 TV」的依据（旧脚本因此会把**旧手机包**静默嵌进新 TV 包，v37 评审 P1-08 已移除）。
 
 **两个已知坑**：
 - `aapt2` 是两阶段工具，`link` **没有 `-S` 选项**（那是旧 aapt1 的）。必须先 `aapt2 compile --dir res -o res.zip`，再把 `res.zip` 作为**位置参数**传给 `link`。
@@ -230,7 +237,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 ```
 .
 ├── apk_project/                       # TV 版工程
-│   ├── AndroidManifest.xml            # versionCode=26 / versionName=2.7
+│   ├── AndroidManifest.xml            # versionCode=27 / versionName=2.8
 │   ├── build.sh
 │   ├── assets/
 │   │   ├── ui/                        # 面板 HTML 模板 + 公共 CSS/JS（UI-4 起）
@@ -240,7 +247,7 @@ bash apk_project/build.sh            # -> tvguo-castlist-tv.apk
 │   │   └── ic_launcher.png            # launcher 图标
 │   └── src/com/tvguo/castlist/        # Java 源码
 ├── mobile_apk_project/                # 手机版工程（随仓库开源，不单独发版）
-│   ├── AndroidManifest.xml            # versionCode=26 / versionName=2.7
+│   ├── AndroidManifest.xml            # versionCode=27 / versionName=2.8
 │   ├── build.sh
 │   ├── res/mipmap-xxxhdpi/ic_launcher.png
 │   └── src/com/tvguo/castlist/mobile/

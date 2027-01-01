@@ -67,16 +67,25 @@ for(i=0;i<boxes.length;i++)live[String(boxes[i].value)]=boxes[i];
 for(var k in window.libPicked){if(!window.libPicked.hasOwnProperty(k))continue;
 if(live.hasOwnProperty(k))live[k].checked=true;else delete window.libPicked[k];}
 window.libBulkSync();};
+/* build 164（v37 P2-09）：批删提交集合 = 按列表「当前显示顺序」排列的已勾选记录 id
+   （#clipList .rpick 的 DOM 顺序 = 服务端 Store.touch 置顶后的展示顺序，与用户看到的一致）。
+   libPicked 里若有 DOM 中不存在的 id（理论上 libRestorePicked 已剔除）补在末尾，防漏删。 */
+window.libBatchIds=function(){
+var out=[],boxes=document.querySelectorAll('#clipList .rpick');
+for(var i=0;i<boxes.length;i++){var v=String(boxes[i].value);
+if(window.libPicked[v])out.push(v);}
+for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k)&&out.indexOf(k)<0)out.push(k);}
+return out;};
 window.libDelSel=function(){
-var ids=[];for(var k in window.libPicked){if(window.libPicked.hasOwnProperty(k))ids.push(k);}
+var ids=window.libBatchIds();
 if(!ids.length){showToast('请先勾选要删除的记录','err');return;}
 /* build 142 (P4-2): 服务端 RecordBatch.MAX_IDS=500 且超限静默截断，保留的是 id 升序里的
    前 500（最旧的一批）；而列表按「新→旧」展示、按钮却报 800 条，用户既看不出一致性，
-   也不知道实际删哪一半。这里先按 id 降序（最新优先）截到 500，让删除集合与用户先看到的
-   那批对齐，并把「本次未提交多少条」写进确认框——不再让服务端偷偷丢掉一半。 */
+   也不知道实际删哪一半。这里截到 500，并把「本次未提交多少条」写进确认框——不再让服务端
+   偷偷丢掉一半。build 164（v37 P2-09）：截断口径由「id 降序」改为「列表当前显示顺序」
+   （libBatchIds，Store.touch 置顶后的展示顺序）——用户先看到哪 500 条就删哪 500 条。 */
 var dropped=0;
 if(ids.length>500){
-ids.sort(function(a,b){return Number(b)-Number(a);});
 dropped=ids.length-500;ids=ids.slice(0,500);}
 var q='ids='+ids.join(',');
 pageFetch('/api/recordbatchpreview?'+q).then(function(r){return r.json();}).then(function(p){
@@ -87,7 +96,7 @@ var msg='确定删除选中的 '+p.count+' 条历史记录？\n'+(names+more)
 +'\n\n这些记录在电视果上没有对应文件，删除只清理播放历史，不影响任何已下载的视频。\n删除后不可恢复。';
 if(p.favCount>0)msg+='\n⚠️ 其中 '+p.favCount+' 条是收藏记录，删除后收藏也会一并消失。';
 if(p.skipCount>0)msg+='\n另有 '+p.skipCount+' 条已有对应文件（可能刚下载完成），将被跳过。';
-if(dropped>0)msg+='\n⚠️ 一次最多删除 500 条：本次按「最新优先」只处理前 500 条，另有 '+dropped+' 条本次未提交（请分批删除）。';
+if(dropped>0)msg+='\n⚠️ 一次最多删除 500 条：本次按列表当前显示顺序只处理前 500 条，另有 '+dropped+' 条本次未提交（请分批删除）。';
 return askConfirm(msg).then(function(yes){if(!yes)return null;
 return pageFetch('/api/recordbatch?'+q+'&sig='+encodeURIComponent(p.sig||'')).then(function(r){return r.json();})
 .then(function(j){if(j&&j.code===409){showToast(j.msg||'列表已更新，请刷新后重试','err');
@@ -207,10 +216,13 @@ if(b<1073741824)return (b/1048576).toFixed(1)+'MB';
 return (b/1073741824).toFixed(2)+'GB';}
 function stopDownloadProgress(){if(window.__dlTimer){clearInterval(window.__dlTimer);
 if(window.__pageTimers)window.__pageTimers=window.__pageTimers.filter(function(t){return t!==window.__dlTimer;});
-window.__dlTimer=null;}}
+window.__dlTimer=null;}
+window.__dlBackoff=0;window.__dlRetryAt=0;}
 function pollDownloadProgress(){if(location.pathname!=='/')return stopDownloadProgress();
+/* build 164（v37 P3-02）：失败退避窗口内跳过本轮（定时器仍按 1s 走，不叠加请求） */
+if(window.__dlRetryAt&&Date.now()<window.__dlRetryAt)return;
 pageFetch('/api/jobs').then(function(r){return r.json();}).then(function(jobs){
-if(location.pathname!=='/')return;var bars=document.querySelectorAll('.clip-download'),active=0;
+if(location.pathname!=='/')return;window.__dlBackoff=0;window.__dlRetryAt=0;var bars=document.querySelectorAll('.clip-download'),active=0;
 for(var i=0;i<bars.length;i++){var el=bars[i],j=jobs[el.getAttribute('data-job')];
 if(!j||j.status!=='downloading')continue;active++;var pct=j.progress,total=j.total||0,size=j.size||0;
 var known=pct!=null&&pct>=0&&total>0,p=known?Math.max(0,Math.min(100,pct)):35;
@@ -238,9 +250,17 @@ if(fb&&jobs.freeBytes>=0)fb.textContent=dlFmt(jobs.freeBytes);
 if(jobs.totalBytes>0&&jobs.freeBytes>=0){var fr=document.getElementById('libFreeFill');
 if(fr){var p2=(jobs.totalBytes-jobs.freeBytes)*100/jobs.totalBytes;
 if(p2<0)p2=0;if(p2>100)p2=100;fr.style.width=p2+'%';}}}
-}).catch(function(){stopDownloadProgress();});}
+}).catch(function(){
+/* build 164（v37 P3-02）：一次 /api/jobs 失败（设备忙 / 瞬时断网）不再直接停掉轮询——
+   旧版 stopDownloadProgress() 让进度条永久冻结在失败那一刻。改为有在途进度条时
+   有限退避重试：1s → 2s → 4s（封顶 5s），最多 8 次；离开首页 / 没有进度条才停。 */
+if(location.pathname!=='/'||!document.querySelector('.clip-download')){stopDownloadProgress();return;}
+var n=(window.__dlBackoff||0)+1;
+if(n>8){stopDownloadProgress();return;}
+window.__dlBackoff=n;window.__dlRetryAt=Date.now()+Math.min(5000,1000*Math.pow(2,n-1));
+});}
 function startDownloadProgress(){if(window.__dlTimer)return;
-if(!document.querySelector('.clip-download'))return;pollDownloadProgress();
+if(!document.querySelector('.clip-download'))return;window.__dlBackoff=0;window.__dlRetryAt=0;pollDownloadProgress();
 window.__dlTimer=setInterval(pollDownloadProgress,1000);
 if(window.__pageTimers)window.__pageTimers.push(window.__dlTimer);}
 var es=new EventSource('/api/events');
