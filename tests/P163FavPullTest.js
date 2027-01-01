@@ -56,7 +56,7 @@ function canon(t) {
     .replace('$HintIp = "__IP__"', '$HintIp = "192.168.0.104"');
 }
 
-ok('BUILD_NO = 164', /private static final String BUILD_NO = "164";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
 
 // ---- P1-06：截断保扩展名 + 冲突号 ----
 const safeFn = between(src, 'function Get-SafeFileName(', '# build 163（v37 P1-06）');

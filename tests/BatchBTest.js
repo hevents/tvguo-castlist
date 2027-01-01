@@ -69,11 +69,11 @@ ok('F13: 未达阈值时仍隐藏提示条',
 ok('约束: 手机端仍不复用 convertView（每次新建 item）',
   /public View getView\(int position, View convertView, ViewGroup parent\) \{\s*LinearLayout item = new LinearLayout\(MainActivity\.this\);/.test(mob));
 ok('约束: 未引入 RecyclerView / androidx', !/androidx|RecyclerView/.test(mob));
-ok('约束: 版本号已随 v2.7 发版升为 26 / 2.7（手机清单）',
-  /android:versionCode="26"/.test(mman) && /android:versionName="2[.]7"/.test(mman));
+ok('约束: 版本号已随 v2.8 发版升为 27 / 2.8（手机清单）',
+  /android:versionCode="27"/.test(mman) && /android:versionName="2[.]8"/.test(mman));
 
 // ---- BUILD_NO ----
-ok('BUILD_NO = 164', /private static final String BUILD_NO = "164";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
 ok('BUILD_TAG 仍由 BUILD_NO 派生', /private static final String BUILD_TAG = "build " \+ BUILD_NO;/.test(ws));
 
 console.log('---');

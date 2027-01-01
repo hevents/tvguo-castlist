@@ -19,7 +19,8 @@ AJAR="$SDK/platforms/android-34/android.jar"
 PROJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$(cygpath -m "$PROJ")"
 OUTDIR="${OUT_DIR:-$(dirname "$PROJ")}"
-OUT="$OUTDIR/tvguo-castlist-tv.apk"
+# build 165（v37 批次 E 构建统一）：产物名可由 TVGUO_TV_ARTIFACT 覆盖（发布仓默认 tvguo-castlist-tv.apk，工作区默认 投屏列表.apk）
+OUT="$OUTDIR/${TVGUO_TV_ARTIFACT:-tvguo-castlist-tv.apk}"
 
 # Python：优先 TVGUO_PYTHON，其次 PATH 上的 python3 / python
 PY="${TVGUO_PYTHON:-}"

@@ -35,7 +35,7 @@ function extract(name) {
   return m[0];
 }
 
-ok('BUILD_NO = 164', /private static final String BUILD_NO = "164";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
 
 // ================= P2-09 =================
 const delSel = between(idx, 'window.libDelSel=function(){', '/* build 136: 分页导航');

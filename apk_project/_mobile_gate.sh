@@ -14,7 +14,9 @@
 mobile_gate_sync() {
   local proj="$1" outdir="$2" bt="${3:-C:/Android/build-tools/34.0.0}"
   local py="${PY:-python}"
-  local mob_pkg="$outdir/tvguo-castlist-mobile.apk"
+  # build 165（v37 批次 E 构建统一）：手机包产物名可由 TVGUO_MOBILE_ARTIFACT 覆盖——
+  # 发布仓默认 tvguo-castlist-mobile.apk，工作区默认 手机版.apk（脚本其余逐字一致）。
+  local mob_pkg="$outdir/${TVGUO_MOBILE_ARTIFACT:-tvguo-castlist-mobile.apk}"
   local mob_man="$(dirname "$proj")/mobile_apk_project/AndroidManifest.xml"
   local probe mob_vc apk_vc
 

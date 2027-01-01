@@ -5,6 +5,10 @@
 # 「新手机包 + 旧/坏 TV 包」的不配套产物。
 # 单独编译仍可直接跑两个子工程的 build.sh（OUT_DIR 缺省即原行为）。
 #
+# build 165（v37 批次 E / 闭环 v35 N-1）：工作区与发布仓共用同一份通用实现——
+#   暂存/构建目录走 ${TMPDIR:-/tmp}（不再写死 D:/...），Python / SDK / JDK 走环境变量或 PATH；
+#   两边唯一差异 = 根目录产物默认文件名（TVGUO_TV_ARTIFACT / TVGUO_MOBILE_ARTIFACT，可由环境变量覆盖）。
+#
 # build 152 (S3): ERR trap 覆盖发布阶段；同目录临时名 + mv 原子替换；
 # build 157（v37 P1-08）进仓库：原来仓库只有两个单编脚本、rm -f 会删掉本轮手机产物,
 # 现在改为「暂存目录 + 闸门 + 内嵌哈希校验」，与本文件同一套链路。
@@ -30,8 +34,13 @@ shutil.rmtree(sys.argv[1], ignore_errors=True)
 PYEOF
 mkdir -p "$STAGE"
 
+TV_ART="${TVGUO_TV_ARTIFACT:-tvguo-castlist-tv.apk}"
+MOB_ART="${TVGUO_MOBILE_ARTIFACT:-tvguo-castlist-mobile.apk}"
+export TVGUO_TV_ARTIFACT="$TV_ART" TVGUO_MOBILE_ARTIFACT="$MOB_ART"
+export TV_ART MOB_ART
+
 # 记录旧产物，失败时回滚（只恢复存在的文件，不删用户可能新增的东西）
-for f in tvguo-castlist-tv.apk tvguo-castlist-mobile.apk; do
+for f in "$TV_ART" "$MOB_ART"; do
   if [ -f "$ROOT/$f" ]; then cp "$ROOT/$f" "$STAGE/old_$f"; fi
 done
 
@@ -47,10 +56,10 @@ build152_atomic_install() {
 }
 
 build152_restore_old() {
-  for f in tvguo-castlist-tv.apk tvguo-castlist-mobile.apk; do
+  for f in "$TV_ART" "$MOB_ART"; do
     if [ -f "$STAGE/old_$f" ]; then build152_atomic_install "$STAGE/old_$f" "$ROOT/$f"; fi
   done
-  for f in tvguo-castlist-tv.apk tvguo-castlist-mobile.apk; do
+  for f in "$TV_ART" "$MOB_ART"; do
     for t in "$ROOT/$f.new."*; do
       if [ -f "$t" ]; then
         "$PY" -c "import os,sys; os.path.exists(sys.argv[1]) and os.remove(sys.argv[1])" "$t"
@@ -75,8 +84,10 @@ trap build152_on_err ERR
 B152_RELEASED=0
 
 echo "=== [0/5] 清单安全校验（<uses-sdk> 与 BootReceiver 权限门禁） ==="
-for mf in "$ROOT/apk_project/AndroidManifest.xml"; do
-  if [ ! -f "$mf" ]; then echo "SKIP 清单不存在：$mf"; continue; fi
+# 工作区会顺带校验发布副本（github_release/tvguo-castlist/...，存在才查）；发布仓自身布局下只查第一项
+for mf in "$ROOT/apk_project/AndroidManifest.xml" \
+          "$ROOT/github_release/tvguo-castlist/apk_project/AndroidManifest.xml"; do
+  if [ ! -f "$mf" ]; then continue; fi
   if ! grep -q '<uses-sdk' "$mf"; then
     echo "RELEASE_FAILED: 缺少 <uses-sdk>（targetSdk 会退化）—— $mf"; exit 1
   fi
@@ -99,8 +110,8 @@ echo "=== [3/5] 校验 TV 内嵌包 == 暂存手机包 ==="
 if ! STAGE="$STAGE" "$PY" - <<'PYEOF'
 import os, sys, zipfile, hashlib
 stage = os.environ['STAGE']
-tv = os.path.join(stage, 'tvguo-castlist-tv.apk')
-mb = os.path.join(stage, 'tvguo-castlist-mobile.apk')
+tv = os.path.join(stage, os.environ['TV_ART'])
+mb = os.path.join(stage, os.environ['MOB_ART'])
 z = zipfile.ZipFile(tv)
 names = [n for n in z.namelist() if n.endswith('mobile.apk')]
 if len(names) != 1:
@@ -109,15 +120,15 @@ a = hashlib.md5(z.read(names[0])).hexdigest()
 b = hashlib.md5(open(mb, 'rb').read()).hexdigest()
 print('embedded:', a, ' disk:', b)
 if a != b:
-    print('MISMATCH: embedded mobile.apk != tvguo-castlist-mobile.apk'); sys.exit(1)
+    print('MISMATCH: embedded mobile.apk != ' + os.environ['MOB_ART']); sys.exit(1)
 PYEOF
 then
   build152_restore_old; echo "RELEASE_FAILED: embedded hash mismatch"; exit 1
 fi
 
 echo "=== [4/5] 一次性发布到仓库根目录（原子替换） ==="
-build152_atomic_install "$STAGE/tvguo-castlist-mobile.apk" "$ROOT/tvguo-castlist-mobile.apk"
-build152_atomic_install "$STAGE/tvguo-castlist-tv.apk" "$ROOT/tvguo-castlist-tv.apk"
+build152_atomic_install "$STAGE/$MOB_ART" "$ROOT/$MOB_ART"
+build152_atomic_install "$STAGE/$TV_ART" "$ROOT/$TV_ART"
 B152_RELEASED=1
 "$PY" - "$STAGE" <<'PYEOF'
 import shutil, sys
@@ -127,7 +138,7 @@ PYEOF
 echo "=== [5/5] 产物摘要 ==="
 "$PY" - <<'PYEOF'
 import hashlib, os
-for p in ['tvguo-castlist-tv.apk', 'tvguo-castlist-mobile.apk']:
+for p in [os.environ['TV_ART'], os.environ['MOB_ART']]:
     if not os.path.isfile(p):
         print('MISSING: ' + p); raise SystemExit(1)
     print(hashlib.md5(open(p, 'rb').read()).hexdigest() + '  ' + p)
