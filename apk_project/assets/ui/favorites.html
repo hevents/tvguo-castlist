@@ -15,6 +15,8 @@
 </div>
 <section id="favList" class="clips loading" aria-label="收藏的视频">加载中…</section>
 <script>
+/* build 170（v38 P3-01）：本页脚本每次执行（含软导航重插入）取新 epoch；旧页请求落地即丢弃 */
+var favEpoch = window.newPageEpoch ? window.newPageEpoch() : 0;
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 /* build 85: 与播放列表 dlFmt 同口径（>=1024 用 KB），不再显示 801781B 这类裸字节。 */
@@ -60,9 +62,13 @@ function loadFav(){
    可能后到（服务端逐条 File.isFile()/length()，冷缓存较慢），若照旧处理会按旧的
    reqSort 重绘并写 favSig，列表顺序与工具栏高亮不一致，直到下次刷新才恢复。
    发请求时取 mySeq=++favSeq，响应回来时序号已过期就整段丢弃。 */
-var reqSort=favSortBy,reqDesc=favDesc[reqSort],mySeq=++favSeq;
-fetch('/api/favorites?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
-if(mySeq!==favSeq||location.pathname!=='/favorites')return;
+var reqSort=favSortBy,reqDesc=favDesc[reqSort],mySeq=++favSeq,myEpoch=favEpoch;
+/* build 170（v38 P3-01）：改用 pageFetch（软导航 stopOldPage 统一 abort）
+   + 跨脚本重执行的 epoch 守卫（旧页响应晚到不得改写新页列表/排序高亮）。
+   myEpoch 在 loadFav 内快照为局部变量：脚本重执行会重写全局 favEpoch，
+   旧回调不能读全局变量（会误判为新页）。 */
+pageFetch('/api/favorites?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
+if(myEpoch!==window.__curPageEpoch||mySeq!==favSeq||location.pathname!=='/favorites')return;
 favReady=true;if(favPending){favPending=false;setTimeout(favSchedule,0);}
 /* build 150: 服务端默认方向 —— favdate/date/size 倒序，name 升序（与管理页一致）；与想要的方向不一致就 reverse */
 var srvDesc=(reqSort==='favdate'||reqSort==='date'||reqSort==='size');if(reqDesc!==srvDesc)d.reverse();
@@ -102,7 +108,8 @@ h+='<a class="btn fav on" href="/api/favorite?id='+x.id+'&uuid='+encodeURICompon
 +'onclick="return favToggle(this)">★ 取消收藏</a>'
 +'</div></article>';}}
 var fe=document.getElementById('favList');fe.innerHTML=h;fe.className='clips';}
-).catch(function(){favSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试，不永久停在「加载失败」 */
+).catch(function(e){if(e&&e.name==='AbortError')return;
+if(myEpoch!==window.__curPageEpoch||mySeq!==favSeq)return;favSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试，不永久停在「加载失败」 */
 var fe=document.getElementById('favList');
 if(fe&&!fe.querySelector('.clip,.empty'))fe.innerHTML='<p class="st">加载失败，正在重试…</p>';
 if(favRetryTimer)clearTimeout(favRetryTimer);

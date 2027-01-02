@@ -30,14 +30,14 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 
 // 区段
 const prog = between(ws, 'private long downloadProgressive(String url, File out, JSONObject job) throws IOException {', 'private long probeContentLength(');
 const doHttp = between(ws, 'private long doHttpDownload(String url, File out, long exist, JSONObject j) throws IOException {', 'private long downloadHls(');
 const hls = between(ws, 'private long downloadHls(', 'private String[] httpGetText(');
 const publish = between(ws, 'private void publishFile(File tmp, File target) throws IOException {', 'private long downloadHls(');
-const ensure = between(ws, 'private synchronized boolean ensureSpace(long required, File exclude, long reserveOverride, JSONObject cancelJob)', 'private class Handler implements Runnable');
+const ensure = between(ws, 'private synchronized SpaceCheck ensureSpaceEx(long required, File exclude, long reserveOverride, JSONObject cancelJob)', 'private class Handler implements Runnable');
 const csp = between(ws, 'private void cleanupStaleParts()', 'private void cleanupOldBackups()');
 const cancelBranch = between(ws, 'if (jobCanceled(j)) {', 'JSONObject err = new JSONObject();');
 const orphan = between(ws, 'private boolean discardIfOrphaned(String id, JSONObject job, File finalOut)', 'private void cancelJob(String id)');
@@ -46,12 +46,13 @@ const orphan = between(ws, 'private boolean discardIfOrphaned(String id, JSONObj
 ok('P1-02: parseContentRange 完整解析（start/end/total）',
   /private static long\[\] parseContentRange\(String cr\) \{/.test(ws)
   && /return new long\[\]\{start, end, total\};/.test(ws));
-ok('P1-02: 206 分支解析实体总长并写进 job',
-  /long\[\] crParts = parseContentRange\(cr\);[\s\S]{0,200}jobPut\(j, "crTotal", crTotal\);/.test(doHttp));
+ok('P1-02: 206 分支解析实体总长并写进 job（build 167：数字总长 crTotal / 未知标 crTotalUnknown）',
+  /long\[\] crParts = parseContentRange\(cr\);[\s\S]{0,600}jobPut\(j, "crTotal", crTotal\);/.test(doHttp)
+  && /ContentRangePolicy\.totalUnknown\(true, crTotal\)/.test(doHttp));
 ok('P1-02: 区间终点与 Content-Length 互校（不一致只记日志，按实收核对）',
   /Content-Range 区间与 Content-Length 不一致/.test(doHttp));
-ok('P1-02: 进度分母优先用 206 声明的实体总长',
-  /long remote = \(crTotal > 0\) \? crTotal : \(need > 0\) \? \(base \+ need\) : \(j == null \? 0 : j\.optLong\("total", 0\)\);/.test(doHttp));
+ok('P1-02: 进度分母优先用 206 声明的实体总长（build 167：ContentRangePolicy.progressDenominator）',
+  /long remote = ContentRangePolicy\.progressDenominator\(sawRange206, crTotal, need, base,/.test(doHttp));
 ok('P1-02: HEAD 失败但 206 声明总长 → 转已知总长循环补齐（不把一次响应当全部）',
   /length known via Content-Range \("\s*\+ crTotal \+ "B\), fill the rest: /.test(prog)
   && /remoteLen = crTotal;/.test(prog)
@@ -87,10 +88,11 @@ ok('P1-01: 重启后续传先读旁路 meta 绑定实体',
   /JSONObject rm = ResumeMeta\.read\(out\);/.test(prog));
 ok('P1-01: 长度对不上 → 整份重下（不拼接）',
   /entity length changed \("\s*\+ mLen \+ " -> "\s*\+ remoteLen[\s\S]{0,200}无法删除旧断点/.test(prog));
-ok('P1-01: 旧断点无 meta 而本轮已知实体 → 无法绑定，整份重下',
-  /resume meta missing but entity known — discard partial, redownload:/.test(prog));
-ok('P1-01: 双方都拿不到实体信息 → 维持旧「盲续传」行为',
-  /维持旧「盲续传」行为/.test(prog));
+ok('P1-01: 旧断点无/不可信 meta → 无法绑定，整份重下（build 167：ResumePolicy.entryUsable）',
+  /resume evidence missing\/untrusted — discard partial and redownload whole:/.test(prog)
+  && /ResumePolicy\.entryUsable\(rm != null, mV, mK, mLen, remoteLen\)/.test(prog));
+ok('P1-01: 盲续传已删除（build 167：无可信依据一律丢弃，不再维持旧行为）',
+  !/维持旧「盲续传」行为/.test(prog) && !/freshV/.test(prog));
 ok('P1-01: 绑定旧断点实体（If-Range + ETag 变化检查生效）',
   /jobPut\(job, "validator", mV\);/.test(prog));
 ok('P1-01: 「已下满」捷径先核实体前缀（R03：不再只信 HEAD）',
@@ -107,8 +109,9 @@ ok('P1-01: 下载启动即写旁路 meta（中断后可核对）',
   || /writeResumeMeta\(out, job\);[\s\S]{0,80}\/\/ v17: 长度探测失败时尽力下载一次/.test(prog));
 ok('P1-01: 重试每轮成功后刷新旁路 meta',
   /total = doHttpDownload\(url, out, total, job\);\s*\n\s*writeResumeMeta\(out, job\);/.test(prog));
-ok('P1-01: 206 带 ETag 而 HEAD 没拿到 → 采纳为实体标识',
-  /HEAD 没拿到实体标识而本次 206 带 ETag → 采纳/.test(doHttp));
+ok('P1-01: 206 带可信强 ETag/LM 而 HEAD 没拿到 → 采纳（build 167：弱 ETag 忽略）',
+  /本次 206 带可信强 ETag\/LM 而此前无依据 → 采纳/.test(doHttp)
+  && /String\[\] pk = EntityTrust\.pick\(conn\.getHeaderField\("ETag"\), conn\.getHeaderField\("Last-Modified"\)\);/.test(doHttp));
 ok('P1-01: 实体换代重下后刷新旁路 meta（不留旧实体标识）',
   /restart download published: [\s\S]{0,300}writeResumeMeta\(out, j\);/.test(doHttp));
 ok('P1-01: publishFile 成功即成对回收旁路 meta（两条成功路径）',

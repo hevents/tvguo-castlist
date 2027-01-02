@@ -6,7 +6,7 @@
  *   - 产物名可由 TVGUO_TV_ARTIFACT / TVGUO_MOBILE_ARTIFACT 覆盖：工作区默认 投屏列表.apk / 手机版.apk，
  *     发布仓默认 tvguo-castlist-tv.apk / tvguo-castlist-mobile.apk
  *   - 工作区与发布仓同名脚本「除产物名默认值外」逐字一致（唯一实现，不再漂移）
- *   - 双清单（工作区 + 发布仓，TV + 手机）= versionCode 27 / versionName 2.8；BUILD_NO = 165
+ *   - 双清单（工作区 + 发布仓，TV + 手机）= 当前发版版本号（v2.9 起为 versionCode 28 / versionName 2.9）；BUILD_NO = 170
  *
  * 运行：node tests/P165ReleaseScriptTest.js（工作区与发布仓干净目录均可跑）
  */
@@ -34,7 +34,7 @@ function norm(s) {
 }
 
 const scripts = ['apk_project/build.sh', 'mobile_apk_project/build.sh', 'apk_project/_mobile_gate.sh', 'build_all.sh'];
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 170', /private static final String BUILD_NO = "170";/.test(ws));
 
 // ---- 1) 工作区脚本无 D:/ 目录硬编码 ----
 for (const rel of scripts) {
@@ -82,7 +82,7 @@ if (isWs) {
   }
 }
 
-// ---- 4) 版本号 2.8 / 27（工作区 + 发布仓；TV + 手机） ----
+// ---- 4) 版本号 2.9 / 28（工作区 + 发布仓；TV + 手机） ----
 const manifests = [path.join(root, 'apk_project/AndroidManifest.xml'), path.join(root, 'mobile_apk_project/AndroidManifest.xml')];
 if (isWs) {
   manifests.push(path.join(repoRoot, 'apk_project/AndroidManifest.xml'));
@@ -90,8 +90,8 @@ if (isWs) {
 }
 for (const m of manifests) {
   const s = rd(m);
-  ok('清单 27 / 2.8: ' + path.relative(root, m).replace(/\\/g, '/'),
-    /android:versionCode="27"/.test(s) && /android:versionName="2\.8"/.test(s));
+  ok('清单 28 / 2.9: ' + path.relative(root, m).replace(/\\/g, '/'),
+    /android:versionCode="28"/.test(s) && /android:versionName="2\.9"/.test(s));
 }
 
 // ---- 5) 无 alert( / D:/ 硬编码（gate 探测副本走 TMPDIR） ----

@@ -84,6 +84,12 @@ window.showToast=function(msg,type){
 /* ---------- 软导航 + 页面生命周期（build 58~60 契约） ---------- */
 if(!window.__softNavInstalled){
 window.__softNavInstalled=true;
+/* build 170（v38 P3-01）：跨软导航的页面身份 epoch。
+   panel.js 只加载一次不被软导航重跑；每次页面脚本重执行 newPageEpoch() 取新值，
+   stopOldPage() 离开即递增使旧页在途请求全部过期（与 pageFetch abort 双保险）。 */
+window.__pageEpoch=0;window.__curPageEpoch=0;
+window.newPageEpoch=function(){window.__curPageEpoch=++window.__pageEpoch;return window.__curPageEpoch;};
+window.isPageEpoch=function(e){return e===window.__curPageEpoch;};
 var routes={'/':1,'/favorites':1,'/manage':1,'/status':1},shownPath=location.pathname,busy=false,queued=null,controller=null;
 window.__pageTimers=[];window.__pageControllers=[];window.__pageListeners=[];
 // v4 P3-4: 可选 ownList——调用方可登记自己的 controller，停止自己的轮询时只 abort 自己那部分，
@@ -112,6 +118,8 @@ function stopOldPage(){
   try{if(window.favTimer){clearTimeout(window.favTimer);window.favTimer=null;}}catch(e){}
   try{if(window.mgrTimer){clearTimeout(window.mgrTimer);window.mgrTimer=null;}}catch(e){}
   window.es=null;window.mgrEs=null;window.__dlTimer=null;
+  /* build 170（v38 P3-01）：离开即作废旧页身份（旧响应即使未及 abort 落地也会被守卫丢弃） */
+  window.__curPageEpoch=++window.__pageEpoch;
 }
 window.addEventListener('pagehide',function(e){if(!e.persisted)stopOldPage();});
 function runScript(old){return new Promise(function(resolve){

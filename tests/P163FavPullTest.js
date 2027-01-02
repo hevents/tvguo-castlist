@@ -56,10 +56,10 @@ function canon(t) {
     .replace('$HintIp = "__IP__"', '$HintIp = "192.168.0.104"');
 }
 
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 
 // ---- P1-06：截断保扩展名 + 冲突号 ----
-const safeFn = between(src, 'function Get-SafeFileName(', '# build 163（v37 P1-06）');
+const safeFn = between(src, 'function Get-SafeFileName(', '# build 168（v38 P1-06）');
 ok('P1-06: Get-SafeFileName 拆出末尾「 (n)」冲突号',
   /\[regex\]::Match\(\$stem, '\^\(\.\*\?\)\(\\s\\\(\\d\{1,4\}\\\?\)\$'\)\)/.test(safeFn) || /\\s\\\(\\d\{1,4\}\\\)/.test(safeFn),
   'regex=' + (/\\s\\\(\\d\{1,4\}\\\)/.test(safeFn)));
@@ -70,24 +70,38 @@ ok('P1-06: 截断后拼回 基名 + 冲突号 + 扩展名',
 ok('P1-06: 旧口径（只保扩展名、把 (n) 剪掉）已移除',
   !/\$n = \$n\.Substring\(0, 80 - \$ext\.Length\) \+ \$ext/.test(src));
 
-// ---- P1-06：本地唯一目标名 ----
-const uniqFn = between(src, 'function Get-UniqueLocalName(', '# ================= 方案A');
-ok('P1-06: Get-UniqueLocalName 存在且带 remote→本地名 / 本轮占用 两张表',
-  /function Get-UniqueLocalName\(\[string\]\$remote, \[string\]\$base, \[int64\]\$want\)/.test(src)
-  && /\$script:RemoteLocal = @\{\}/.test(src) && /\$script:UsedLocal = @\{\}/.test(src));
-ok('P1-06: 同一 remote 复跑返回同一本地名（大小写不敏感）',
-  /\$key = \$remote\.ToLowerInvariant\(\)/.test(uniqFn)
-  && /if \(\$script:RemoteLocal\.ContainsKey\(\$key\)\) \{ return \$script:RemoteLocal\[\$key\] \}/.test(uniqFn));
-ok('P1-06: 候选冲突时递增「 (n)」，上限 999 后返回空',
-  /\$cand = \$stem \+ " \(" \+ \$n \+ "\)" \+ \$ext/.test(uniqFn)
-  && /if \(\$n -gt 999\) \{ return "" \}/.test(uniqFn));
-ok('P1-06: 磁盘已有同名且长度等于 want 视为同一条目可复用（跳过/续传旧行为不变）',
-  /\[IO\.File\]::Exists\(\$p\)/.test(uniqFn) && /if \(\$len -eq \$want\) \{ break \}/.test(uniqFn));
-ok('P1-06: 主循环先取唯一名再算 dest，无可用名计失败',
-  /\$baseName = \$name\n\s+\$name = Get-UniqueLocalName \$remoteName \$baseName \$want/.test(src)
-  && /if \(-not \$name\) \{[\s\S]{0,260}同名冲突过多[\s\S]{0,120}continue/.test(src));
-ok('P1-06: 主循环 dest 判定用唯一名（$dest = Join-Path $Dir $name）',
-  /\$dest = Join-Path \$Dir \$name/.test(src));
+// ---- P1-06（build 168 改写）：持久化映射 + 本地名分配 ----
+const mapFn = between(src, 'function ConvertTo-MapField(', '# ================= 方案A');
+ok('P1-06: 旧内存映射已移除，改为持久化映射函数（Read/Save/Set-FavMapEntry/Resolve-LocalName/Find-FreeLocalName）',
+  !/function Get-UniqueLocalName\(/.test(src) && !/\$script:RemoteLocal/.test(src)
+  && /function Read-FavMap \{/.test(mapFn) && /function Save-FavMap \{/.test(mapFn)
+  && /function Set-FavMapEntry\(/.test(mapFn) && /function Resolve-LocalName\(/.test(mapFn)
+  && /function Find-FreeLocalName\(/.test(mapFn));
+ok('P1-06: 映射文件 收藏文件映射.txt + UTF-8 无 BOM + .tmp 原子替换',
+  /\$MapPath = Join-Path \$Root "收藏文件映射\.txt"/.test(src)
+  && /WriteAllText\(\$tmpPath, \$sb\.ToString\(\), \$Utf8NoBom\)/.test(mapFn)
+  && /Move-Item -LiteralPath \$tmpPath -Destination \$MapPath -Force -ErrorAction Stop/.test(mapFn));
+ok('P1-06: 同一 remote 大小写不敏感查映射；命中且本地长度==want 且非 -Force → skip',
+  /\$key = \$remote\.ToLowerInvariant\(\)/.test(mapFn)
+  && /\$script:FavMap\.ContainsKey\(\$key\)/.test(mapFn)
+  && /if \(\$len -eq \$want\) \{[\s\S]{0,180}if \(-not \$Force\) \{ return @\{ Name = \$ml; Action = "skip" \} \}/.test(mapFn));
+ok('P1-06: 有映射但长度 != want → 不覆盖旧文件，同 stem 另分配 「 (n)」（n 从 2 起）',
+  /内容已变（长度不同）：不覆盖旧文件/.test(mapFn)
+  && /Find-FreeLocalName \$sp\.Stem \$sp\.Ext 2/.test(mapFn));
+ok('P1-06: 无映射一律归属不明——不再按磁盘同名同长跳过/复用',
+  /无映射：归属不明/.test(mapFn)
+  && /Find-FreeLocalName \$sp\.Stem \$sp\.Ext 1/.test(mapFn)
+  && !/if \(\$len -eq \$want\) \{ break \}/.test(src));
+ok('P1-06: 空位判定 = 未被任何映射占用 + <cand> 与 <cand>.part 都不存在，上限 999',
+  /function Test-LocalNameFree\(\[string\]\$name\)/.test(mapFn)
+  && /LocalOwner\.ContainsKey\(\$name\.ToLowerInvariant\(\)\)/.test(mapFn)
+  && /Test-Path -LiteralPath \(\$p \+ "\.part"\)/.test(mapFn)
+  && /while \(\$n -le 999\)/.test(mapFn)
+  && /\$cand = \$baseStem \+ " \(" \+ \$n \+ "\)" \+ \$ext/.test(mapFn));
+ok('P1-06: 主循环 Resolve-LocalName 决定 skip/下载，成功后 Set-FavMapEntry 写回映射',
+  /\$baseName = \$name\n\s+\$pick = Resolve-LocalName \$remoteName \$baseName \$want/.test(src)
+  && /if \(\(-not \$name\) -or \(\$pick\.Action -eq "fail"\)\) \{[\s\S]{0,260}同名冲突过多[\s\S]{0,120}continue/.test(src)
+  && /if \(\$res -eq "ok"\) \{[\s\S]{0,160}Set-FavMapEntry \$remoteName \$want \$name/.test(src));
 
 // ---- P1-09：全链 -LiteralPath ----
 const saveOne = between(src, 'function Save-One(', '# ================= 主流程');
@@ -113,10 +127,11 @@ ok('P1-09: 转正失败不再被吞（throw 落盘失败，不再直接 return o
   && !/Move-Item -Force \$part \$dest/.test(saveOne));
 ok('P1-09: 缓存文件 Read-CacheIp 用 -LiteralPath $CachePath',
   /if \(Test-Path -LiteralPath \$CachePath\) \{/.test(src));
-ok('P1-09: 主循环 dest 的 Test-Path / Get-Item 均带 -LiteralPath',
+ok('P1-09: 主循环 dest 仍用 Join-Path；跳过/同名判定改由 Resolve-LocalName（无裸 Test-Path $dest）',
   mainLoop.length > 500
-  && /\(Test-Path -LiteralPath \$dest\)/.test(mainLoop)
-  && /\(Get-Item -LiteralPath \$dest\)\.Length/.test(mainLoop)
+  && /\$dest = Join-Path \$Dir \$name/.test(mainLoop)
+  && /\$pick = Resolve-LocalName \$remoteName \$baseName \$want/.test(mainLoop)
+  && !/Test-Path -LiteralPath \$dest/.test(mainLoop)
   && !/\(Test-Path \$/.test(mainLoop) && !/\(Get-Item \$/.test(mainLoop));
 ok('P1-09: .part 超长删除 / Content-Range 不符丢片也走 -LiteralPath',
   /if \(\$have -gt \$want\) \{ Remove-Item -LiteralPath \$part -Force; \$have = 0 \}/.test(saveOne)
@@ -143,10 +158,12 @@ ok('副本: 主副本 md5 与发布仓 scripts 一致（工作区 layout 时）'
 // ---- 静态结构自检 ----
 ok('结构: 花括号数量平衡', (src.match(/\{/g) || []).length === (src.match(/\}/g) || []).length,
   'open=' + (src.match(/\{/g) || []).length + ' close=' + (src.match(/\}/g) || []).length);
-ok('结构: 新增 3 个函数各仅定义一次',
+ok('结构: 关键函数各仅定义一次',
   (src.match(/function Get-SafeFileName\(/g) || []).length === 1
-  && (src.match(/function Get-UniqueLocalName\(/g) || []).length === 1
-  && (src.match(/function Move-Part\(/g) || []).length === 1);
+  && (src.match(/function Resolve-LocalName\(/g) || []).length === 1
+  && (src.match(/function Move-Part\(/g) || []).length === 1
+  && (src.match(/function Read-FavMap \{/g) || []).length === 1
+  && (src.match(/function Save-FavMap \{/g) || []).length === 1);
 ok('结构: 主流程仍以 exit 0 / exit 1 收尾',
   /\nif \(\$fail -gt 0\) \{ exit 1 \} else \{ exit 0 \}/.test(src));
 

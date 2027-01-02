@@ -55,16 +55,28 @@ public final class ResumeMeta {
      * 写入旁路 meta（原子：先写同目录临时文件再 rename）。
      * validator 可为空串（源不提供 ETag/Last-Modified）；len 可为 0（长度未知）。
      * 任何失败都静默忽略——meta 只是「能核对就核对」的增强，绝不能阻断下载本身。
+     * build 167（v38 P1-01）：旧三参签名保留，按值推断 k；新调用走四参 write(..., kind)。
      */
     static void write(File base, String validator, long len) {
+        write(base, validator, len, EntityTrust.classify(validator));
+    }
+
+    /**
+     * build 167（v38 P1-01）：写 `{"v":校验器,"len":已核实总长(未知 0),"k":"etag"|"lm"|""}`。
+     * k 一律按值实际分类（弱 ETag / 未知串 / 空串 → ""），不采信外部传入的不一致类型。
+     */
+    static void write(File base, String validator, long len, String kind) {
         if (base == null) return;
         File tmp = new File(base.getPath() + SUFFIX + ".tmp");
         File dst = metaFile(base);
         FileOutputStream fos = null;
         try {
+            String v = validator == null ? "" : validator;
+            String k = EntityTrust.classify(v);
             JSONObject o = new JSONObject();
-            o.put("v", validator == null ? "" : validator);
-            o.put("len", len);
+            o.put("v", v);
+            o.put("len", len < 0 ? 0 : len);
+            o.put("k", k);
             fos = new FileOutputStream(tmp, false);
             fos.write(o.toString().getBytes("UTF-8"));
             fos.flush();
@@ -109,6 +121,8 @@ public final class ResumeMeta {
             }
             JSONObject o = new JSONObject(sb.toString());
             if (!o.has("v") && !o.has("len")) return null;
+            // build 167（v38 P1-01）：旧文件缺 k 时按值推断（强 ETag → etag；合法 HTTP-date → lm）
+            if (!o.has("k")) o.put("k", EntityTrust.classify(o.optString("v", "")));
             return o;
         } catch (Exception e) {
             return null;

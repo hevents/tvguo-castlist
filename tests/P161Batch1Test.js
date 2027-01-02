@@ -27,7 +27,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 
 const hls = between(ws, 'private long downloadHls(', 'private String[] httpGetText(');
 const prog = between(ws, 'private long downloadProgressive(String url, File out, JSONObject job) throws IOException {', 'private long probeContentLength(');
@@ -47,9 +47,9 @@ ok('F-6①: 样本 64KB（SAMPLE = 64 * 1024），Range 按 SAMPLE 计算',
   && /c\.setRequestProperty\("Range", "bytes=0-" \+ \(SAMPLE - 1\)\);/.test(ws));
 ok('F-6①: 非 206（200 整包 / 忽略 Range / If-Range 回整包）不通过',
   /if \(code != 206\) \{[\s\S]{0,200}return false;/.test(ws));
-ok('F-6①: 206 须校验 Content-Range 起点 = 0 与总长 = remoteLen',
+ok('F-6①: 206 须校验 Content-Range 起点 = 0 与数字总长 = remoteLen（build 167：`*` 总长也拒）',
   /if \(crParts\[0\] != 0\) \{[\s\S]{0,160}return false;/.test(ws)
-  && /if \(crParts\[2\] > 0 && crParts\[2\] != remoteLen\) \{/.test(ws));
+  && /if \(crParts\[2\] <= 0 \|\| crParts\[2\] != remoteLen\) \{/.test(ws));
 ok('F-6①: 读取长度 = min(SAMPLE, 本地长度)，逐字节比对不变',
   /int want = \(int\) Math\.min\(\(long\) SAMPLE, out\.length\(\)\);/.test(ws)
   && /remote\[i\] != local\[i\]/.test(ws));

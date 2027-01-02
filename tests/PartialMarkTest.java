@@ -52,6 +52,32 @@ public class PartialMarkTest {
         ok("marker_not_stale_part_suffix", PartialMark.isMarker("movie.mp4.partial")
                 && !"movie.mp4.partial".matches(".*\\.part\\.\\d+(\\.restart)?$"), "");
 
+        // 6) build 169（v38 P1-07）：兜底第二旁路标记 .partial2
+        ok("marker2_basic", "movie.mp4.partial2".equals(PartialMark.markerName2("movie.mp4")), PartialMark.markerName2("movie.mp4"));
+        ok("marker2_cn", "标题 (2).mp4.partial2".equals(PartialMark.markerName2("标题 (2).mp4")), PartialMark.markerName2("标题 (2).mp4"));
+        ok("marker2_empty", "".equals(PartialMark.markerName2("")), "");
+        ok("marker2_null", "".equals(PartialMark.markerName2(null)), "");
+        ok("is_marker2_true", PartialMark.isMarker2("movie.mp4.partial2"), "");
+        ok("is_marker2_bare", !PartialMark.isMarker2(".partial2"), "纯 .partial2 不算");
+        ok("is_marker2_null", !PartialMark.isMarker2(null), "");
+        ok("is_marker2_normal", !PartialMark.isMarker2("movie.mp4"), "");
+        ok("is_marker2_partial_word", !PartialMark.isMarker2("movie.partial2.mp4"), "中间出现不算");
+        ok("is_marker_both_primary", PartialMark.isMarker("movie.mp4.partial"), "");
+        ok("is_marker_both_backup", PartialMark.isMarker("movie.mp4.partial2"), "isMarker 同时认备标记");
+        ok("is_marker_not_partialx", !PartialMark.isMarker("movie.mp4.partialx"), "");
+        ok("name_of_backup", "movie.mp4".equals(PartialMark.fileNameOf("movie.mp4.partial2")), PartialMark.fileNameOf("movie.mp4.partial2"));
+        ok("name_of2_basic", "movie.mp4".equals(PartialMark.fileNameOf2("movie.mp4.partial2")), PartialMark.fileNameOf2("movie.mp4.partial2"));
+        ok("name_of2_primary_is_empty", "".equals(PartialMark.fileNameOf2("movie.mp4.partial")), "");
+        ok("name_of2_not_marker", "".equals(PartialMark.fileNameOf2("movie.mp4")), "");
+        boolean roundTrip2 = true;
+        for (int i = 0; i < names.length; i++) {
+            String m = PartialMark.markerName2(names[i]);
+            if (!PartialMark.isMarker2(m) || !PartialMark.isMarker(m)
+                    || !names[i].equals(PartialMark.fileNameOf2(m))
+                    || !names[i].equals(PartialMark.fileNameOf(m))) roundTrip2 = false;
+        }
+        ok("roundtrip2", roundTrip2, "");
+
         System.out.println("---- " + (fail == 0 ? "ALL PASS" : "FAILED") + " pass=" + pass + " fail=" + fail + " ----");
         if (fail > 0) System.exit(1);
     }

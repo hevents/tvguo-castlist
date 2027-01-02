@@ -28,7 +28,7 @@ function between(src, startMarker, endMarker) {
   return j < 0 ? src.slice(i) : src.slice(i, j);
 }
 
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 
 // ---- P1-05：批删签名 v2 ----
 const rb = between(ws, 'path.equals("/api/recordbatchpreview")', 'path.equals("/api/deletebatch")');

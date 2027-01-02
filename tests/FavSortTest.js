@@ -48,15 +48,16 @@ ok('srvDesc 把 favdate/date/size 当倒序（build 152 起读请求快照 reqSo
   /reqSort==='favdate'\|\|reqSort==='date'\|\|reqSort==='size'/.test(fav));
 ok('build 152 (F12): 响应处理不再直接读当前 favSortBy/favDesc',
   !/var srvDesc=\(favSortBy/.test(fav) && !/if\(favDesc\[favSortBy\]/.test(fav));
-ok('build 152 (F12): 请求前快照 reqSort/reqDesc（build 156 起同行尾随 mySeq 序号）',
-  /var reqSort=favSortBy,reqDesc=favDesc\[reqSort\](,mySeq=\+\+favSeq)?;/.test(fav)
-  && /fetch\('\/api\/favorites\?sort='\+reqSort\)/.test(fav));
+ok('build 152 (F12): 请求前快照 reqSort/reqDesc（build 156 起同行尾随 mySeq 序号，build 170 起含 myEpoch 快照）',
+  /var reqSort=favSortBy,reqDesc=favDesc\[reqSort\],mySeq=\+\+favSeq,myEpoch=favEpoch;/.test(fav)
+  && /pageFetch\('\/api\/favorites\?sort='\+reqSort\)/.test(fav));
 ok('点击同一项再切正/倒序的分支仍在', /if\(s===favSortBy\)favDesc\[s\]=!favDesc\[s\]/.test(fav));
 // build 156 (F12-R): 请求序号守卫——旧排序请求的响应后到时不得覆盖新排序结果
 ok('build 156 (F12-R): favSeq 计数器有初始声明', /favRetryTimer=null,favSeq=0/.test(fav));
-ok('build 156 (F12-R): loadFav 发请求时取 mySeq=++favSeq', /reqDesc=favDesc\[reqSort\],mySeq=\+\+favSeq;/.test(fav));
-ok('build 156 (F12-R): 响应回来时序号过期即丢弃（与路径检查同一闸）',
-  /if\(mySeq!==favSeq\|\|location\.pathname!=='\/favorites'\)return;/.test(fav));
+ok('build 156 (F12-R): loadFav 发请求时取 mySeq=++favSeq（build 170 同步 myEpoch=favEpoch）',
+  /reqDesc=favDesc\[reqSort\],mySeq=\+\+favSeq,myEpoch=favEpoch;/.test(fav));
+ok('build 156 (F12-R): 响应回来时序号/epoch 过期即丢弃（与路径检查同一闸）',
+  /if\(myEpoch!==window\.__curPageEpoch\|\|mySeq!==favSeq\|\|location\.pathname!=='\/favorites'\)return;/.test(fav));
 
 // 3) 服务端排序
 ok('favoritesJson 支持 date 排序（record_date 倒序）',

@@ -241,7 +241,9 @@ public class Poller implements Runnable, DlnaLocator.EventListener {
         }
         // v4: 新片入库后立即触发自动下载（边投边下，抢直链时效）
         // store.add 返回 true 表示新 URL（去重后首次出现），此时才下载
-        boolean isNew = store.add(info);
+        // build 170（v38 P2-05）：同会话静默补全元数据（quietFill）只 fillMissing，不 touch
+        // （不改投屏时间、不移到列表末尾）；真正重投/进度回退才更新时间并置顶。
+        boolean isNew = store.add(info, !quietFill);
         if (store.lastAddFailed()) {
             // HHZ.3 S1: 写盘失败已回滚 → **不更新**去重状态，下次轮询必须重试
             Log.w("CastList", "poll: 入库写盘失败，保留去重状态待重试: " + uriHash(uri));

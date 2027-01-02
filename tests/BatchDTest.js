@@ -97,7 +97,7 @@ ok('S10: ps1 不再用 return 结束（找不到设备的分支）',
 ok('S10: 调用方 bat 按 errorlevel 提示', /if errorlevel 2 \(/.test(openBat));
 
 // ---- BUILD_NO ----
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 ok('BUILD_TAG 仍由 BUILD_NO 派生', /private static final String BUILD_TAG = "build " \+ BUILD_NO;/.test(ws));
 
 console.log('---');

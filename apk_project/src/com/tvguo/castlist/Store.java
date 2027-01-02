@@ -46,6 +46,12 @@ public class Store {
     private volatile boolean lastSaveOk = true;
     /** v5 P2-5: 坏文件只读保护的原因摘要，供 /api/list 传给前端显示，便于远程排查 */
     private volatile String loadError = "";
+    /** build 169（v38 P2-03）：load() 是否失败（超限/损坏）——区别于「正常空库」与「load 成功但 save 被拒」。 */
+    private volatile boolean loadFailed = false;
+    /** build 169（v38 P2-03）：失败类别："too_large" / "corrupt" / "save_rejected" / ""。 */
+    private volatile String failKind = "";
+    /** build 169（v38 P2-03）：save() 因超 16MB 上限被拒绝（内存已载入、磁盘旧索引可读）。 */
+    private volatile boolean saveRejected = false;
     /** v26 P4-4: all() 的深拷贝快照缓存（按 rev 判定）。
      *  原实现每次都「全量序列化 + 全量重新解析」——561 条记录时 /api/list 平均近 500ms、
      *  主页渲染更慢，而同一次数据变更会被多个调用方反复索要同一份快照。 */
@@ -60,6 +66,14 @@ public class Store {
     public boolean isWritable() { return writable; }
     /** v5 P2-5: 只读原因摘要（正常为空串） */
     public String getLoadError() { return loadError; }
+    /** build 169（v38 P2-03）：load() 失败（超过 16MB 或损坏）——不是空片库。 */
+    public boolean isLoadFailed() { return loadFailed; }
+    /** build 169（v38 P2-03）：失败类别 "too_large" / "corrupt" / "save_rejected" / ""。 */
+    public String getFailKind() { return failKind; }
+    /** build 169（v38 P2-03）：save() 因超过 16MB 上限被拒绝（原索引仍在磁盘且可读）。 */
+    public boolean isSaveRejected() { return saveRejected; }
+    /** build 169（v38 P2-03）：索引文件路径（只读下载原件 / 页面横幅展示）。 */
+    public File indexFilePath() { return file; }
 
     /** HHZ.3 S1: 最近一次 add() 是否因**写盘失败**而回滚。
      *  add() 返回 false 有两种含义：① URL 已存在（正常，无需重试）；② 落盘失败已回滚（必须重试）。
@@ -136,6 +150,8 @@ public class Store {
         // P3-6: 索引文件异常膨胀（>16MB）进入只读保护并保留原件，避免 OOM / 长时间阻塞主线程
         if (file.length() > MAX_INDEX_BYTES) {
             writable = false;
+            loadFailed = true;
+            failKind = "too_large";
             loadError = "索引文件超过 16MB，已进入只读保护（原件保留：" + file.getAbsolutePath() + "）";
             Log.e("CastList", "Store load: file too large (" + file.length() + " bytes), read-only mode");
             return;
@@ -204,6 +220,8 @@ public class Store {
             // build 50 (R3): 坏文件保护——置只读，保留损坏原件供人工恢复，
             // 后续 save() 一律拒绝写入，避免把损坏内容当作最新状态覆盖回去。
             writable = false;
+            loadFailed = true;
+            failKind = "corrupt";
             // v5 P2-5: 记录错误摘要供前端显示（原文件保留不覆盖）
             // build 162（v37 P2-03）：摘要里带上原件保留路径，方便远程排查（原文件绝不覆盖）
             loadError = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())
@@ -239,7 +257,10 @@ public class Store {
             // 绝不写出「下次启动 load 读不回来」的索引（旧实现能写不能读：重启即整份只读）。
             if (data.length > MAX_INDEX_BYTES) {
                 writable = false;
-                loadError = "索引文件将超过 16MB 上限，已拒绝写盘并进入只读保护（原件保留）";
+                saveRejected = true;
+                failKind = "save_rejected";
+                loadError = "索引文件将超过 16MB 上限，已拒绝写盘并进入只读保护（原件保留："
+                        + file.getAbsolutePath() + "）";
                 Log.e("CastList", "Store save refused: serialized " + data.length
                         + " bytes > " + MAX_INDEX_BYTES + " bytes limit (read-only mode)");
                 ok = false;
@@ -277,15 +298,28 @@ public class Store {
      * @return true=新增成功；false=重复或无效
      */
     public synchronized boolean add(JSONObject info) {
+        return add(info, true);
+    }
+
+    /**
+     * build 170（v38 P2-05）：新增一条记录（去重），重复 URL 可选择不 touch。
+     * @param touchExisting 重复 URL 时是否更新时间戳并置顶；false 时只补全缺失元数据
+     * @return true=新增成功；false=重复或无效
+     */
+    public synchronized boolean add(JSONObject info, boolean touchExisting) {
         String url = info.optString("video_url", "");
         if (url.startsWith("http")) lastIngestedUrl = url; // v20 P3-1: 当前正在播的 URL
         if (!url.startsWith("http") || seenUrls.contains(url)) {
-            // 重复项：不重复下载，但更新时间戳并置顶，让每次投屏在网页上都有可见反馈
+            // 重复项：不重复下载。真正重复投屏（touchExisting=true）才更新时间戳并置顶；
+            // 同会话静默补全元数据（touchExisting=false）只补缺失字段，不改 record_date 与顺序。
+            boolean fillFailed = false;
             if (seenUrls.contains(url)) {
                 fillMissing(url, info);
-                touch(url, info);
+                fillFailed = this.fillFailed;
+                if (touchExisting) touch(url, info);
             }
-            lastAddFailed = false; // HHZ.3 S1: 已存在属正常处理，不需调用方重试
+            // 补全落盘失败（A04 已回滚）→ 通知调用方重试；正常重复仍保持 false（HHZ.3 S1）
+            lastAddFailed = fillFailed;
             return false;
         }
         seenUrls.add(url);
@@ -343,8 +377,13 @@ public class Store {
         }
     }
 
-    /** 补全已有记录缺失的标题/时长/封面 */
-    private void fillMissing(String url, JSONObject info) {
+    /** 最近一次 fillMissing 是否落盘失败（add 据此置 lastAddFailed）。 */
+    private boolean fillFailed = false;
+
+    /** 补全已有记录缺失的标题/时长/封面。
+     *  build 170（v38 P2-05）：返回是否实际写入且 save() 成功；false 可能是无改动或落盘失败（失败已回滚并置 fillFailed）。 */
+    private boolean fillMissing(String url, JSONObject info) {
+        fillFailed = false;
         boolean changed = false;
         JSONObject hit = null;
         List<String> changedKeys = new ArrayList<String>();
@@ -394,8 +433,11 @@ public class Store {
                     try { hit.put(changedKeys.get(i), oldVals.get(i)); } catch (Exception ignored) {}
                 }
             }
+            fillFailed = true;
             Log.e("CastList", "fillMissing rolled back: 落盘失败 " + url);
+            return false;
         }
+        return changed;
     }
 
     /**

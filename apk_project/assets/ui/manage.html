@@ -13,6 +13,8 @@
 </div><section id="mgrList" class="clips loading" aria-label="已下载文件">加载中…</section>
 <p class="st">共 <b id="mgrCount">…</b> 个文件，占用 <b id="mgrSum">…</b>。<b>#编号就是播放列表的 #编号</b>，不随排序变化；显示 <b>#-</b> 表示文件还在但对应投屏记录已被删除。点当前排序项可切换正序 ↑ / 倒序 ↓；<b>删除文件会同时删除对应的播放历史</b>，没有对应记录的文件只删文件；删除不可恢复；收藏文件也可在此手动删除。空间不足时只自动清理未收藏的旧文件，收藏的视频不会被自动清理。本页订阅 SSE，有投屏/下载完成会自动刷新（已勾选的文件会保留选中）。</p>
 <script>
+/* build 170（v38 P3-01）：本页脚本每次执行（含软导航重插入）取新 epoch；旧页请求落地即丢弃 */
+var mgrEpoch = window.newPageEpoch ? window.newPageEpoch() : 0;
 function fmt(b){if(b==null||b<0)return '未知';if(b<1024)return Math.round(b)+'B';
 if(b<1048576)return (b/1024).toFixed(1)+'KB';if(b<1073741824)return (b/1048576).toFixed(1)+'MB';return (b/1073741824).toFixed(2)+'GB';}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
@@ -32,9 +34,13 @@ function loadMgr(){
 /* build 164（v37 P3-01）：排序键/方向发请求时快照 + 请求序号守卫（同 favorites.html 的 favSeq）——
    连点排序键时先发的慢响应可能后到，若照旧按「当前」排序键重绘并写 mgrSig，列表顺序与
    工具栏高亮会错位直到下次刷新。序号过期或已离开本页 → 整段丢弃。 */
-var reqSort=mgrSortBy,reqDesc=mgrDesc[reqSort],mySeq=++mgrSeq;
-fetch('/api/list').then(function(r){return r.json()}).then(function(d){
-if(mySeq!==mgrSeq||location.pathname!=='/manage')return;
+var reqSort=mgrSortBy,reqDesc=mgrDesc[reqSort],mySeq=++mgrSeq,myEpoch=mgrEpoch;
+/* build 170（v38 P3-01）：改用 pageFetch（软导航 stopOldPage 统一 abort）
+   + 跨脚本重执行的 epoch 守卫（旧页响应晚到不得改写新页 DOM/排序高亮）。
+   myEpoch 必须在 loadMgr 内快照为局部变量：脚本重执行会重写全局 mgrEpoch，
+   旧回调若读全局 mgrEpoch 会误以为自己是新页（全局 var 复用同一绑定）。 */
+pageFetch('/api/list').then(function(r){return r.json()}).then(function(d){
+if(myEpoch!==window.__curPageEpoch||mySeq!==mgrSeq||location.pathname!=='/manage')return;
 var tb=d.totalBytes||0,ub=d.usedBytes||0;
 var pct=tb>0&&ub>=0?Math.min(100,Math.max(0,Math.floor(ub*100/tb))):0;
 document.getElementById('manageDisk').innerHTML='<b>存储空间</b>　总容量 '+fmt(d.totalBytes)
@@ -43,12 +49,12 @@ document.getElementById('manageDisk').innerHTML='<b>存储空间</b>　总容量
 +'<div class="track"><div class="fill" style="width:'+pct+'%"></div></div>'
 +'<div class="st">已用 '+pct+'% · 总容量为电视果整机存储，下载与系统共用'
 +' · 空间不足时只清理未收藏旧文件</div>';}).catch(function(){});
-fetch('/api/files?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
-if(mySeq!==mgrSeq||location.pathname!=='/manage')return;
+pageFetch('/api/files?sort='+reqSort).then(function(r){return r.json()}).then(function(d){
+if(myEpoch!==window.__curPageEpoch||mySeq!==mgrSeq||location.pathname!=='/manage')return;
 mgrReady=true;if(mgrPending){mgrPending=false;setTimeout(mgrSchedule,0);}
 var srvDesc=(reqSort==='date');if(reqDesc!==srvDesc)d.reverse();
 var sig=d.length+':';for(var i=0;i<d.length;i++){var y=d[i];
-sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'#'+(y.id!=null?y.id:'-')+'|';}
+sig+=y.name+'#'+y.size+'#'+y.date+'#'+(y.favorite?1:0)+'#'+(y.id!=null?y.id:'-')+'#'+(y.partial?1:0)+'|';}
 if(sig===mgrSig)return;mgrSig=sig;
 var picked={},old=document.querySelectorAll('#mgrList .mchk'),sy=window.pageYOffset||0;
 for(var i=0;i<old.length;i++)if(old[i].checked)picked[old[i].value]=1;
@@ -58,17 +64,23 @@ for(var i=0;i<d.length;i++){var x=d[i],e=encodeURIComponent(x.name),se=esc(e);su
 var fav=x.favorite?'<span class="pill fav">★ 已收藏</span>':'未收藏';
 // build 83: 显示播放列表的 #编号（x.id），与排序/位置无关；历史记录已删的文件显示 -
 var n=(x.id!=null?(''+x.id):'-');
+/* build 169（v38 P1-07）：完整性未验证（x.partial）不输出播放/下载三个入口；
+   有 #编号给「重试补全」，无对应记录提示去播放列表重试；收藏/删除保留。 */
+var acts=x.partial
+ ?('<span class="st">完整性未验证，播放 / 下载已禁用</span>'
+   +(x.id!=null?'<a class="btn" href="/api/download?id='+x.id+'" onclick="return dlStart(this)">↻ 重试补全</a>'
+               :'<span class="st">请在播放列表点 ↻ 重试补全</span>'))
+ :('<a class="btn" href="/play/'+e+'">▶ 电脑播放</a>'
+   +'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a>'
+   +'<a class="btn" href="/file/'+e+'">⬇ 下载</a>');
 h+='<article class="clip mgr-clip">'
 +'<div class="clip-info"><p class="clip-meta">'
 +'<label class="mgr-pick" title="勾选后可批量删除；#编号与播放列表一致，不随排序变化">'
 +'<input type="checkbox" class="mchk" value="'+se+'" onchange="mgrSelSync()">#'+n+'</label>'
 +' · '+dt(x.date)+' · 已下载文件</p>'
 +'<h3>'+esc(x.name)+'</h3>'
-+'<p class="clip-state">已下载 · '+fmt(x.size)+' · '+fav+'</p></div>'
-+'<div class="clip-actions">'
-+'<a class="btn" href="/play/'+e+'">▶ 电脑播放</a>'
-+'<a class="btn tv" href="/api/playontv?name='+e+'" onclick="return tvPlay(this)">📺 电视播放</a>'
-+'<a class="btn" href="/file/'+e+'">⬇ 下载</a>'
++'<p class="clip-state">'+(x.partial?'完整性未验证 · ':'已下载 · ')+fmt(x.size)+' · '+fav+'</p></div>'
++'<div class="clip-actions">'+acts
 +'<a class="btn fav'+(x.favorite?' on':'')+'" href="#" data-n="'+se+'" data-on="'+(x.favorite?1:0)+'" onclick="return mgrFav(this)">'+(x.favorite?'★ 已收藏':'☆ 收藏')+'</a>'
 +'<a class="btn del" href="/api/deletefull?name='+e+'" onclick="return mgrDel(this)">✕ 删除</a>'
 +'</div></article>';}}
@@ -80,7 +92,8 @@ window.scrollTo(0,sy);
 document.getElementById('mgrCount').textContent=d.length;
 document.getElementById('mgrSum').textContent=fmt(sum);
 mgrSelSync();
-}).catch(function(){if(mySeq!==mgrSeq)return;mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
+}).catch(function(e){if(e&&e.name==='AbortError')return;
+if(myEpoch!==window.__curPageEpoch||mySeq!==mgrSeq)return;mgrSig='';/* 72 A1: 失败不清空旧内容，清签名后自动重试 */
 var me=document.getElementById('mgrList');
 if(me&&!me.querySelector('.clip,.empty'))me.innerHTML='<p class="st">加载失败，正在重试…</p>';
 if(mgrRetryTimer)clearTimeout(mgrRetryTimer);
@@ -113,11 +126,16 @@ function pre(){
   if(recs>0)msg+='将同时删除 '+recs+' 条指向同一视频的播放历史。\n文件与历史删除后不可恢复。';
   else msg+='这些文件没有对应的播放历史，只删除文件。\n文件删除后不可恢复。';
   askConfirm(msg).then(function(yes){if(!yes)return;
-   var done=0,fail=0,recs2=0,j=0;
+   var done=0,fail=0,recs2=0,j=0,recFail=0,lastMsg='';
    if(db)db.setAttribute('data-busy','1');
    function endBatch(){if(db)db.removeAttribute('data-busy');mgrSelSync();}
    function step(){
-    if(j>=bs.length){endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+(fail?('，失败 '+fail+' 个'):''),fail?'err':'ok');loadMgr();return;}
+    /* build 169（v38 Y03）：记录未提交（文件已保留）的批次单独计数，结束汇总不得用「已删除 0 个文件」盖掉真实原因 */
+    if(j>=bs.length){endBatch();var lt,ls;
+     if(recFail>0&&done===0){lt=lastMsg||'记录删除失败，文件已保留，请重试';ls='err';}
+     else if(recFail>0){lt='已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，'+recFail+' 批记录未删除（文件已保留）'+(fail?('，失败 '+fail+' 个'):'');ls='err';}
+     else{lt='已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+(fail?('，失败 '+fail+' 个'):'');ls=fail?'err':'ok';}
+     showToast(lt,ls);loadMgr();return;}
     var b=bs[j],pv=previews[j];j++;
     /* build 151 (UI-11): 批间进度提示 */
     if(db)db.textContent='⏳ 删除中 '+j+'/'+bs.length+'…';
@@ -125,6 +143,7 @@ function pre(){
     .then(function(r){return r.json()}).then(function(x){
       if(x.code===409){/* v14 P2-2: 409 中断时把已删数量与剩余批次说出来，不再静默吞掉；build 164（v37 P3-04）：此时 j 已自增（当前失败批也算未执行），剩余应为 bs.length-j+1 */endBatch();showToast('已删除 '+done+' 个文件'+(recs2?('、'+recs2+' 条历史'):'')+'，剩余 '+(bs.length-j+1)+' 批因列表更新未执行，请刷新后重试','err');setTimeout(loadMgr,1200);return;}
       done+=x.deletedFiles||0;fail+=x.failedFiles||0;recs2+=x.deletedRecords||0;
+      if(x.recordCommitted===false||(!x.ok&&(x.deletedRecords||0)===0&&(x.deletedFiles||0)===0&&(x.failedFiles||0)>0&&x.msg)){recFail++;lastMsg=x.msg||lastMsg;}
       if(!x.ok&&x.msg)showToast(x.msg,'err');
       step();
     }).catch(function(){fail+=b.length;step();});

@@ -2,6 +2,7 @@
  * build 164 回归（v37 批次 D，123 计划批次 D）——网页层 5 项：
  *   P2-09 index.html 批量删除 500 条上限改为按「列表当前显示顺序」取前 500（libBatchIds）
  *   P3-01 manage.html loadMgr 加请求序号守卫 mgrSeq（同 favorites.html 的 favSeq）+ 排序键快照
+ *         （build 170 起同步为 pageFetch + 页面 epoch 局部快照 myEpoch 守卫）
  *   P3-02 index.html 进度轮询 .catch 不再一次失败就停：有限退避重试（1s→2s→4s 封顶 5s，最多 8 次）
  *   P3-03 搜索「#编号」命中：WebServer 渲染 data-search 补「 #id」（与手机端 SearchFilter.haystack 同口径）
  *   P3-04 manage.html 批删 409 提示剩余批次数 bs.length-j+1
@@ -35,7 +36,7 @@ function extract(name) {
   return m[0];
 }
 
-ok('BUILD_NO = 165', /private static final String BUILD_NO = "165";/.test(ws));
+ok('BUILD_NO = 165', /private static final String BUILD_NO = "170";/.test(ws));
 
 // ================= P2-09 =================
 const delSel = between(idx, 'window.libDelSel=function(){', '/* build 136: 分页导航');
@@ -87,17 +88,17 @@ ok('P2-09: 保留 500 上限，超限提示改为「列表当前显示顺序」'
 // ================= P3-01 =================
 const loadMgr = between(mgr, 'function loadMgr(){', 'function mgrSelAll(');
 ok('P3-01: mgrSeq 计数器有初始声明', /mgrRetryTimer=null,mgrSeq=0;/.test(mgr));
-ok('P3-01: loadMgr 发请求时快照排序键/方向并取 mySeq=++mgrSeq',
-  /var reqSort=mgrSortBy,reqDesc=mgrDesc\[reqSort\],mySeq=\+\+mgrSeq;/.test(loadMgr));
-ok('P3-01: /api/files 请求与渲染都用快照（reqSort/reqDesc）',
-  /fetch\('\/api\/files\?sort='\+reqSort\)/.test(loadMgr)
+ok('P3-01: loadMgr 发请求时快照排序键/方向/epoch 并取 mySeq=++mgrSeq',
+  /var reqSort=mgrSortBy,reqDesc=mgrDesc\[reqSort\],mySeq=\+\+mgrSeq,myEpoch=mgrEpoch;/.test(loadMgr));
+ok('P3-01: /api/files 请求经 pageFetch 且渲染用快照（reqSort/reqDesc）',
+  /pageFetch\('\/api\/files\?sort='\+reqSort\)/.test(loadMgr)
   && /var srvDesc=\(reqSort==='date'\);if\(reqDesc!==srvDesc\)d\.reverse\(\);/.test(loadMgr)
   && !/\/api\/files\?sort='\+mgrSortBy/.test(mgr) && !/mgrDesc\[mgrSortBy\]/.test(mgr));
-ok('P3-01: 旧响应丢弃（mySeq!==mgrSeq 或已离开 /manage 直接 return）',
-  (loadMgr.match(/if\(mySeq!==mgrSeq\|\|location\.pathname!=='\/manage'\)return;/g) || []).length >= 2,
-  'count=' + (loadMgr.match(/if\(mySeq!==mgrSeq\|\|location\.pathname!=='\/manage'\)return;/g) || []).length);
-ok('P3-01: catch 里的失败重试也受序号守卫（旧请求失败不清签名不排重试）',
-  /\}\)\.catch\(function\(\)\{if\(mySeq!==mgrSeq\)return;mgrSig='';/.test(loadMgr));
+ok('P3-01: 旧响应丢弃（epoch 快照 / mySeq!==mgrSeq 或已离开 /manage 直接 return）',
+  (loadMgr.match(/if\(myEpoch!==window\.__curPageEpoch\|\|mySeq!==mgrSeq\|\|location\.pathname!=='\/manage'\)return;/g) || []).length >= 2,
+  'count=' + (loadMgr.match(/if\(myEpoch!==window\.__curPageEpoch\|\|mySeq!==mgrSeq\|\|location\.pathname!=='\/manage'\)return;/g) || []).length);
+ok('P3-01: catch 忽略 AbortError 且失败重试受 epoch/序号守卫',
+  /\}\)\.catch\(function\(e\)\{if\(e&&e\.name==='AbortError'\)return;\nif\(myEpoch!==window\.__curPageEpoch\|\|mySeq!==mgrSeq\)return;mgrSig='';/.test(loadMgr));
 ok('P3-01: 离开页面作废在途请求（pagehide 递增 mgrSeq）',
   /window\.addEventListener\('pagehide',function\(\)\{mgrSeq\+\+;\}\);/.test(mgr));
 

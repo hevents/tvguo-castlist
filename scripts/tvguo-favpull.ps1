@@ -26,6 +26,7 @@ $Root = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 if ([string]::IsNullOrWhiteSpace($Dir)) { $Dir = Join-Path $Root "电视果6收藏视频" }
 $LogPath = Join-Path $Root "下载记录.log"
 $CachePath = Join-Path $Root "上次设备地址.txt"
+$MapPath = Join-Path $Root "收藏文件映射.txt"
 $Utf8NoBom = New-Object Text.UTF8Encoding($false)
 
 function Log([string]$m) {
@@ -109,37 +110,144 @@ function Get-SafeFileName([string]$raw) {
     return $n
 }
 
-# build 163（v37 P1-06）：本地唯一目标名——同一轮里不同 remote 映射到同一个本地名
-#（长标题截断后撞名 / 不同片同名）时，依次尝试「名 (2)」「名 (3)」…，复跑稳定、互不覆盖。
-# 判定：本轮已分配给别的片名的候选跳过；磁盘上已存在且大小正好等于 want 的候选视为
-# 「上次已下好的同一条目」→ 复用（主循环会走跳过分支，不重下）。
-$script:RemoteLocal = @{}
-$script:UsedLocal = @{}
-function Get-UniqueLocalName([string]$remote, [string]$base, [int64]$want) {
-    $key = $remote.ToLowerInvariant()
-    if ($script:RemoteLocal.ContainsKey($key)) { return $script:RemoteLocal[$key] }
-    $ext = [IO.Path]::GetExtension($base)
-    $stem = $base
-    if ($ext -and ($base.Length -gt $ext.Length)) { $stem = $base.Substring(0, $base.Length - $ext.Length) }
-    $cand = $base
-    $n = 1
-    while ($true) {
-        if (-not $script:UsedLocal.ContainsKey($cand.ToLowerInvariant())) {
-            $p = Join-Path $Dir $cand
-            if (-not [IO.File]::Exists($p)) { break }
-            if ($want -gt 0) {
-                $len = -1
-                try { $len = (Get-Item -LiteralPath $p).Length } catch { }
-                if ($len -eq $want) { break }
-            }
+# build 168（v38 P1-06）：持久化「远端名 → 本地文件名」映射。
+#   脚本目录旁路文件 收藏文件映射.txt（UTF-8 无 BOM；逐行 TSV：远端名<TAB>字节数<TAB>本地名，
+#   `%` / TAB / CR / LF 用 %XX 转义）；跨轮只凭「映射 + 本地长度 == want」跳过，
+#   无映射一律视为归属不明（磁盘上有同名同长文件也不复用、不跳过）。
+$script:FavMap = @{}       # 远端名小写 -> @{ Remote; Size; Local }
+$script:LocalOwner = @{}   # 本地名小写 -> 远端名小写
+function ConvertTo-MapField([string]$s) {
+    if ($null -eq $s) { return "" }
+    return $s.Replace("%", "%25").Replace("`t", "%09").Replace("`r", "%0D").Replace("`n", "%0A")
+}
+function ConvertFrom-MapField([string]$s) {
+    if ($null -eq $s) { return "" }
+    return $s.Replace("%0A", "`n").Replace("%0D", "`r").Replace("%09", "`t").Replace("%25", "%")
+}
+function Save-FavMap {
+    try {
+        $sb = New-Object Text.StringBuilder
+        foreach ($k in @($script:FavMap.Keys | Sort-Object)) {
+            $e = $script:FavMap[$k]
+            [void]$sb.Append((ConvertTo-MapField ([string]$e.Remote)) + "`t" + $e.Size + "`t" + (ConvertTo-MapField ([string]$e.Local)) + "`n")
         }
-        $n++
-        if ($n -gt 999) { return "" }
-        $cand = $stem + " (" + $n + ")" + $ext
+        $tmpPath = $MapPath + ".tmp"
+        [IO.File]::WriteAllText($tmpPath, $sb.ToString(), $Utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $MapPath -Force -ErrorAction Stop
+    } catch {
+        try { Say ("  警告：写入收藏文件映射失败（内存继续）：" + $_.Exception.Message) "Yellow" } catch { }
     }
-    $script:RemoteLocal[$key] = $cand
-    $script:UsedLocal[$cand.ToLowerInvariant()] = $key
-    return $cand
+}
+function Read-FavMap {
+    $script:FavMap = @{}
+    $script:LocalOwner = @{}
+    if (-not (Test-Path -LiteralPath $MapPath)) { return }
+    try {
+        $lines = [IO.File]::ReadAllLines($MapPath, [Text.Encoding]::UTF8)
+        foreach ($line in $lines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line.Split("`t")
+            if ($parts.Length -lt 3) { continue }
+            $remote = ConvertFrom-MapField $parts[0]
+            $size = 0L
+            if (-not [int64]::TryParse($parts[1], [ref]$size)) { continue }
+            $local = ConvertFrom-MapField $parts[2]
+            if ([string]::IsNullOrWhiteSpace($remote) -or [string]::IsNullOrWhiteSpace($local)) { continue }
+            $local = Get-SafeFileName $local
+            if ([string]::IsNullOrWhiteSpace($local)) { continue }
+            $key = $remote.ToLowerInvariant()
+            $script:FavMap[$key] = @{ Remote = $remote; Size = $size; Local = $local }
+            $script:LocalOwner[$local.ToLowerInvariant()] = $key
+        }
+    } catch {
+        try { Say ("  警告：读取收藏文件映射失败（按空映射处理）：" + $_.Exception.Message) "Yellow" } catch { }
+        $script:FavMap = @{}
+        $script:LocalOwner = @{}
+    }
+}
+function Set-FavMapEntry([string]$remote, [int64]$size, [string]$local) {
+    $key = $remote.ToLowerInvariant()
+    if ($script:FavMap.ContainsKey($key)) {
+        $old = $script:FavMap[$key]
+        $oldLocal = ([string]$old.Local).ToLowerInvariant()
+        if ($oldLocal -ne $local.ToLowerInvariant() -and $script:LocalOwner.ContainsKey($oldLocal) -and $script:LocalOwner[$oldLocal] -eq $key) {
+            $script:LocalOwner.Remove($oldLocal)
+        }
+    }
+    $script:FavMap[$key] = @{ Remote = $remote; Size = $size; Local = $local }
+    $script:LocalOwner[$local.ToLowerInvariant()] = $key
+    Save-FavMap
+}
+function Split-LocalName([string]$name) {
+    $ext = ""
+    try { $ext = [IO.Path]::GetExtension($name) } catch { }
+    $stem = $name
+    if ($ext -and $ext.Length -lt 12 -and $name.Length -gt $ext.Length) {
+        $stem = $name.Substring(0, $name.Length - $ext.Length)
+    } else {
+        $ext = ""
+    }
+    # 去掉末尾既有「 (n)」作为分配根，避免出现「标题 (2) (2).mp4」
+    $m = [regex]::Match($stem, '^(.*?) \(\d{1,4}\)$')
+    if ($m.Success -and $m.Groups[1].Value.Length -gt 0) { $stem = $m.Groups[1].Value }
+    return @{ Stem = $stem; Ext = $ext }
+}
+function Test-LocalNameFree([string]$name) {
+    if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    if ($script:LocalOwner.ContainsKey($name.ToLowerInvariant())) { return $false }
+    $p = Join-Path $Dir $name
+    if (Test-Path -LiteralPath $p) { return $false }
+    if (Test-Path -LiteralPath ($p + ".part")) { return $false }
+    return $true
+}
+function Find-FreeLocalName([string]$baseStem, [string]$ext, [int]$startAt) {
+    $n = $startAt
+    if ($n -lt 1) { $n = 1 }
+    while ($n -le 999) {
+        if ($n -eq 1) { $cand = $baseStem + $ext } else { $cand = $baseStem + " (" + $n + ")" + $ext }
+        if (Test-LocalNameFree $cand) { return $cand }
+        $n++
+    }
+    return ""
+}
+# 返回 @{ Name = 本地名; Action = "skip"|"overwrite"|"download"|"fail" }
+function Resolve-LocalName([string]$remote, [string]$base, [int64]$want) {
+    $key = $remote.ToLowerInvariant()
+    if ($script:FavMap.ContainsKey($key)) {
+        $e = $script:FavMap[$key]
+        $ml = [string]$e.Local
+        $mp = Join-Path $Dir $ml
+        $mlLower = $ml.ToLowerInvariant()
+        if ([IO.File]::Exists($mp)) {
+            $len = -1L
+            try { $len = (Get-Item -LiteralPath $mp).Length } catch { $len = -1L }
+            if ($len -eq $want) {
+                $script:LocalOwner[$mlLower] = $key
+                if (-not $Force) { return @{ Name = $ml; Action = "skip" } }
+                return @{ Name = $ml; Action = "overwrite" }
+            }
+            # 内容已变（长度不同）：不覆盖旧文件，同 stem 分配新名，下载成功后改映射
+            $sp = Split-LocalName $ml
+            $nn = Find-FreeLocalName $sp.Stem $sp.Ext 2
+            if (-not $nn) { return @{ Name = ""; Action = "fail" } }
+            return @{ Name = $nn; Action = "download" }
+        }
+        # 映射名本地不存在：默认复用映射名（同路径 .part 可续传）；被未知文件/目录占用才重新分配
+        $occupied = $false
+        if ($script:LocalOwner.ContainsKey($mlLower) -and $script:LocalOwner[$mlLower] -ne $key) { $occupied = $true }
+        if (Test-Path -LiteralPath $mp) { $occupied = $true }
+        if (-not $occupied) { return @{ Name = $ml; Action = "download" } }
+        $sp = Split-LocalName $ml
+        $nn = Find-FreeLocalName $sp.Stem $sp.Ext 2
+        if (-not $nn) { return @{ Name = ""; Action = "fail" } }
+        return @{ Name = $nn; Action = "download" }
+    }
+    # 无映射：归属不明。即便磁盘已有同名同长文件也不跳过、不复用；分配第一个
+    # 「未被任何映射占用 且 <cand> 与 <cand>.part 都不存在」的名字。
+    $sp = Split-LocalName $base
+    $nn = Find-FreeLocalName $sp.Stem $sp.Ext 1
+    if (-not $nn) { return @{ Name = ""; Action = "fail" } }
+    return @{ Name = $nn; Action = "download" }
 }
 
 # ================= 方案A：地址自动发现 =================
@@ -361,10 +469,6 @@ function Move-Part([string]$part, [string]$dest) {
 function Save-One([string]$remote, [int64]$want, [int]$idx, [int]$total, [string]$safe) {
     $dest = Join-Path $Dir $safe
     $part = $dest + ".part"
-    if (-not $Force -and (Test-Path -LiteralPath $dest)) {
-        $len = (Get-Item -LiteralPath $dest).Length
-        if ($len -eq $want) { return "skip" }
-    }
     $have = 0
     if (Test-Path -LiteralPath $part) { $have = (Get-Item -LiteralPath $part).Length }
     if ($have -gt $want) { Remove-Item -LiteralPath $part -Force; $have = 0 }
@@ -495,6 +599,7 @@ if (-not $recs) { $recs = @() }
 if ($recs.Count -eq 0) { Say "收藏为空，无需下载。" "Yellow"; exit 0 }
 
 Say ("收藏共 {0} 条，开始比对…" -f $recs.Count) "Cyan"
+Read-FavMap
 
 $okNew = 0; $okSkip = 0; $fail = 0; $notOnDev = 0; $notVerified = 0
 $sumNew = 0L; $t0 = Get-Date
@@ -532,25 +637,28 @@ foreach ($r in $recs) {
         Say ("[{0}/{1}] 失败：取不到远端大小  {2}" -f $i, $recs.Count, $name) "Red"
         continue
     }
-    # build 163（v37 P1-06）：本地唯一目标名——截断撞名 / 不同片同名时依次 「名 (2)」「名 (3)」…，
-    # 同一条目复跑仍映射到同一个名字（已下好的走跳过、同长度 .part 续传）。
+    # build 168（v38 P1-06）：跨轮只凭持久化映射（收藏文件映射.txt）+ 长度判定跳过/续传；
+    # 无映射者归属不明，一律分配新空位（不回用磁盘同名同长文件）。
     $baseName = $name
-    $name = Get-UniqueLocalName $remoteName $baseName $want
-    if (-not $name) {
+    $pick = Resolve-LocalName $remoteName $baseName $want
+    $name = $pick.Name
+    if ((-not $name) -or ($pick.Action -eq "fail")) {
         $fail++
         Say ("[{0}/{1}] 失败：同名冲突过多，已跳过  {2}" -f $i, $recs.Count, $baseName) "Red"
         continue
     }
     $dest = Join-Path $Dir $name
-    if (-not $Force -and (Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -eq $want)) {
+    if ($pick.Action -eq "skip") {
         $okSkip++
         Say ("[{0}/{1}] 跳过：已存在 {2} MB  {3}" -f $i, $recs.Count, (Mb $want), $name) "DarkGray"
         continue
     }
     Say ("[{0}/{1}] 下载 {2} MB  {3}" -f $i, $recs.Count, (Mb $want), $name) "Green"
     $res = Save-One $remoteName $want $i $recs.Count $name
-    if ($res -eq "ok") { $okNew++; $sumNew += $want }
-    elseif ($res -eq "skip") { $okSkip++ }
+    if ($res -eq "ok") {
+        $okNew++; $sumNew += $want
+        Set-FavMapEntry $remoteName $want $name
+    }
     else { $fail++; Say ("  失败：{0}  {1}" -f $res, $name) "Red" }
 }
 

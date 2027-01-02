@@ -20,23 +20,49 @@ public final class PartialMark {
 
     /** 标记后缀。成品文件名 + 该后缀 = 标记文件名。 */
     public static final String SUFFIX = ".partial";
+    /** build 169（v38 P1-07）：主标记无法创建时的兜底第二旁路标记后缀。 */
+    public static final String SUFFIX2 = ".partial2";
 
     private PartialMark() { }
 
-    /** 成品文件名 → 标记文件名；空名返回 ""。 */
+    /** 成品文件名 → 主标记文件名；空名返回 ""。 */
     public static String markerName(String fileName) {
         if (fileName == null || fileName.isEmpty()) return "";
         return fileName + SUFFIX;
     }
 
-    /** 是否为本服务约定的完整性标记文件（必须是「有主名」的 .partial，纯 ".partial" 不算）。 */
+    /** 成品文件名 → 兜底标记文件名（主标记写失败时用）；空名返回 ""。 */
+    public static String markerName2(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return "";
+        return fileName + SUFFIX2;
+    }
+
+    /** 是否为本服务约定的完整性标记（主/备任一；必须「有主名」，纯后缀不算）。 */
     public static boolean isMarker(String name) {
+        return isMarker2(name) || isPrimaryMarker(name);
+    }
+
+    /** 是否为主标记（.partial）。 */
+    private static boolean isPrimaryMarker(String name) {
         return name != null && name.length() > SUFFIX.length() && name.endsWith(SUFFIX);
     }
 
-    /** 标记文件名 → 对应的成品文件名；不是标记返回 ""。 */
+    /** 是否为兜底第二旁路标记（.partial2）。 */
+    public static boolean isMarker2(String name) {
+        return name != null && name.length() > SUFFIX2.length() && name.endsWith(SUFFIX2);
+    }
+
+    /** 标记文件名 → 对应的成品文件名（主/备均识别）；不是标记返回 ""。 */
     public static String fileNameOf(String markerName) {
-        if (!isMarker(markerName)) return "";
-        return markerName.substring(0, markerName.length() - SUFFIX.length());
+        if (isPrimaryMarker(markerName)) {
+            return markerName.substring(0, markerName.length() - SUFFIX.length());
+        }
+        return fileNameOf2(markerName);
+    }
+
+    /** 兜底标记文件名 → 对应的成品文件名；不是兜底标记返回 ""。 */
+    public static String fileNameOf2(String markerName) {
+        if (!isMarker2(markerName)) return "";
+        return markerName.substring(0, markerName.length() - SUFFIX2.length());
     }
 }
